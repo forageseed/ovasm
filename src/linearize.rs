@@ -2811,7 +2811,9 @@ fn run_inner(
         search_out_of.entry(b.walk[0]).or_default().push(i);
     }
     for (comp, depth) in anchor_components.into_iter().zip(component_depth) {
-        let component_model=read_model.as_ref().map(|m|m.for_anchors(&comp,&repeat));
+        // ranked on the backbone: what passes a shallow anchor is a low-frequency configuration
+        let component_model=read_model.as_ref().map(|m|m.for_anchors(&comp,&repeat)
+            .with_shallow(comp.iter().copied().filter(|&a|optional[a])));
         let thread_ends = component_model.as_ref().map(|model| model.thread_ends(&comp, &optional));
         let mut rep = ComponentReport {
             ranking_model: if read_model.is_some() {crate::read_model::MODEL} else {"legacy_bridge_copy"},
