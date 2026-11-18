@@ -1818,11 +1818,360 @@ fn assessment_summary(a: &Value) -> Value {
 /// Assemble one organelle's reads into `dir` and write its `summary.json`.
 
 const AUTONOMOUS_CIRCLE_RESCUE_DIR: &str = "autonomous-circles";
+const LOCAL_OPEN_CLOSE_DIR: &str = "open-circle-close";
 
-/// Pillar 3 (tri-seed): rescue completely protein-gene-less and RNA-less autonomous mitochondrial
-/// circles (e.g. Silene noctiflora non-coding minicircles) by assembling unrecruited `organelle_like`
-/// reads inside `[0.5x, 2.0x]` of the primary mitochondrion's read depth and admitting ONLY
-/// components that close into non-tandem, plastid-free, nuclear-rDNA-free circular chromosomes.
+/// Walk up to `max_rounds` (default 2) from open ends of `gfa_text` (`TIP_WINDOW = 5000` 31-mers)
+/// across `pool_fq`, excluding k-mers present at organellar depth in `other_reads` and pruning
+/// frontier k-mers exceeding `3.0 * d_mt`, writing newly chased reads to `out_fq`.
+fn chase_open_ends_two_rounds(
+    gfa_text: &str,
+    pool_fq: &Path,
+    other_reads: &[PathBuf],
+    d_mt: f64,
+    d_nuc: f64,
+    max_rounds: usize,
+    out_fq: &Path,
+) -> Result<(usize, u64)> {
+    let mut segs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut used_end: FxHashSet<(String, bool)> = FxHashSet::default();
+    for line in gfa_text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        match f.first() {
+            Some(&"S") if f.len() > 2 && f[2] != "*" => {
+                segs.push((f[1].to_string(), f[2].as_bytes().to_vec()));
+            }
+            Some(&"L") if f.len() > 4 => {
+                used_end.insert((f[1].to_string(), f[2] == "+"));
+                used_end.insert((f[3].to_string(), f[4] != "+"));
+            }
+            _ => {}
+        }
+    }
+    let mut graph_kmers: FxHashSet<u64> = FxHashSet::default();
+    let mut frontier: FxHashSet<u64> = FxHashSet::default();
+    let mut n_open = 0usize;
+    for (name, seq) in &segs {
+        for (_, km) in crate::kmer::CanonicalKmers::new(seq, 31) {
+            graph_kmers.insert(km);
+        }
+        let w = 5_000usize.min(seq.len());
+        if !used_end.contains(&(name.clone(), false)) {
+            n_open += 1;
+            for (_, km) in crate::kmer::CanonicalKmers::new(&seq[..w], 31) {
+                frontier.insert(km);
+            }
+        }
+        if !used_end.contains(&(name.clone(), true)) {
+            n_open += 1;
+            for (_, km) in crate::kmer::CanonicalKmers::new(&seq[seq.len() - w..], 31) {
+                frontier.insert(km);
+            }
+        }
+    }
+    if n_open == 0 || frontier.is_empty() || !pool_fq.exists() || fs::metadata(pool_fq)?.len() == 0 {
+        fs::File::create(out_fq)?;
+        return Ok((0, 0));
+    }
+
+    let mut other_counts: rustc_hash::FxHashMap<u64, u32> = rustc_hash::FxHashMap::default();
+    for p in other_reads {
+        if !p.exists() || fs::metadata(p)?.len() == 0 {
+            continue;
+        }
+        if let Ok(mut rd) = needletail::parse_fastx_file(p) {
+            while let Some(Ok(rec)) = rd.next() {
+                for (_, km) in crate::kmer::CanonicalKmers::new(&rec.seq(), 31) {
+                    *other_counts.entry(km).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let other_kmers: FxHashSet<u64> = other_counts
+        .into_iter()
+        .filter(|&(_, c)| c >= 5)
+        .map(|(k, _)| k)
+        .collect();
+    frontier.retain(|km| !other_kmers.contains(km));
+    if frontier.is_empty() {
+        fs::File::create(out_fq)?;
+        return Ok((0, 0));
+    }
+
+    let min_shared = 400usize;
+    let min_support = 3u32.max((1.3 * d_nuc).ceil() as u32);
+    let max_round_count = ((3.0 * d_mt).ceil() as u32).max(min_support + 4);
+    let max_bases = ((200_000.0 * d_mt.max(20.0)) as u64).min(25_000_000);
+
+    let mut taken_ids: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut taken_records: Vec<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    let mut total_bases = 0u64;
+
+    for _round in 0..max_rounds {
+        if frontier.is_empty() || total_bases >= max_bases {
+            break;
+        }
+        let mut round_new_counts: rustc_hash::FxHashMap<u64, u32> = rustc_hash::FxHashMap::default();
+        let mut added_this_round = 0usize;
+        let mut parser = needletail::parse_fastx_file(pool_fq)?;
+        while let Some(rec) = parser.next() {
+            let rec = rec?;
+            let id = rec.id().to_vec();
+            if taken_ids.contains(&id) {
+                continue;
+            }
+            let seq = rec.seq();
+            if seq.len() < 1_000 {
+                continue;
+            }
+            let shared = crate::kmer::CanonicalKmers::new(&seq, 31)
+                .filter(|(_, km)| frontier.contains(km))
+                .count();
+            if shared < min_shared {
+                continue;
+            }
+            let seq_vec = seq.into_owned();
+            let qual_vec = rec.qual().map(|q| q.to_vec());
+            let mut seen_in_read: FxHashSet<u64> = FxHashSet::default();
+            for (_, km) in crate::kmer::CanonicalKmers::new(&seq_vec, 31) {
+                if !graph_kmers.contains(&km) && !frontier.contains(&km) && !other_kmers.contains(&km) {
+                    if seen_in_read.insert(km) {
+                        *round_new_counts.entry(km).or_insert(0) += 1;
+                    }
+                }
+            }
+            total_bases += seq_vec.len() as u64;
+            taken_ids.insert(id.clone());
+            taken_records.push((id, seq_vec, qual_vec));
+            added_this_round += 1;
+            if total_bases >= max_bases {
+                break;
+            }
+        }
+        if added_this_round == 0 {
+            break;
+        }
+        let next_frontier: FxHashSet<u64> = round_new_counts
+            .into_iter()
+            .filter(|&(_, c)| c >= min_support && c <= max_round_count)
+            .map(|(k, _)| k)
+            .collect();
+        frontier.extend(next_frontier);
+    }
+
+    let mut w = BufWriter::with_capacity(1 << 20, fs::File::create(out_fq)?);
+    for (id, seq, qual) in &taken_records {
+        replicate::write_fastq_record(&mut w, id, seq, qual.as_deref())?;
+    }
+    w.flush()?;
+    Ok((taken_records.len(), total_bases))
+}
+
+fn parse_fasta_records(path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(path)?;
+    let mut mols: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut cur_h = None;
+    let mut cur_s = Vec::new();
+    for line in text.lines() {
+        if let Some(h) = line.strip_prefix('>') {
+            if let Some(h0) = cur_h.take() {
+                mols.push((h0, std::mem::take(&mut cur_s)));
+            }
+            cur_h = Some(h.to_string());
+        } else {
+            cur_s.extend(line.trim().bytes().map(|b| b.to_ascii_uppercase()));
+        }
+    }
+    if let Some(h0) = cur_h {
+        mols.push((h0, cur_s));
+    }
+    Ok(mols)
+}
+
+fn closed_component_kmers31(gfa_path: &Path) -> Result<FxHashSet<u64>> {
+    if !gfa_path.exists() {
+        return Ok(FxHashSet::default());
+    }
+    let g = parse_gfa(gfa_path)?;
+    let n_segs = g.seqs.len();
+    let mut has_out = vec![[false; 2]; n_segs];
+    let mut adj = vec![Vec::new(); n_segs];
+    for &(from, to) in &g.links {
+        has_out[from.0][usize::from(from.1)] = true;
+        has_out[to.0][usize::from(!to.1)] = true;
+        adj[from.0].push(to.0);
+        adj[to.0].push(from.0);
+    }
+    let mut closed_kmers = FxHashSet::default();
+    let mut vis = vec![false; n_segs];
+    for s in 0..n_segs {
+        if vis[s] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut stack = vec![s];
+        vis[s] = true;
+        while let Some(u) = stack.pop() {
+            comp.push(u);
+            for &v in &adj[u] {
+                if !vis[v] {
+                    vis[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        if comp.iter().all(|&u| has_out[u][0] && has_out[u][1]) {
+            for u in comp {
+                for (_, km) in crate::kmer::CanonicalKmers::new(&g.seqs[u], 31) {
+                    closed_kmers.insert(km);
+                }
+            }
+        }
+    }
+    Ok(closed_kmers)
+}
+
+fn extract_open_components_gfa(gfa_path: &Path) -> Result<Vec<(usize, u64, String, FxHashSet<u64>)>> {
+    if !gfa_path.exists() {
+        return Ok(Vec::new());
+    }
+    let g = parse_gfa(gfa_path)?;
+    let n_segs = g.seqs.len();
+    let mut has_out = vec![[false; 2]; n_segs];
+    let mut adj = vec![Vec::new(); n_segs];
+    for &(from, to) in &g.links {
+        has_out[from.0][usize::from(from.1)] = true;
+        has_out[to.0][usize::from(!to.1)] = true;
+        adj[from.0].push(to.0);
+        adj[to.0].push(from.0);
+    }
+    let mut out = Vec::new();
+    let mut vis = vec![false; n_segs];
+    for s in 0..n_segs {
+        if vis[s] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut stack = vec![s];
+        vis[s] = true;
+        while let Some(u) = stack.pop() {
+            comp.push(u);
+            for &v in &adj[u] {
+                if !vis[v] {
+                    vis[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        let closed = comp.iter().all(|&u| has_out[u][0] && has_out[u][1]);
+        if closed {
+            continue;
+        }
+        let bp: u64 = comp.iter().map(|&u| g.seqs[u].len() as u64).sum();
+        if !(10_000..=600_000).contains(&bp) {
+            continue;
+        }
+        let in_comp: FxHashSet<usize> = comp.iter().copied().collect();
+        let mut sub_gfa = String::from("H\tVN:Z:1.0\n");
+        let mut kmers = FxHashSet::default();
+        for &u in &comp {
+            sub_gfa.push_str(&format!(
+                "S\t{}\t{}\n",
+                g.names[u],
+                String::from_utf8_lossy(&g.seqs[u])
+            ));
+            for (_, km) in crate::kmer::CanonicalKmers::new(&g.seqs[u], 31) {
+                kmers.insert(km);
+            }
+        }
+        for &(from, to) in &g.links {
+            if in_comp.contains(&from.0) && in_comp.contains(&to.0) {
+                sub_gfa.push_str(&format!(
+                    "L\t{}\t{}\t{}\t{}\t0M\n",
+                    g.names[from.0],
+                    if from.1 { '+' } else { '-' },
+                    g.names[to.0],
+                    if to.1 { '+' } else { '-' },
+                ));
+            }
+        }
+        out.push((s, bp, sub_gfa, kmers));
+    }
+    Ok(out)
+}
+
+fn try_local_k_stepdown_close(
+    comp_reads: &[PathBuf],
+    work_dir: &Path,
+    panel: &Panel,
+    panel_p: &crate::panel::PanelParams,
+) -> Result<Vec<(usize, String, Vec<u8>)>> {
+    fs::create_dir_all(work_dir)?;
+    for &k_try in &[1001usize, 701, 501, 351, 201] {
+        let k_dir = work_dir.join(format!("k{k_try}"));
+        fs::create_dir_all(&k_dir)?;
+        let mut ga = GraphAttempts {
+            reads: comp_reads,
+            read_context: None,
+            dir: &k_dir,
+            read_type: ReadType::Hifi,
+            filter: None,
+            nuclear_share: None,
+            depth_reference: None,
+            experimental_deep_bubble_fraction: None,
+        };
+        let Ok(o) = ga.attempt(Some(k_try)) else {
+            continue;
+        };
+        if o.molecules == 0 {
+            continue;
+        }
+        let gfa_p = k_dir.join("assembly.gfa");
+        let mol_p = k_dir.join("molecules.fasta");
+        let closed_km = closed_component_kmers31(&gfa_p)?;
+        if closed_km.is_empty() {
+            continue;
+        }
+        let mols = parse_fasta_records(&mol_p)?;
+        let mut closed_valid = Vec::new();
+        for (hdr, seq) in mols {
+            if !hdr.contains("circular=true") || !(5_000..=500_000).contains(&seq.len()) {
+                continue;
+            }
+            if crate::protein_seed::has_nuclear_rdna_signature(&seq) {
+                continue;
+            }
+            let mut tot31 = 0usize;
+            let mut closed31 = 0usize;
+            let mut dist31 = FxHashSet::default();
+            for (_, km) in crate::kmer::CanonicalKmers::new(&seq, 31) {
+                tot31 += 1;
+                dist31.insert(km);
+                if closed_km.contains(&km) {
+                    closed31 += 1;
+                }
+            }
+            if tot31 == 0
+                || (closed31 as f64 / tot31 as f64) < 0.95
+                || (dist31.len() as f64 / tot31 as f64) < 0.85
+            {
+                continue;
+            }
+            let (mt_rep, pt_rep) = crate::panel::sequence_genes([seq.as_slice()], panel, panel_p);
+            if pt_rep.genes > 0 && pt_rep.genes >= mt_rep.genes {
+                continue;
+            }
+            closed_valid.push((k_try, hdr, seq));
+        }
+        if !closed_valid.is_empty() {
+            return Ok(closed_valid);
+        }
+    }
+    Ok(Vec::new())
+}
+
 fn rescue_autonomous_closed_circles(
     cfg: &RunConfig,
     recruited: &Recruited,
@@ -1848,7 +2197,6 @@ fn rescue_autonomous_closed_circles(
     }
     fs::create_dir_all(sub_dir)?;
 
-    // Known k-mers: already-assembled mitochondrion + plastid seeds + recruited plastid reads.
     let mut known_bait = crate::bait::BaitSet::new(21);
     let k_idx = known_bait.target("known")?;
     if primary_molecules.exists() && fs::metadata(primary_molecules)?.len() > 0 {
@@ -1877,18 +2225,20 @@ fn rescue_autonomous_closed_circles(
     let (lo_d, hi_d) = (0.50 * d_mt, 2.00 * d_mt);
     let keep_frac = (300.0 / d_mt).min(1.0);
     let cand_fq = sub_dir.join("candidates.fastq");
+    let open_pool_fq = sub_dir.join("open_pool.fastq");
     let mut w = BufWriter::with_capacity(1 << 20, fs::File::create(&cand_fq)?);
+    let mut pw = BufWriter::with_capacity(1 << 20, fs::File::create(&open_pool_fq)?);
     let (mut cand_reads, mut cand_bases) = (0u64, 0u64);
     let (rx, reader) = crate::recruit::read_batches(&cfg.reads);
     for batch in rx {
-        let kept: Vec<&crate::recruit::Rec> = batch
+        let classified: Vec<(u8, &crate::recruit::Rec)> = batch
             .par_iter()
-            .filter(|r| {
+            .filter_map(|r| {
                 if r.seq.len() < 1_000 {
-                    return false;
+                    return None;
                 }
                 if crate::protein_seed::has_nuclear_rdna_signature(&r.seq) {
-                    return false;
+                    return None;
                 }
                 let mut tot = 0usize;
                 let mut hit = 0usize;
@@ -1899,22 +2249,32 @@ fn rescue_autonomous_closed_circles(
                         hit += 1;
                     }
                 });
-                if tot == 0 || (hit as f64 / tot as f64) >= 0.15 {
-                    return false;
+                if tot == 0 {
+                    return None;
+                }
+                let known_frac = hit as f64 / tot as f64;
+                if known_frac >= 0.70 {
+                    return None;
                 }
                 for (_, km) in crate::kmer::CanonicalKmers::new(&r.seq, 21) {
                     dist.insert(km);
                 }
-                if (dist.len() as f64 / tot as f64) < 0.82 {
-                    return false;
+                let comp_frac = dist.len() as f64 / tot as f64;
+                if comp_frac < 0.80 {
+                    return None;
                 }
-                let Some(prof) = gate.profile(&r.seq) else {
-                    return false;
-                };
-                prof.organelle_like && (lo_d..=hi_d).contains(&prof.median)
+                let prof = gate.profile(&r.seq)?;
+                let pool_lo = (0.48 * d_mt).max(1.35 * d_nuc);
+                if known_frac < 0.15 && comp_frac >= 0.82 && prof.organelle_like && (lo_d..=hi_d).contains(&prof.median) {
+                    Some((1u8, r))
+                } else if (pool_lo..=5.0 * d_mt).contains(&prof.median) {
+                    Some((2u8, r))
+                } else {
+                    None
+                }
             })
             .collect();
-        for r in kept {
+        for (cls, r) in classified {
             if keep_frac < 1.0 {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 std::hash::Hash::hash(&r.id, &mut h);
@@ -1923,16 +2283,22 @@ fn rescue_autonomous_closed_circles(
                     continue;
                 }
             }
-            replicate::write_fastq_record(&mut w, &r.id, &r.seq, r.qual.as_deref())?;
-            cand_reads += 1;
-            cand_bases += r.seq.len() as u64;
+            if cls == 1 {
+                replicate::write_fastq_record(&mut w, &r.id, &r.seq, r.qual.as_deref())?;
+                cand_reads += 1;
+                cand_bases += r.seq.len() as u64;
+            } else {
+                replicate::write_fastq_record(&mut pw, &r.id, &r.seq, r.qual.as_deref())?;
+            }
         }
     }
     reader.join().expect("reader thread panicked")?;
     w.flush()?;
+    pw.flush()?;
 
     let eff_depth = d_mt.min(300.0);
     if cand_reads < 10 || (cand_bases as f64) < 5_000.0 * eff_depth {
+        let _ = fs::remove_file(&open_pool_fq);
         return Ok(None);
     }
 
@@ -1956,74 +2322,71 @@ fn rescue_autonomous_closed_circles(
         return Ok(None);
     }
 
-    // Check which connected components in assembly.gfa have 0 open ends (`closed == true`).
-    let g = parse_gfa(&gfa_path)?;
-    let n_segs = g.seqs.len();
-    let mut has_out = vec![[false; 2]; n_segs];
-    for &(from, to) in &g.links {
-        has_out[from.0][usize::from(from.1)] = true;
-        has_out[to.0][usize::from(!to.1)] = true;
-    }
-    let mut adj = vec![Vec::new(); n_segs];
-    for &(from, to) in &g.links {
-        adj[from.0].push(to.0);
-        adj[to.0].push(from.0);
-    }
-    let mut seg_closed_comp = vec![false; n_segs];
-    let mut vis = vec![false; n_segs];
-    for s in 0..n_segs {
-        if vis[s] {
-            continue;
-        }
-        let mut comp = Vec::new();
-        let mut stack = vec![s];
-        vis[s] = true;
-        while let Some(u) = stack.pop() {
-            comp.push(u);
-            for &v in &adj[u] {
-                if !vis[v] {
-                    vis[v] = true;
-                    stack.push(v);
+    let mut closed_kmers = closed_component_kmers31(&gfa_path)?;
+    let panel = Panel::embedded(6, &[])?;
+    let panel_p = crate::panel::PanelParams::default();
+    let mut mols = parse_fasta_records(&mol_path)?;
+    let mut extra_verified_pools: Vec<PathBuf> = vec![cand_fq.clone()];
+
+    let open_comps = extract_open_components_gfa(&gfa_path)?;
+    if open_comps.len() <= 8 {
+        for (idx, (comp_id, comp_bp, comp_gfa, comp_kmers)) in open_comps.into_iter().enumerate() {
+            let comp_dir = sub_dir.join(format!("open_comp_{idx}_{comp_id}"));
+            fs::create_dir_all(&comp_dir)?;
+            let base_fq = comp_dir.join("base.fastq");
+            let mut bw = BufWriter::with_capacity(1 << 18, fs::File::create(&base_fq)?);
+            let mut base_n = 0usize;
+            let mut p_cand = needletail::parse_fastx_file(&cand_fq)?;
+            while let Some(rec) = p_cand.next() {
+                let rec = rec?;
+                let seq = rec.seq();
+                let shared = crate::kmer::CanonicalKmers::new(&seq, 31)
+                    .filter(|(_, km)| comp_kmers.contains(km))
+                    .count();
+                if shared >= 200 {
+                    replicate::write_fastq_record(&mut bw, rec.id(), &seq, rec.qual())?;
+                    base_n += 1;
+                }
+            }
+            bw.flush()?;
+            if base_n < 3 {
+                continue;
+            }
+            let chased_fq = comp_dir.join("chased.fastq");
+            let (n_chased, bp_chased) = chase_open_ends_two_rounds(
+                &comp_gfa,
+                &open_pool_fq,
+                other_reads,
+                d_mt,
+                d_nuc,
+                2,
+                &chased_fq,
+            )?;
+            let mut inputs = vec![base_fq];
+            if n_chased > 0 {
+                inputs.push(chased_fq.clone());
+            }
+            let closed_here = try_local_k_stepdown_close(&inputs, &comp_dir, &panel, &panel_p)?;
+            if !closed_here.is_empty() {
+                for &(k_used, ref hdr, ref seq) in &closed_here {
+                    log(&format!(
+                        "tri-seed open-circle closure: closed {comp_bp} bp open component into {} bp circle at local k={k_used} (chased {n_chased} reads, {bp_chased} bp)",
+                        seq.len()
+                    ));
+                    for (_, km) in crate::kmer::CanonicalKmers::new(seq, 31) {
+                        closed_kmers.insert(km);
+                    }
+                    mols.push((hdr.clone(), seq.clone()));
+                }
+                if n_chased > 0 {
+                    extra_verified_pools.push(chased_fq);
                 }
             }
         }
-        let closed = comp.iter().all(|&u| has_out[u][0] && has_out[u][1]);
-        if closed {
-            for u in comp {
-                seg_closed_comp[u] = true;
-            }
-        }
-    }
-    let mut closed_kmers = FxHashSet::default();
-    for (u, seq) in g.seqs.iter().enumerate() {
-        if seg_closed_comp[u] {
-            for (_, km) in crate::kmer::CanonicalKmers::new(seq, 31) {
-                closed_kmers.insert(km);
-            }
-        }
-    }
-    if closed_kmers.is_empty() {
-        return Ok(None);
     }
 
-    let panel = Panel::embedded(6, &[])?;
-    let panel_p = crate::panel::PanelParams::default();
-    let text = fs::read_to_string(&mol_path)?;
-    let mut mols: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut cur_h = None;
-    let mut cur_s = Vec::new();
-    for line in text.lines() {
-        if let Some(h) = line.strip_prefix('>') {
-            if let Some(h0) = cur_h.take() {
-                mols.push((h0, std::mem::take(&mut cur_s)));
-            }
-            cur_h = Some(h.to_string());
-        } else {
-            cur_s.extend(line.trim().bytes().map(|b| b.to_ascii_uppercase()));
-        }
-    }
-    if let Some(h0) = cur_h {
-        mols.push((h0, cur_s));
+    if closed_kmers.is_empty() {
+        return Ok(None);
     }
 
     let mut verified_bait = crate::bait::BaitSet::new(21);
@@ -2037,7 +2400,6 @@ fn rescue_autonomous_closed_circles(
         if crate::protein_seed::has_nuclear_rdna_signature(seq) {
             continue;
         }
-        // Must come from a closed component in assembly.gfa and not be a tandem repeat array.
         let mut tot31 = 0usize;
         let mut closed31 = 0usize;
         let mut dist31 = FxHashSet::default();
@@ -2051,10 +2413,8 @@ fn rescue_autonomous_closed_circles(
         if tot31 == 0 || (closed31 as f64 / tot31 as f64) < 0.95 || (dist31.len() as f64 / tot31 as f64) < 0.85 {
             continue;
         }
-        // Veto any plastid circle (other_genes > 0 without mitochondrial genes).
         let (mt_rep, pt_rep) = crate::panel::sequence_genes([seq.as_slice()], &panel, &panel_p);
-        let (mt_genes, pt_genes) = (mt_rep.genes, pt_rep.genes);
-        if pt_genes > 0 && pt_genes >= mt_genes {
+        if pt_rep.genes > 0 && pt_rep.genes >= mt_rep.genes {
             continue;
         }
         verified_bait.add_sequence(v_idx, seq);
@@ -2066,32 +2426,174 @@ fn rescue_autonomous_closed_circles(
     }
     verified_bait.prepare_lookup();
 
-    // Keep only reads covering >= 80% on the verified closed circles.
     let verified_fq = sub_dir.join("verified.fastq");
     let mut vw = BufWriter::with_capacity(1 << 20, fs::File::create(&verified_fq)?);
+    let mut seen_vid: FxHashSet<Vec<u8>> = FxHashSet::default();
     let mut kept_v = 0u64;
-    let mut parser = needletail::parse_fastx_file(&cand_fq)?;
-    while let Some(rec) = parser.next() {
-        let rec = rec?;
-        let seq = rec.seq();
-        let mut tot = 0usize;
-        let mut hit = 0usize;
-        verified_bait.scan_masks(&seq, |_, m| {
-            tot += 1;
-            if m != 0 {
-                hit += 1;
+    for pool_p in &extra_verified_pools {
+        if !pool_p.exists() || fs::metadata(pool_p)?.len() == 0 {
+            continue;
+        }
+        let mut parser = needletail::parse_fastx_file(pool_p)?;
+        while let Some(rec) = parser.next() {
+            let rec = rec?;
+            let id = rec.id().to_vec();
+            if !seen_vid.insert(id) {
+                continue;
             }
-        });
-        if tot > 0 && (hit as f64 / tot as f64) >= 0.80 {
-            replicate::write_fastq_record(&mut vw, rec.id(), &seq, rec.qual())?;
-            kept_v += 1;
+            let seq = rec.seq();
+            let mut tot = 0usize;
+            let mut hit = 0usize;
+            verified_bait.scan_masks(&seq, |_, m| {
+                tot += 1;
+                if m != 0 {
+                    hit += 1;
+                }
+            });
+            if tot > 0 && (hit as f64 / tot as f64) >= 0.75 {
+                replicate::write_fastq_record(&mut vw, rec.id(), &seq, rec.qual())?;
+                kept_v += 1;
+            }
         }
     }
     vw.flush()?;
+    let _ = fs::remove_file(&open_pool_fq);
     if kept_v == 0 {
         return Ok(None);
     }
     Ok(Some((verified_fq, accepted_circles, accepted_bp)))
+}
+
+fn close_remaining_open_mt_components(
+    cfg: &RunConfig,
+    recruited: &Recruited,
+    other_reads: &[PathBuf],
+    reads_used: &[PathBuf],
+    dir: &Path,
+    has_filter: bool,
+) -> Result<Option<PathBuf>> {
+    let d_mt = recruited.recruitment["read_depth"].as_f64().unwrap_or(20.0).max(5.0);
+    let d_nuc = recruited.recruitment["depth_gate"]["nuclear_peak_depth"].as_f64().unwrap_or(5.0).max(1.0);
+    let gfa_path = if has_filter && dir.join("assembly.filtered.gfa").exists() {
+        dir.join("assembly.filtered.gfa")
+    } else {
+        dir.join("assembly.gfa")
+    };
+    let open_comps = extract_open_components_gfa(&gfa_path)?;
+    if open_comps.is_empty() || open_comps.len() > 8 {
+        return Ok(None);
+    }
+    let work = dir.join(LOCAL_OPEN_CLOSE_DIR);
+    fs::create_dir_all(&work)?;
+
+    let pool_fq = match recruited.recruitment["numt_pool"].as_str().map(PathBuf::from).filter(|p| p.exists()) {
+        Some(p) => p,
+        None => return Ok(None),
+    };
+    let panel = Panel::embedded(6, &[])?;
+    let panel_p = crate::panel::PanelParams::default();
+    let mut any_local_closed = 0usize;
+    let mol_path = dir.join("molecules.fasta");
+    let mut all_mols = parse_fasta_records(&mol_path)?;
+
+    for (idx, (comp_id, comp_bp, comp_gfa, comp_kmers)) in open_comps.iter().enumerate() {
+        let cdir = work.join(format!("comp_{idx}_{comp_id}"));
+        fs::create_dir_all(&cdir)?;
+        let base_fq = cdir.join("base.fastq");
+        let mut bw = BufWriter::with_capacity(1 << 18, fs::File::create(&base_fq)?);
+        let mut seen_id: FxHashSet<Vec<u8>> = FxHashSet::default();
+        let mut base_n = 0usize;
+        for rf in reads_used {
+            if !rf.exists() || fs::metadata(rf)?.len() == 0 {
+                continue;
+            }
+            let mut rd = needletail::parse_fastx_file(rf)?;
+            while let Some(rec) = rd.next() {
+                let rec = rec?;
+                let id = rec.id().to_vec();
+                if !seen_id.insert(id) {
+                    continue;
+                }
+                let seq = rec.seq();
+                let shared = crate::kmer::CanonicalKmers::new(&seq, 31)
+                    .filter(|(_, km)| comp_kmers.contains(km))
+                    .count();
+                if shared >= 200 {
+                    replicate::write_fastq_record(&mut bw, rec.id(), &seq, rec.qual())?;
+                    base_n += 1;
+                }
+            }
+        }
+        bw.flush()?;
+        if base_n < 3 {
+            continue;
+        }
+        let c_chased = cdir.join("chased.fastq");
+        let (nc, bpc) = chase_open_ends_two_rounds(
+            comp_gfa,
+            &pool_fq,
+            other_reads,
+            d_mt,
+            d_nuc,
+            2,
+            &c_chased,
+        )?;
+        let mut inputs = vec![base_fq];
+        if nc > 0 {
+            inputs.push(c_chased);
+        }
+        let closed_here = try_local_k_stepdown_close(&inputs, &cdir, &panel, &panel_p)?;
+        if closed_here.len() == 1 {
+            let (k_used, _hdr, seq) = &closed_here[0];
+            let closed_set: FxHashSet<u64> = crate::kmer::CanonicalKmers::new(seq, 31).map(|(_, km)| km).collect();
+            let cov_comp = comp_kmers.iter().filter(|km| closed_set.contains(km)).count() as f64
+                / (comp_kmers.len().max(1) as f64);
+            if cov_comp >= 0.95 {
+                let mut replaced = 0usize;
+                for (mh, ms) in &mut all_mols {
+                    if mh.contains("circular=true") {
+                        continue;
+                    }
+                    let mut mtot = 0usize;
+                    let mut mhit = 0usize;
+                    for (_, km) in crate::kmer::CanonicalKmers::new(ms, 31) {
+                        mtot += 1;
+                        if comp_kmers.contains(&km) {
+                            mhit += 1;
+                        }
+                    }
+                    if mtot > 0 && (mhit as f64 / mtot as f64) >= 0.80 && replaced == 0 {
+                        let name_tok = mh.split_whitespace().next().unwrap_or("linear.closed").to_string();
+                        *mh = format!("{name_tok} circular=true length={} local_k={k_used}", seq.len());
+                        *ms = seq.clone();
+                        replaced += 1;
+                    }
+                }
+                if replaced > 0 {
+                    log(&format!(
+                        "local open-circle closure: closed {comp_bp} bp open mitochondrial component -> {} bp circular=true at local k={k_used} (chased {nc} reads, {bpc} bp)",
+                        seq.len()
+                    ));
+                    any_local_closed += 1;
+                }
+            }
+        }
+    }
+
+    if any_local_closed > 0 {
+        let mut mw = BufWriter::new(fs::File::create(&mol_path)?);
+        for (mh, ms) in &all_mols {
+            writeln!(mw, ">{mh}")?;
+            for chunk in ms.chunks(80) {
+                mw.write_all(chunk)?;
+                mw.write_all(b"\n")?;
+            }
+        }
+        mw.flush()?;
+    }
+
+    let _ = cfg;
+    Ok(None)
 }
 
 fn assemble_organelle(
@@ -2263,6 +2765,20 @@ fn assemble_organelle(
                 reads_used = with;
             }
         }
+    }
+    if cfg.read_type == ReadType::Hifi
+        && organelle == "mitochondrion"
+        && ladder.accepted
+        && ladder.result().open_ends > 0
+    {
+        let _ = close_remaining_open_mt_components(
+            cfg,
+            recruited,
+            other_reads,
+            &reads_used,
+            dir,
+            filter.is_some(),
+        )?;
     }
     if let Some(floor) = sr_min_graph_bases {
         write_json(&dir.join("pan_retry_floor.json"), &json!({
