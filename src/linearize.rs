@@ -1995,6 +1995,15 @@ fn link_key(a: Oriented, b: Oriented) -> (Oriented, Oriented) {
 /// tandem array's unit junction n times holds n copies of the unit, so its molecule does too,
 /// whatever the depth says; `min_reads` keeps one chimeric or misjoined read from setting it.
 /// With it, the median read distance between consecutive crossings (the unit's length).
+///
+/// Of the reads that cross n - 1 times, those long enough and placed to cross once more do
+/// when the molecule has n (about half of them for reads much longer than the array, fewer for
+/// shorter ones): a count fewer than `READ_COPIES_SHARE` of them reach is a minority molecule's
+/// (an array's copy number varies between molecules) or a misjoin's, not the molecule's.
+/// Haliclona indistincta (ERR12666651, PMAT2 panel): 31 reads cross its unit's self-loop twice
+/// or more, 18 three times or more and 2 four times (one read holds a unit more than the
+/// reference); four crossings laid the unit five times, a 26,050 bp circle (identity 0.956
+/// against the 24,895 bp OZ024793.1), three laid it four times, 25,064 bp (identity 0.993).
 fn read_copies(
     g: &Graph,
     report: &Value,
@@ -2018,17 +2027,32 @@ fn read_copies(
             .filter_map(|x| Some((x[0].as_u64()?, x[1].as_u64()?)))
             .collect();
         by.sort_unstable_by(|x, y| y.cmp(x));
-        let mut at_least = 0;
+        // reads crossing at least as often as each count, most crossings first
+        let mut at_least: Vec<(u64, u64)> = Vec::with_capacity(by.len());
+        let mut sum = 0;
         for (n, reads) in by {
-            at_least += reads;
-            if at_least >= min_reads.max(1) {
-                out.insert(link_key(a, b), (n as usize, spacing));
-                break;
+            sum += reads;
+            at_least.push((n, sum));
+        }
+        for (i, &(n, reads)) in at_least.iter().enumerate() {
+            if reads < min_reads.max(1) {
+                continue;
             }
+            // reads crossing one time fewer (or more, the next count down there is)
+            let fewer = at_least.get(i + 1).filter(|&&(m, _)| m + 1 == n).map(|&(_, r)| r);
+            if fewer.is_some_and(|f| (reads as f64) < READ_COPIES_SHARE * f as f64) {
+                continue;
+            }
+            out.insert(link_key(a, b), (n as usize, spacing));
+            break;
         }
     }
     Ok(out)
 }
+
+/// Least share of the reads crossing a link n - 1 times that must cross it n times for the
+/// molecule to (see `read_copies`).
+const READ_COPIES_SHARE: f64 = 0.25;
 
 /// Upper bound on the unit copies `lay_read_copies` adds to one molecule.
 const MAX_READ_COPIES_ADDED: usize = 1_000;
@@ -2204,6 +2228,34 @@ pub(crate) fn lay_read_copies(
             match added.iter_mut().find(|(u, _)| *u == unit) {
                 Some((_, c)) => *c += 1,
                 None => added.push((unit, 1)),
+            }
+            total += 1;
+            continue 'grow;
+        }
+        // A self-loop the walk passes too seldom, never at all included: its segment is the
+        // unit, laid again where the walk holds it (the reads' crossings outrank the depth that
+        // laid it once). Haliclona indistincta (ERR12666651, PMAT2 panel) once its array's
+        // tandem reads were recruited: one 1,017 bp segment (986 bp and its 31 bp self-overlap)
+        // for the array's four copies of the unit, single reads crossing its self-loop three
+        // times (16 reads) 986 bp apart, and the walk u0+ u1+, which passes the self-loop no
+        // time: a 22,106 bp circle against the 24,895 bp reference.
+        for t in 0..n {
+            let x = w[t];
+            let key = link_key(x, x);
+            let Some(&(want, spacing)) = need.get(&key) else {
+                continue;
+            };
+            if passes.get(&key).copied().unwrap_or(0) >= want || (circular && n == 1) {
+                continue;
+            }
+            let adds = g.seqs[x.0].len().saturating_sub(overlaps.get(&(x, x)).copied().unwrap_or(0));
+            if (adds as f64 - spacing as f64).abs() > (UNIT_SPACING_TOL * spacing as f64).max(50.0) {
+                continue;
+            }
+            w.insert(t + 1, x);
+            match added.iter_mut().find(|(u, _)| *u == [x]) {
+                Some((_, c)) => *c += 1,
+                None => added.push((vec![x], 1)),
             }
             total += 1;
             continue 'grow;
@@ -3560,6 +3612,26 @@ mod tests {
         (g, next, ov)
     }
 
+    /// Copies from the reads' crossings: the most crossings min_reads reads show, unless few of
+    /// the reads crossing once fewer do (Haliclona: 31, 18 and 2 reads crossing u1's self-loop
+    /// at least two, three and four times).
+    #[test]
+    fn read_copies_pass_over_a_count_few_reads_reach() {
+        let (g, _, _) = blunt(&[21_089, 986], &[((0, true), (1, true)), ((1, true), (1, true))]);
+        let report = |by: &[(u64, u64)]| {
+            json!({"link_copies_in_reads": [{"from": "u1-", "to": "u1-", "median_spacing": 986,
+                "reads_by_crossings": by.iter().map(|&(n, r)| json!([n, r])).collect::<Vec<_>>()}]})
+        };
+        let key = link_key((1, true), (1, true));
+        let copies = |by: &[(u64, u64)], min: u64| read_copies(&g, &report(by), min).unwrap().get(&key).copied();
+        assert_eq!(copies(&[(2, 13), (3, 16), (4, 2)], 2), Some((3, 986)));
+        // the one fewer has only to be reached by a quarter of the reads before it
+        assert_eq!(copies(&[(2, 13), (3, 10), (4, 6)], 2), Some((4, 986)));
+        // and min_reads still holds the top count back
+        assert_eq!(copies(&[(2, 13), (3, 16), (4, 2)], 3), Some((3, 986)));
+        assert_eq!(copies(&[(2, 1)], 2), None);
+    }
+
     /// The Haliclona shape: unique u0, tandem unit u1-u2. The circle u0+ u1- u2+ u1- laid the
     /// unit once; reads crossing u1- -> u2+ four times, 500 bp apart, need it four times.
     #[test]
@@ -3665,8 +3737,14 @@ mod tests {
         let (laid, added, _) = lay_read_copies(&g, &[a, r, r, b], true, &need, &next, &ov, &[true; 8]).unwrap();
         assert_eq!(laid, vec![a, r, r, r, r, b]);
         assert_eq!(added, vec![(vec![r], 2)]);
-        // a link the walk does not pass is not laid
+        // a self-loop the walk does not pass is laid all the same (Haliclona: the walk u0+ u1+)
+        let (laid, added, _) = lay_read_copies(&g, &[a, r, b], true, &need, &next, &ov, &[true; 8]).unwrap();
+        assert_eq!(laid, vec![a, r, r, r, r, b]);
+        assert_eq!(added, vec![(vec![r], 3)]);
+        // unless the reads' crossings lie another length apart than the unit
+        need.insert(link_key(r, r), (3, 300));
         assert!(lay_read_copies(&g, &[a, r, b], true, &need, &next, &ov, &[true; 8]).is_none());
+        need.insert(link_key(r, r), (3, 100));
         assert!(lay_read_copies(&g, &[r], true, &need, &next, &ov, &[true; 8]).is_none());
     }
 

@@ -2580,6 +2580,9 @@ pub(crate) fn run_with_options(
         if crate::recruit::profiling() {
             eprintln!("[ovasm] profile iteration {} pre-scan+scan {:.1}s", it + 1, t0.elapsed().as_secs_f64());
         }
+        // this pass turned tandem reads away without a check to judge them by (the first pass,
+        // before the depth sketch exists)
+        let tandem_unjudged = tandem.is_none() && res.tandem > 0;
         let last = it + 1 == cfg.iterations.max(1);
         if gate.is_none() && wants_gate && (!last || cfg.max_read_depth.is_some()) {
             gate = Some(build_gate(&cfg, replay.as_ref(), gate_sketch.take(), &mut warnings)?);
@@ -3429,8 +3432,18 @@ pub(crate) fn run_with_options(
             }
         }
         // Nothing new to bait with: this pass already used the final bait set (unless it changed
-        // which tandem reads a target takes).
-        if !last && added.iter().all(|&a| a == 0) && !tandem_changed {
+        // which tandem reads a target takes, or turned tandem reads away unjudged where the next
+        // pass can judge them). Haliclona indistincta (ERR12666651, PMAT2 panel): the protein
+        // seeds' bait was complete after the first pass, which rejects tandem reads before the
+        // depth sketch exists, so the reads within its 6.5 kb array of a 986 bp unit (A x4, then
+        // B, a 719 bp insert and B again) were never judged; its 11.3-13.4 kb fell to 14-20 reads
+        // against 64, below the graph's minimum count, and the 24.9 kb mitochondrion came out
+        // 19.2 kb linear.
+        let judge_next = tandem_unjudged
+            && gate.is_some()
+            && cfg.params.min_distinct > 0.0
+            && tandem_core.iter().any(Option::is_some);
+        if !last && added.iter().all(|&a| a == 0) && !tandem_changed && !judge_next {
             break;
         }
     }
