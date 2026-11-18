@@ -1564,8 +1564,9 @@ const KMER_GATE_MIN_NEW: usize = 5;
 /// Most new k-mers the k-mer gate's frontier walk takes for a target without a `size_cap`.
 const KMER_FRONTIER_BUDGET: u64 = 20_000_000;
 
-/// A target's frontier walk stops for good at a pass whose bait has more than this many times the
-/// last walk's ends. Closing an organelle leaves fewer ends a pass (WL354's mitochondrion 1,595,
+/// A target's frontier walk takes at most this many times the last walk's ends a pass, and a pass
+/// whose bait has more marks the bait as grown into the nucleus (its reads' extension is bounded
+/// from then on: `STOPPED_WALK_MAX_READ_GROWTH`). Closing an organelle leaves fewer ends a pass (WL354's mitochondrion 1,595,
 /// 1,024, 890); ends that multiply are the bait growing into the nucleus, whose repeat families
 /// of tens to hundreds of copies sit in the walk's depth band and rejoin the copies the bait
 /// already holds, so their walks count as bridges (CRR2683883's mitochondrion 1,698, 3,719,
@@ -1573,16 +1574,14 @@ const KMER_FRONTIER_BUDGET: u64 = 20_000_000;
 const KMER_FRONTIER_MAX_END_GROWTH: f64 = 1.25;
 
 /// When a frontier walk's ends grow past `KMER_FRONTIER_MAX_END_GROWTH`, the ends whose next
-/// k-mer stands above this many times the target's depth are held back and the rest walked
-/// (`frontier::Params::deep_end`); the walk stops for good only when those alone are still too
-/// many. An organelle's own repeats stand at two or three times its depth; where the bait meets a
-/// nuclear repeat family, the next k-mer holds the family's copies beside the organelle's. Stopped
-/// whole, JN-L's mitochondrion walk (ends 5,975 to 28,445 at pass 3) left three stretches of
-/// 0.5-1 kb at its depth (its reads 100-190 a 25-mer in R1 alone) that no read was recruited
-/// over, its flanks at 170x of recruited reads.
+/// k-mer stands above this many times the target's depth are held back, and of the rest the walk
+/// takes those nearest the target's depth (`frontier::Params::deep_end`, `max_ends`). An
+/// organelle's own repeats stand at two or three times its depth; where the bait meets a nuclear
+/// repeat family, the next k-mer holds the family's copies beside the organelle's. Stopped whole,
+/// JN-L's mitochondrion walk (ends 5,975 to 28,445 at pass 3) never walked again.
 const KMER_FRONTIER_DEEP_END: f64 = 3.0;
 
-/// Once a target's frontier walk has stopped for good, its extension from reads stops at a pass
+/// Once a target's frontier walk has had more ends than it takes, its extension from reads stops at a pass
 /// whose recruited reads grow by more than this factor, the walk's own bound on its ends: the walk
 /// stopped because the bait was reaching into the nucleus, and the reads past that are its repeat
 /// families. JN-L's mitochondrion, its walk stopped at pass 3, went on gaining 80-230,000 bait
@@ -2692,38 +2691,33 @@ pub(crate) fn run_with_options(
                 if exclusions.as_ref().is_some_and(|plan| plan.protects(t)) {
                     continue;
                 }
-                let Some(d) = kmer_target_depth[t].filter(|_| !saturated[t] && !walk_stopped[t]) else {
+                let Some(d) = kmer_target_depth[t].filter(|_| !saturated[t]) else {
                     continue;
                 };
                 let max_ends = walk_ends[t].map_or(usize::MAX, |e| (e as f64 * KMER_FRONTIER_MAX_END_GROWTH) as usize);
                 let (ext, n) = kmer_frontier(table, &mut bait, t, d, kmer_floor[t], max_ends);
                 walked[t] = n;
-                if ext.skipped == Some("ends_growing") {
+                if ext.over_max_ends {
+                    // the walk goes on from the ends nearest the target's depth, at most as many
+                    // as before (`walk_ends` stays), and the reads' extension is bounded from now on
+                    let first = !walk_stopped[t];
                     walk_stopped[t] = true;
                     let w = format!(
-                        "{}: the k-mer frontier walk stopped at pass {}: its ends grew from {} to {} (the bait was growing into nuclear repeats)",
+                        "{}: the k-mer frontier walk at pass {} had {} ends, more than {}x the {} it last walked (the bait was growing into nuclear repeats): it walked the {} nearest its depth and held back {}{}",
                         bait.targets[t].name,
                         it + 1,
+                        ext.ends + ext.ends_held,
+                        KMER_FRONTIER_MAX_END_GROWTH,
                         walk_ends[t].unwrap_or(0),
-                        ext.ends
+                        ext.ends,
+                        ext.ends_held,
+                        if first { "; its extension from reads is bounded from now on" } else { "" }
                     );
                     eprintln!("[ovasm] warning: {w}");
                     warnings.push(w);
                 } else if ext.skipped.is_none() {
                     closing[t] = walk_ends[t].is_some_and(|e| ext.ends < e);
                     walk_ends[t] = Some(ext.ends);
-                    if ext.ends_held > 0 {
-                        let w = format!(
-                            "{}: the k-mer frontier walk at pass {} held back {} ends deeper than {}x its depth and walked {}",
-                            bait.targets[t].name,
-                            it + 1,
-                            ext.ends_held,
-                            KMER_FRONTIER_DEEP_END,
-                            ext.ends
-                        );
-                        eprintln!("[ovasm] {w}");
-                        warnings.push(w);
-                    }
                 }
                 eprintln!(
                     "[ovasm] k-mer frontier {} pass {}: depth {d:.0}, {} ends, {} extended, {} new {}-mers in {} pieces ({} bp){}{}",
@@ -2831,7 +2825,7 @@ pub(crate) fn run_with_options(
                     saturated[t] = true;
                     stopped[t] = Some("growing");
                     let w = format!(
-                        "{}: extension stopped at pass {}: its frontier walk had stopped and its reads grew from {} to {}, more than {}x",
+                        "{}: extension stopped at pass {}: its frontier walk had more ends than it takes and its reads grew from {} to {}, more than {}x",
                         bait.targets[t].name,
                         it + 1,
                         previous[t],
