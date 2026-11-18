@@ -59,6 +59,12 @@ pub struct Params {
     pub max_fold: f64,
     /// `extend_from_kmers` walks nothing from more ends than this (`skipped`: "ends_growing").
     pub max_ends: usize,
+    /// With more ends than `max_ends`, `extend_from_kmers` first holds back the ends whose next
+    /// k-mer stands above this many times the target's depth (`Extension::ends_held`), and walks
+    /// the rest if they are no more than `max_ends`: where an organelle's bait meets a nuclear
+    /// repeat family the next k-mer holds the family's copies besides the organelle's, while the
+    /// organelle's own gaps go on at its depth. Infinite: none held.
+    pub deep_end: f64,
 }
 
 impl Default for Params {
@@ -71,6 +77,7 @@ impl Default for Params {
             max_per_end: 50_000,
             max_fold: 2.0,
             max_ends: usize::MAX,
+            deep_end: f64::INFINITY,
         }
     }
 }
@@ -336,6 +343,10 @@ pub struct Extension {
     pub unitig_bases: usize,
     /// None, or why the target was not walked.
     pub skipped: Option<&'static str>,
+    /// `extend_from_kmers` only: ends held back as deeper than the target (`Params::deep_end`)
+    /// when there were more than `Params::max_ends`; `ends` counts the rest, which were walked.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ends_held: usize,
     /// `extend` only: the new k-mers a walk keeping all it reached at depth took, when they
     /// outnumbered `present_reference_kmers` and the walk was redone keeping bridges only
     /// (`extend`).
@@ -496,7 +507,8 @@ pub fn extend_from_kmers(
         return ext;
     };
     let present = |x: u64| at_depth(counts.get(w.canonical(x)));
-    let found: Vec<(bool, Vec<u64>)> = known
+    // each end with the count of its deepest next k-mer at depth that `known` lacks
+    let found: Vec<(bool, Vec<(u64, u32)>)> = known
         .par_iter()
         .map(|&x| {
             if !present(x) {
@@ -504,26 +516,59 @@ pub fn extend_from_kmers(
             }
             let ends = [x, w.rc(x)]
                 .into_iter()
-                .filter(|&y| {
+                .filter_map(|y| {
                     w.successors(y)
                         .into_iter()
-                        .any(|s| !known.contains(&w.canonical(s)) && present(s))
+                        .filter(|&s| !known.contains(&w.canonical(s)))
+                        .map(|s| counts.get(w.canonical(s)))
+                        .filter(|&c| at_depth(c))
+                        .max()
+                        .map(|c| (y, c))
                 })
                 .collect();
             (true, ends)
         })
         .collect();
     ext.present_reference_kmers = found.iter().filter(|f| f.0).count();
-    let mut ends: Vec<u64> = found.into_iter().flat_map(|f| f.1).collect();
+    let mut ends: Vec<(u64, u32)> = found.into_iter().flat_map(|f| f.1).collect();
     ends.sort_unstable();
-    ends.dedup();
+    ends.dedup_by_key(|e| e.0);
     if ends.len() > p.max_ends {
-        ext.ends = ends.len();
-        ext.skipped = Some("ends_growing");
-        return ext;
+        let deep = p.deep_end * depth;
+        let shallow = ends.iter().filter(|e| f64::from(e.1) <= deep).count();
+        if shallow == ends.len() || shallow > p.max_ends {
+            ext.ends = ends.len();
+            ext.skipped = Some("ends_growing");
+            return ext;
+        }
+        ext.ends_held = ends.len() - shallow;
+        ends.retain(|e| f64::from(e.1) <= deep);
     }
+    let ends: Vec<u64> = ends.into_iter().map(|e| e.0).collect();
     walk(counts, known, ends, at_depth, budget, p, true, &mut ext);
     ext
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Whether canonical k-mer `x` of `counts`' k is a base error of another: a k-mer one substitution
+/// away counted more than `fold` times as often. A base error recurs in about one read in a
+/// thousand, so at a depth of thousands it is counted several times, and where it spells another
+/// sequence the caller holds (a relative's copy in a many-species seed library) it is counted as
+/// that sequence.
+pub(crate) fn substitution_error(counts: &KmerCounts, x: u64, fold: f64) -> bool {
+    let w = Words::new(counts.k);
+    let c = f64::from(counts.get(x));
+    (0..counts.k).any(|i| {
+        let shift = 2 * i;
+        let base = (x >> shift) & 3;
+        (0..4u64).filter(|&b| b != base).any(|b| {
+            let y = (x & !(3 << shift)) | (b << shift);
+            f64::from(counts.get(w.canonical(y))) > fold * c
+        })
+    })
 }
 
 /// The target's depth band from its depth (`Extension::depth`, `floor`, `ceiling`); None, with
@@ -1258,5 +1303,62 @@ mod tests {
         assert!(ext.sequences.is_empty());
         let p = Params { max_ends: all.ends, ..Params::default() };
         assert_eq!(extend_from_kmers(&table, &known, 100.0, 1_000_000, &p).sequences, all.sequences);
+    }
+
+    #[test]
+    fn a_base_error_of_a_deep_kmer_is_told_from_a_kmer_at_its_own_depth() {
+        let k = 21;
+        let table = KmerCounts::with_k(22, k);
+        let deep = random(200, 81);
+        for _ in 0..500 {
+            table.add_seq(&deep);
+        }
+        // a base error of the deep sequence, seen in 5 reads, beside an unrelated sequence at 5
+        let mut error = deep.clone();
+        error[100] = if error[100] == b'A' { b'C' } else { b'A' };
+        let other = random(200, 82);
+        for _ in 0..5 {
+            table.add_seq(&error[60..140]);
+            table.add_seq(&other);
+        }
+        let err: Vec<u64> = CanonicalKmers::new(&error[80..121], k).map(|(_, x)| x).collect();
+        assert!(err.iter().all(|&x| substitution_error(&table, x, 20.0)));
+        assert!(CanonicalKmers::new(&other, k).all(|(_, x)| !substitution_error(&table, x, 20.0)));
+        assert!(CanonicalKmers::new(&deep, k).all(|(_, x)| !substitution_error(&table, x, 20.0)));
+    }
+
+    #[test]
+    fn growing_ends_hold_back_those_deeper_than_the_target_and_walk_its_gaps() {
+        // JN-L's mitochondrion: its walk stopped for good as its ends multiplied into nuclear
+        // repeats, and gaps of 0.5-1 kb at its depth, flanked by its reads, were never closed.
+        // Here the bait misses 500 bases of the organelle and meets, at another edge, a repeat
+        // family five times as deep that holds 100 bases of it.
+        let k = 21;
+        let organelle = random(3000, 71);
+        let repeat = [random(500, 72), organelle[1900..2000].to_vec(), random(1000, 73)].concat();
+        let table = KmerCounts::with_k(22, k);
+        tile(&table, &organelle, 150, 3, 1); // ~100x
+        tile(&table, &repeat, 150, 3, 5); // ~500x
+        let known: FxHashSet<u64> = [&organelle[..1000], &organelle[1500..2000]]
+            .into_iter()
+            .flat_map(|s| CanonicalKmers::new(s, k).map(|(_, x)| x))
+            .collect();
+        let all = extend_from_kmers(&table, &known, 100.0, 1_000_000, &Params::default());
+        assert_eq!((all.ends, all.ends_held), (4, 0), "{all:?}");
+        // more ends than allowed: the two into the repeat (both strands of its junction) are held
+        // and the gap is walked from both sides
+        let p = Params { max_ends: 2, deep_end: 3.0, ..Params::default() };
+        let ext = extend_from_kmers(&table, &known, 100.0, 1_000_000, &p);
+        assert_eq!((ext.skipped, ext.ends, ext.ends_held), (None, 2, 2), "{ext:?}");
+        let w = Words::new(k);
+        let held: FxHashSet<u64> = ext.sequences.iter().flat_map(|s| w.forward(s).into_iter().map(|(_, x)| w.canonical(x))).collect();
+        assert!(CanonicalKmers::new(&organelle[1000..1500], k).all(|(_, x)| held.contains(&x) || known.contains(&x)), "{ext:?}");
+        assert!(CanonicalKmers::new(&repeat[1100..], k).all(|(_, x)| !held.contains(&x)), "{ext:?}");
+        // the ends at depth alone still more than allowed, or none held by depth: nothing walked
+        let p = Params { max_ends: 1, deep_end: 3.0, ..Params::default() };
+        let ext = extend_from_kmers(&table, &known, 100.0, 1_000_000, &p);
+        assert_eq!((ext.skipped, ext.ends, ext.new_kmers), (Some("ends_growing"), 4, 0));
+        let p = Params { max_ends: 2, ..Params::default() };
+        assert_eq!(extend_from_kmers(&table, &known, 100.0, 1_000_000, &p).skipped, Some("ends_growing"));
     }
 }

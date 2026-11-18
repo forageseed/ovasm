@@ -1572,6 +1572,26 @@ const KMER_FRONTIER_BUDGET: u64 = 20_000_000;
 /// 11,395, 65,796 and 47 M reads; JN-L's 6,552, 13,189, 48,996 and 12.4 Gb of 40 Gb).
 const KMER_FRONTIER_MAX_END_GROWTH: f64 = 1.25;
 
+/// When a frontier walk's ends grow past `KMER_FRONTIER_MAX_END_GROWTH`, the ends whose next
+/// k-mer stands above this many times the target's depth are held back and the rest walked
+/// (`frontier::Params::deep_end`); the walk stops for good only when those alone are still too
+/// many. An organelle's own repeats stand at two or three times its depth; where the bait meets a
+/// nuclear repeat family, the next k-mer holds the family's copies beside the organelle's. Stopped
+/// whole, JN-L's mitochondrion walk (ends 5,975 to 28,445 at pass 3) left three stretches of
+/// 0.5-1 kb at its depth (its reads 100-190 a 25-mer in R1 alone) that no read was recruited
+/// over, its flanks at 170x of recruited reads.
+const KMER_FRONTIER_DEEP_END: f64 = 3.0;
+
+/// Once a target's frontier walk has stopped for good, its extension from reads stops at a pass
+/// whose recruited reads grow by more than this factor, the walk's own bound on its ends: the walk
+/// stopped because the bait was reaching into the nucleus, and the reads past that are its repeat
+/// families. JN-L's mitochondrion, its walk stopped at pass 3, went on gaining 80-230,000 bait
+/// k-mers a pass, under 1.5 times the last gain each time (`runaway_bait_gain`), and grew from 0.97
+/// to 20.1 million reads (3 Gb, a genome of 4 Mb at its depth, of 379 kb) over 20 passes, 8% of
+/// the reads it kept its own. Gaps closed by the reads' own edges grow a target by a few percent a
+/// pass (rice SAMEA115396710, its walk stopped at pass 4, settled at pass 12).
+const STOPPED_WALK_MAX_READ_GROWTH: f64 = KMER_FRONTIER_MAX_END_GROWTH;
+
 /// The frontier walk of the k-mer gate (`RecruitConfig::kmer_gate`): once the library's k-mers are
 /// counted, each target's bait is walked on the counts at its depth (`frontier::extend_from_kmers`)
 /// and the walked sequence joins the bait. Extension alone moves a bait's edge by about a fifth of
@@ -1604,6 +1624,7 @@ fn walk_params(depth: f64, floor: Option<f64>, max_ends: usize) -> crate::fronti
     crate::frontier::Params {
         max_ends,
         floor: floor.map_or(walk.floor, |f| walk.floor.max(f / depth)),
+        deep_end: KMER_FRONTIER_DEEP_END,
         ..walk
     }
 }
@@ -1719,7 +1740,12 @@ fn kmer_depth(table: &crate::frontier::KmerCounts, bait: &BaitSet, t: usize, rea
         .collect();
     seen.sort_unstable();
     seen.dedup();
-    let mut counts: Vec<u32> = seen.iter().map(|&km| table.get(km)).filter(|&c| c >= 3).collect();
+    let mut counts: Vec<u32> = seen
+        .par_iter()
+        .map(|&km| (km, table.get(km)))
+        .filter(|&(km, c)| c >= 3 && !crate::frontier::substitution_error(table, km, KMER_DEPTH_ERROR_FOLD))
+        .map(|(_, c)| c)
+        .collect();
     // on the exclusive k-mers alone, too few to stand for a target (an empty or noisy histogram):
     // the caller keeps the shared estimate
     if counts.is_empty() || (exclusive && counts.len() < MIN_EXCLUSIVE_KMERS) {
@@ -1728,6 +1754,16 @@ fn kmer_depth(table: &crate::frontier::KmerCounts, bait: &BaitSet, t: usize, rea
     counts.sort_unstable();
     Some(crate::assemble::sequence_depth(&counts)).filter(|&d| d > 0.0)
 }
+
+/// A target's k-mer depth (`kmer_depth`) leaves out the k-mers one substitution away from one
+/// counted more than this many times as often (`frontier::substitution_error`). A many-species
+/// seed library holds, beside the individual's own k-mers, its relatives' copies one substitution
+/// away, and at the depth of thousands its base errors spell them several times each: JN-L's
+/// plastid (19,559x in reads) held 46,723 bait k-mers counted 3-20 times against 53,316 at
+/// 1,000-20,000, the depth taken was the errors' (9), the target was judged under its cap
+/// (`cap_read_depth`) and kept 6.7 M reads, about 6,600x, and assembled 40 kb in 17 pieces of its
+/// 149 kb. A copy at a twentieth of the other is no allele of an organelle at one depth.
+const KMER_DEPTH_ERROR_FOLD: f64 = 20.0;
 
 /// Two targets whose k-mer depths stand within this factor of each other are taken to be measured
 /// on the same sequence (`resolve_shared_depths`). A mitochondrion and its plastid differ by 3-30
@@ -2383,6 +2419,12 @@ fn previous_gain(last: Option<usize>, present: Option<usize>) -> Option<usize> {
     last.or(present)
 }
 
+/// Whether a target whose frontier walk stopped for good grew its recruited reads from `before`
+/// to `now` by more than `STOPPED_WALK_MAX_READ_GROWTH` in a pass.
+fn stopped_walk_overgrown(walk_stopped: bool, before: u64, now: u64) -> bool {
+    walk_stopped && before > 0 && now as f64 > STOPPED_WALK_MAX_READ_GROWTH * before as f64
+}
+
 fn has_unbaited_kmer(bait: &BaitSet, target: usize, seq: &[u8]) -> bool {
     let bit = 1u8 << target;
     CanonicalKmers::new(seq, bait.k).any(|(_, km)| bait.get(km) & bit == 0)
@@ -2670,6 +2712,18 @@ pub(crate) fn run_with_options(
                 } else if ext.skipped.is_none() {
                     closing[t] = walk_ends[t].is_some_and(|e| ext.ends < e);
                     walk_ends[t] = Some(ext.ends);
+                    if ext.ends_held > 0 {
+                        let w = format!(
+                            "{}: the k-mer frontier walk at pass {} held back {} ends deeper than {}x its depth and walked {}",
+                            bait.targets[t].name,
+                            it + 1,
+                            ext.ends_held,
+                            KMER_FRONTIER_DEEP_END,
+                            ext.ends
+                        );
+                        eprintln!("[ovasm] {w}");
+                        warnings.push(w);
+                    }
                 }
                 eprintln!(
                     "[ovasm] k-mer frontier {} pass {}: depth {d:.0}, {} ends, {} extended, {} new {}-mers in {} pieces ({} bp){}{}",
@@ -2772,6 +2826,20 @@ pub(crate) fn run_with_options(
                     cfg.kmer_gate, prior_bait_gain) {
                     saturated[t] = true;
                     stopped[t] = Some("saturated");
+                }
+                if !saturated[t] && stopped_walk_overgrown(walk_stopped[t], previous[t], now) {
+                    saturated[t] = true;
+                    stopped[t] = Some("growing");
+                    let w = format!(
+                        "{}: extension stopped at pass {}: its frontier walk had stopped and its reads grew from {} to {}, more than {}x",
+                        bait.targets[t].name,
+                        it + 1,
+                        previous[t],
+                        now,
+                        STOPPED_WALK_MAX_READ_GROWTH
+                    );
+                    eprintln!("[ovasm] warning: {w}");
+                    warnings.push(w);
                 }
                 last_growth[t] = now.saturating_sub(previous[t]);
                 previous[t] = now;
@@ -2877,6 +2945,17 @@ pub(crate) fn run_with_options(
                     }
                     let before = new.len();
                     keep_at_target_depth(kmer_table.as_ref(), kmer_target_depth[t], kmer_floor[t], &mut new);
+                    // With its walk stopped for good, the reads' new k-mers join only in pieces
+                    // that leave the bait with no more ends, as the mates' do (`MateReach`): the
+                    // walk stopped because its ends multiplied, and pieces that open more are the
+                    // repeat families it stopped at.
+                    if walk_stopped[t] {
+                        if let (Some(table), Some(d)) = (kmer_table.as_ref(), kmer_target_depth[t]) {
+                            let p = walk_params(d, kmer_floor[t], usize::MAX);
+                            let mut known = bait.target_kmers(t);
+                            new = crate::frontier::keep_closing_pieces(table, &mut known, &new, d, &p).0;
+                        }
+                    }
                     frontier_withheld[t] |= new.len() < before;
                     let last = iterations.last().map(|s: &IterationStats| s.bait_kmers_added[t]);
                     let previous = previous_gain(last, kmer_present[t]);
@@ -4105,6 +4184,17 @@ mod tests {
         a.samples.sort_unstable();a.samples.truncate(100);
         b.samples.sort_unstable();b.samples.truncate(100);
         assert_eq!(a.samples,b.samples); assert_eq!(a.samples.len(),100);
+    }
+
+    #[test]
+    fn reads_growing_past_a_stopped_walk_stop_the_target() {
+        // JN-L's mitochondrion after its walk stopped at pass 3: 1.96 M to 2.48 M reads
+        assert!(stopped_walk_overgrown(true, 1_962_195, 2_475_819));
+        // its walk going on: no bound from this rule
+        assert!(!stopped_walk_overgrown(false, 1_962_195, 2_475_819));
+        // gaps closing by the reads' own edges: a few percent a pass
+        assert!(!stopped_walk_overgrown(true, 2_000_000, 2_080_000));
+        assert!(!stopped_walk_overgrown(true, 0, 100));
     }
 
     #[test]
