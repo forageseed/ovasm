@@ -180,6 +180,7 @@ pub struct ReadScore {
     /// `numt_min_block` bases: identifies trans-MTPT mitochondrial junction reads even when the
     /// shared plastid insertion gives the plastid target slightly greater total coverage.
     pub exclusive_flank_mask: u8,
+    pub trans_mtpt_mask: u8,
 }
 
 /// Bait hits of one read, per target.
@@ -336,6 +337,7 @@ pub fn classify_with(
     let mut tied: u8 = (0..n)
         .filter(|&t| key(t) == key(best))
         .fold(0, |m, t| m | (1 << t));
+    let mut trans_mtpt_mask: u8 = 0;
     // A long mitochondrial read crossing a recent plastid insertion (MTPT, e.g. Alnus glutinosa
     // 7.2 kb and 17.3 kb stretches at 92-99.3% identity) can have slightly more plastid block
     // coverage than mitochondrial coverage while its bait is still walking the insertion, yet
@@ -349,6 +351,7 @@ pub fn classify_with(
                 && (hits[t] as f64 / total as f64) >= p.min_hit_frac
             {
                 tied |= 1 << t;
+                trans_mtpt_mask |= 1 << t;
             }
         }
     }
@@ -363,6 +366,7 @@ pub fn classify_with(
         judged: None,
         cover: block_cover[best],
         exclusive_flank_mask,
+        trans_mtpt_mask,
     };
     let call = if score.cover_frac >= p.min_cover && score.hit_frac >= p.min_hit_frac {
         if p.min_distinct > 0.0 && distinct_share(seq, bait.k) < p.min_distinct {
@@ -470,6 +474,7 @@ struct ScanResult {
     mates: Vec<Sample<MATE_READS>>,
     /// A partial target candidate was observed, including unchanged cached calls.
     partial_candidates: Vec<bool>,
+    trans_mtpt_fresh: Vec<u64>,
     /// Accepted short reads partially explained by gap-bridged bait, per target.
     accepted_partial: Vec<AcceptedPartialAudit>,
     numt: TargetCounts,
@@ -999,6 +1004,7 @@ fn scan(
         frontier: (0..n_targets).map(|_| Sample::default()).collect(),
         mates: (0..n_targets).map(|_| Sample::default()).collect(),
         partial_candidates: vec![false; n_targets],
+        trans_mtpt_fresh: vec![0; n_targets],
         accepted_partial: (0..n_targets).map(|_| AcceptedPartialAudit::default()).collect(),
         numt: TargetCounts::default(),
         reads: 0,
@@ -1077,7 +1083,7 @@ fn scan(
         let storing = !replaying && replay.is_some();
         let (encoded, calls) = rayon::join(
             || storing.then(|| crate::replay::Replay::encode(&batch)),
-            || -> Vec<((Call, bool, bool, u16, Option<(usize, f32)>, u8), u8)> {
+            || -> Vec<((Call, bool, bool, u16, Option<(usize, f32)>, u8, u8), u8)> {
                 batch
                     .par_iter()
                     .enumerate()
@@ -1092,7 +1098,7 @@ fn scan(
                                 PROF_CLASSIFY_NS.fetch_add(tcl.elapsed().as_nanos() as u64, Relaxed);
                             }
                             let bound = u16::try_from(score.cover).unwrap_or(u16::MAX);
-                            (call, true, score.tandem, bound, score.judged, score.exclusive_flank_mask)
+                            (call, true, score.tandem, bound, score.judged, score.exclusive_flank_mask, score.trans_mtpt_mask)
                         };
                         let Some((calls, bounds)) = previous else {
                             return classified();
@@ -1108,7 +1114,7 @@ fn scan(
                                 }
                                 _ => call,
                             };
-                            return (call, false, false, bound, None, 0);
+                            return (call, false, false, bound, None, 0, 0);
                         }
                         let delta = delta.expect("replay has change set");
                         let td = profile_reads.then(Instant::now);
@@ -1134,7 +1140,7 @@ fn scan(
                             PROF_DELTA_NS.fetch_add(td.elapsed().as_nanos() as u64, Relaxed);
                         }
                         match kept {
-                            Some(bound) => (call, false, false, bound, None, 0),
+                            Some(bound) => (call, false, false, bound, None, 0, 0),
                             None => classified(),
                         }
                       })();
@@ -1155,7 +1161,7 @@ fn scan(
         }
         t_par += tpar.elapsed().as_secs_f64();
         let tser = Instant::now();
-        for (i, (((call, changed, tandem, bound, judged, excl_flank), mates), mut entry)) in calls.into_iter().zip(batch).enumerate() {
+        for (i, (((call, changed, tandem, bound, judged, excl_flank, trans_co), mates), mut entry)) in calls.into_iter().zip(batch).enumerate() {
             out.reclassified += u64::from(changed);
             out.tandem += u64::from(tandem);
             if let Some((t, r)) = judged {
@@ -1246,15 +1252,23 @@ fn scan(
                     // If another target `t` (e.g. mitochondrion) holds a >= numt_min_block
                     // exclusive flank on a read currently claimed by `mask` (e.g. plastid across
                     // an unwalked MTPT), also offer the read to `t`'s frontier and partial pool.
+                    if changed {
+                        for t in (0..n_targets).filter(|t| (trans_co & mask & !excluded) & (1 << t) != 0) {
+                            out.trans_mtpt_fresh[t] += 1;
+                        }
+                    }
                     let extra = excl_flank & !mask & !excluded;
                     if extra != 0 {
                         if w.keep.is_none() {
                             write_rec(&mut numt_w, &rec)?;
                         }
-                        for t in (0..8).filter(|t| extra & (1 << t) != 0) {
+                        for t in (0..n_targets).filter(|t| extra & (1 << t) != 0) {
                             out.partial_candidates[t] = true;
-                            if changed && w.keep.map_or(true, |k| k[t] != Keep::Nothing) {
-                                out.frontier[t].offer(key, &rec.seq);
+                            if changed {
+                                out.trans_mtpt_fresh[t] += 1;
+                                if w.keep.map_or(true, |k| k[t] != Keep::Nothing) {
+                                    out.frontier[t].offer(key, &rec.seq);
+                                }
                             }
                         }
                     }
@@ -1969,15 +1983,22 @@ fn leftover_at_depth(
             if (lo..=hi).contains(&new.median) {
                 return true;
             }
-        }
-        // Trans-MTPT leftover: its unbaited part sits inside a plastid-shared insertion (at
-        // plastid depth > hi), while its non-other-target k-mers (`bait == 0` or `bait == bit`)
-        // stand cleanly at the mitochondrion's own depth `(lo..=hi)`.
-        if let Some(own) = g
-            .profile_of(seq, deep, |km| bait.get(km) & others == 0)
-            .filter(|p| p.sampled >= LEFTOVER_NEW_MIN_SAMPLES)
-        {
-            return own.organelle_like && (lo..=hi).contains(&own.median);
+            if bait.targets.len() > 1 && new.median > hi {
+                let unbaited_ok = g
+                    .profile_of(seq, deep, |km| bait.get(km) == 0)
+                    .filter(|p| p.sampled >= LEFTOVER_NEW_MIN_SAMPLES)
+                    .map_or(true, |u| u.organelle_like && (lo..=hi).contains(&u.median));
+                if unbaited_ok
+                    && g.profile_of(seq, deep, |km| bait.get(km) & others != 0)
+                        .is_some_and(|o| o.sampled >= LEFTOVER_NEW_MIN_SAMPLES)
+                    && g.profile_of(seq, deep, |km| bait.get(km) == bit)
+                        .filter(|p| p.sampled >= LEFTOVER_NEW_MIN_SAMPLES)
+                        .is_some_and(|own| own.organelle_like && (lo..=hi).contains(&own.median))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
     }
     g.median_depth(seq).is_some_and(|d| (lo..=hi).contains(&d))
@@ -2224,11 +2245,12 @@ fn bootstrap_candidates(
         // plastid already complete) and the read carries a >= numt_min_block mitochondrial-exclusive
         // flank, plastid coverage on the MTPT part does not disqualify the read, provided its
         // non-plastid sequence (`bait & others == 0`) is uniformly organelle-deep above `floor`.
-        let trans_mtpt = deep.is_some()
-            && bait.targets[t].name == LEFTOVER_TARGET
-            && h.exclusive_longest[t] >= p.numt_min_block;
-        let others = !(1u8 << t);
         let is_plastid = |u: usize| bait.targets[u].name == "plastid";
+        let trans_mtpt = n > 1
+            && deep.is_some()
+            && bait.targets[t].name == LEFTOVER_TARGET
+            && h.exclusive_longest[t] >= p.numt_min_block
+            && (0..n).any(|u| u != t && is_plastid(u) && h.block_cover[u] > 0);
         if h.longest[t] < p.numt_min_block
             || (0..n).any(|u| u != t && !(trans_mtpt && is_plastid(u)) && fit(u) >= fit(t))
             || (0..n).any(|u| u != t && !(trans_mtpt && is_plastid(u)) && h.block_cover[u] as f64 >= BOOTSTRAP_MAX_OTHER_COVER * len)
@@ -2236,8 +2258,13 @@ fn bootstrap_candidates(
                 || gate.organelle_like(&r.seq),
                 |d| {
                     if trans_mtpt {
-                        gate.profile_of(&r.seq, d, |km| bait.get(km) & others == 0)
-                            .is_some_and(|prof| prof.organelle_like && prof.median >= floor)
+                        let unbaited_ok = gate
+                            .profile_of(&r.seq, d, |km| bait.get(km) == 0)
+                            .filter(|prof| prof.sampled >= LEFTOVER_NEW_MIN_SAMPLES)
+                            .map_or(true, |prof| prof.organelle_like && prof.median >= floor);
+                        unbaited_ok
+                            && gate.profile_of(&r.seq, d, |km| bait.get(km) == (1 << t))
+                                .is_some_and(|prof| prof.organelle_like && prof.median >= floor)
                     } else {
                         gate.profile_of(&r.seq, d, |_| true).is_some_and(|prof| prof.organelle_like)
                             && gate.profile_of(&r.seq, d, |km| bait.get(km) & (1 << t) == 0)
@@ -2519,6 +2546,7 @@ pub(crate) fn run_with_options(
     }
     std::fs::create_dir_all(&cfg.out_dir)?;
     let mut iterations = Vec::new();
+    let mut ever_trans_partial = vec![false; bait.targets.len()];
     let mut replay = cfg
         .replay_dir
         .as_deref()
@@ -2685,6 +2713,12 @@ pub(crate) fn run_with_options(
             tandem.as_ref(),
             ScanPolicies { admission: admission.as_mut(), exclusions: exclusions.as_mut(), pass: Some(it + 1) },
         )?;
+        for t in 0..n_targets {
+            if res.trans_mtpt_fresh[t] > 0 && res.partial_candidates[t] {
+                ever_trans_partial[t] = true;
+            }
+            res.partial_candidates[t] |= ever_trans_partial[t];
+        }
         if crate::recruit::profiling() {
             eprintln!("[ovasm] profile iteration {} pre-scan+scan {:.1}s", it + 1, t0.elapsed().as_secs_f64());
         }
@@ -2876,9 +2910,11 @@ pub(crate) fn run_with_options(
                 // before processing those fresh reads while the previous bait was growing.
                 // The independent bait-growth guard and iteration limit still apply.
                 let prior_bait_gain = iterations.last().map(|s: &IterationStats| s.bait_kmers_added[t]);
-                let fresh_edge_pending = !cfg.kmer_gate
-                    && prior_bait_gain.is_some_and(|g| g >= 1_000)
-                    && res.fresh[t].reads > 0;
+                let fresh_edge_pending = cfg.extend_gate
+                    && !cfg.kmer_gate
+                    && bait.targets.len() > 1
+                    && prior_bait_gain.is_some_and(|g| g > 0)
+                    && res.trans_mtpt_fresh[t] > 0;
                 if !fresh_edge_pending && can_stop_after_read_saturation(recount, reads_settled, size_settled,
                     cfg.kmer_gate, prior_bait_gain) {
                     saturated[t] = true;

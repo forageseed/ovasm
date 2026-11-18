@@ -1960,15 +1960,14 @@ fn rescue_autonomous_closed_circles(
     let g = parse_gfa(&gfa_path)?;
     let n_segs = g.seqs.len();
     let mut has_out = vec![[false; 2]; n_segs];
-    for &(from, to, _) in &g.links {
-        has_out[from.seg][usize::from(from.rev)] = true;
-        let to_in = flip(to);
-        has_out[to_in.seg][usize::from(to_in.rev)] = true;
+    for &(from, to) in &g.links {
+        has_out[from.0][usize::from(from.1)] = true;
+        has_out[to.0][usize::from(!to.1)] = true;
     }
     let mut adj = vec![Vec::new(); n_segs];
-    for &(from, to, _) in &g.links {
-        adj[from.seg].push(to.seg);
-        adj[to.seg].push(from.seg);
+    for &(from, to) in &g.links {
+        adj[from.0].push(to.0);
+        adj[to.0].push(from.0);
     }
     let mut seg_closed_comp = vec![false; n_segs];
     let mut vis = vec![false; n_segs];
@@ -2053,10 +2052,8 @@ fn rescue_autonomous_closed_circles(
             continue;
         }
         // Veto any plastid circle (other_genes > 0 without mitochondrial genes).
-        let genes = crate::panel::sequence_genes(&panel, &[seq.as_slice()], 80, 5);
-        let mt_genes = genes.iter().filter(|&&(g_id, _)| panel.gene_organelle(g_id) == "mitochondrion").count();
-        let pt_genes = genes.iter().filter(|&&(g_id, _)| panel.gene_organelle(g_id) == "plastid").count();
-        let _ = &panel_p;
+        let (mt_rep, pt_rep) = crate::panel::sequence_genes([seq.as_slice()], &panel, &panel_p);
+        let (mt_genes, pt_genes) = (mt_rep.genes, pt_rep.genes);
         if pt_genes > 0 && pt_genes >= mt_genes {
             continue;
         }

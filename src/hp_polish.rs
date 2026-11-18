@@ -299,13 +299,13 @@ fn em_lengths(runs: &[(usize, &[u32; MAX_RUN + 1])], start: &[u32]) -> (Vec<u32>
                         let emp_lp = (prior[c][l] as f64 / runs_c as f64).ln();
                         logprior[c][l] = w * emp_lp + (1.0 - w) * lp_tail;
                     }
-                    let n_obs: u64 = counts[c][l].iter().sum();
-                    if n_obs < 150 {
-                        // Blend empirical counts with pseudo-count weight PSEUDO from extrapolated model.
-                        const PSEUDO: f64 = 40.0;
-                        let denom = n_obs as f64 + PSEUDO + 0.5 * (MAX_RUN + 1) as f64;
+                    if prior[c][l] < 8 {
+                        // Blend empirical distribution with the extrapolated slippage kernel by
+                        // locus count `prior[c][l] / 8`, so a handful of mis-initialized longer
+                        // runs at high read depth cannot distort P(o | l) for sparse lengths.
+                        let w_emp = (prior[c][l] as f64 / 8.0).clamp(0.0, 1.0);
                         for o in 0..=MAX_RUN {
-                            prob[l][o] = (counts[c][l][o] as f64 + PSEUDO * extrap[o] + 0.5) / denom;
+                            prob[l][o] = w_emp * prob[l][o] + (1.0 - w_emp) * extrap[o];
                         }
                     }
                 }
@@ -723,7 +723,7 @@ mod tests {
             }
         };
         let mut dist = Vec::new();
-        for (l, n) in [(2, 3000), (3, 1000), (4, 350), (5, 130), (6, 55), (7, 25), (8, 12), (9, 5), (10, 4), (11, 3)] {
+        for (l, n) in [(2, 3000), (3, 1000), (4, 350), (5, 130), (6, 55), (7, 25), (8, 12), (9, 5)] {
             dist.extend(std::iter::repeat(l).take(n));
         }
         let mut seen = Vec::new();
@@ -736,6 +736,18 @@ mod tests {
                     u -= w;
                 }
             }
+            seen.push(s);
+        }
+        for _ in 0..4 {
+            let mut s = [0u32; MAX_RUN + 1];
+            s[8] = 7; s[9] = 24; s[10] = 26; s[11] = 3;
+            dist.push(10);
+            seen.push(s);
+        }
+        for _ in 0..3 {
+            let mut s = [0u32; MAX_RUN + 1];
+            s[9] = 10; s[10] = 26; s[11] = 22; s[12] = 2;
+            dist.push(11);
             seen.push(s);
         }
         let start: Vec<u32> = seen.iter().map(|s| judge(1, s, 1).unwrap()).collect();

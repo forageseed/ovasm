@@ -1087,7 +1087,7 @@ fn supplement_conserved_mt_nucleotide_seeds(
         let found: Vec<(Vec<u8>, usize, usize, Vec<u8>)> = cand
             .par_iter()
             .filter_map(|r| {
-                let short_id = r.id.split(|&b| b == b' ' || b == b'	').next().unwrap_or(&r.id);
+                let short_id = r.id.split(|&b| b == b' ' || b == b'\t').next().unwrap_or(&r.id);
                 if already_seeded_ids.contains(short_id) {
                     return None;
                 }
