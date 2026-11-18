@@ -228,6 +228,59 @@ pub struct ClusterCall {
     paired_candidate_selection: Option<PairedClusterSelection>,
     /// Seed reads this cluster gave.
     pub seed_reads: usize,
+    /// Reads of a seeded class that were no seed: their class rested on copies of one stretch
+    /// (`distinct_stretch_genes`).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub repeated_copy_reads: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Shortest stretch length (bases) and word length for `distinct_stretch_genes`.
+const COPY_WORD: usize = 15;
+/// Share of a stretch's words found in an earlier stretch of the same gene that makes it a copy.
+const COPY_SHARE: f64 = 0.9;
+
+/// The genes of a read's stretches, each repeated copy of an earlier stretch of the same gene left
+/// out: a copy is a stretch whose words (`COPY_WORD`, either strand) lie at least `COPY_SHARE` in
+/// one such earlier stretch. A copy repeats evidence the read already gave. A gene's exons, or the
+/// stretches a frameshift splits it into, are different sequences and each still counts. Ulmus
+/// glabra (HiFi): the nuclear 45S rDNA unit (10.4 kb, 18S-5.8S-28S, hundreds of copies at the
+/// plastid's depth) holds a 240 bp ndhD-like stretch; a 16.8 kb read over two units held it twice,
+/// two plastid stretches, became a plastid seed, and recruitment followed it into the tandem array:
+/// an 11.6 kb rDNA molecule in the plastid output.
+fn distinct_stretch_genes(seq: &[u8], stretches: &[(u16, usize, usize)]) -> Vec<u16> {
+    let words = |a: usize, b: usize| -> rustc_hash::FxHashSet<u64> {
+        let s = &seq[a.min(seq.len())..b.min(seq.len())];
+        let code = |c: u8| match c { b'A' | b'a' => Some(0u64), b'C' | b'c' => Some(1), b'G' | b'g' => Some(2), b'T' | b't' => Some(3), _ => None };
+        s.windows(COPY_WORD)
+            .filter_map(|w| {
+                let (mut f, mut r) = (0u64, 0u64);
+                for (i, &c) in w.iter().enumerate() {
+                    let x = code(c)?;
+                    f = f << 2 | x;
+                    r |= (3 - x) << (2 * i);
+                }
+                Some(f.min(r))
+            })
+            .collect()
+    };
+    let mut kept: Vec<(u16, rustc_hash::FxHashSet<u64>)> = Vec::new();
+    let mut genes = Vec::new();
+    for &(g, a, b) in stretches {
+        let w = words(a, b);
+        let copy = !w.is_empty()
+            && kept.iter().any(|(kg, kw)| {
+                *kg == g && w.iter().filter(|x| kw.contains(x)).count() as f64 >= COPY_SHARE * w.len() as f64
+            });
+        if !copy {
+            genes.push(g);
+            kept.push((g, w));
+        }
+    }
+    genes
 }
 
 #[derive(Serialize)]
@@ -1029,6 +1082,7 @@ pub fn run(
             .map(|rows| nominated_organelle_sets(rows, want, p.panel.min_genes));
         let selected = nominated.as_ref().unwrap_or(&legacy_calls);
         let mut given = 0;
+        let mut repeated_copy_reads = 0;
         for (s, class) in mine.iter().zip(&classes) {
             let Some(organelle) = *class else { continue };
             if !selected.contains(&organelle) {
@@ -1036,6 +1090,11 @@ pub fn run(
             }
             {
                 let Some((id, seq)) = &s.read else { continue };
+                // the cluster's tallies keep every stretch; a seed needs its class without copies
+                if read_class(&distinct_stretch_genes(seq, &s.stretches), panel, p.min_read_stretches) != Some(organelle) {
+                    repeated_copy_reads += 1;
+                    continue;
+                }
                 let Some((a, b)) = crop(seq.len(), &s.stretches, organelle, panel, p.flank)
                 else {
                     continue;
@@ -1060,6 +1119,9 @@ pub fn run(
                 *seed_reads.entry(organelle).or_insert(0) += 1;
                 *seed_bases.entry(organelle).or_insert(0u64) += (b - a) as u64;
             }
+        }
+        if repeated_copy_reads > 0 {
+            eprintln!("[ovasm] protein seeds: cluster {} ({:.0}x): {} reads of {:?} were no seeds, their stretches copies of one", c + 1, 2f64.powf(peak), repeated_copy_reads, selected);
         }
         let (seeded, paired_candidate_selection) = if let Some(organelles) = nominated {
             (Vec::new(), Some(PairedClusterSelection {
@@ -1089,6 +1151,7 @@ pub fn run(
             gene_set_evidence,
             paired_candidate_selection,
             seed_reads: if paired_candidates { 0 } else { given },
+            repeated_copy_reads,
         });
     }
     for (_, mut w) in fasta {
@@ -1836,6 +1899,31 @@ mod tests {
         assert_eq!(read_class(&[m, m, pl], &panel, 2), Some("mitochondrion"));
         assert_eq!(read_class(&[m, m, pl, pl], &panel, 2), None);
         assert_eq!(read_class(&[pl, pl, pl, m], &panel, 2), Some("plastid"));
+    }
+
+    #[test]
+    fn copies_of_one_stretch_are_one_piece_of_evidence() {
+        let unit = pseudo_random(300, 7);
+        let other = pseudo_random(300, 11);
+        let spacer = pseudo_random(2_000, 13);
+        // the same 300 bp stretch twice (two repeat units), as the Ulmus rDNA read held ndhD
+        let mut seq = unit.clone();
+        seq.extend(&spacer);
+        seq.extend(&unit);
+        assert_eq!(distinct_stretch_genes(&seq, &[(3, 0, 300), (3, 2_300, 2_600)]), vec![3]);
+        // the copy read on the other strand is still a copy
+        let rc: Vec<u8> = unit.iter().rev().map(|&c| match c { b'A' => b'T', b'C' => b'G', b'G' => b'C', _ => b'A' }).collect();
+        let mut seq2 = unit.clone();
+        seq2.extend(&spacer);
+        seq2.extend(&rc);
+        assert_eq!(distinct_stretch_genes(&seq2, &[(3, 0, 300), (3, 2_300, 2_600)]), vec![3]);
+        // two exons of one gene are different sequences: both count
+        let mut seq3 = unit.clone();
+        seq3.extend(&spacer);
+        seq3.extend(&other);
+        assert_eq!(distinct_stretch_genes(&seq3, &[(3, 0, 300), (3, 2_300, 2_600)]), vec![3, 3]);
+        // the same sequence under two genes is not a copy of either
+        assert_eq!(distinct_stretch_genes(&seq, &[(3, 0, 300), (4, 2_300, 2_600)]), vec![3, 4]);
     }
 
     #[test]
