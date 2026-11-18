@@ -7,7 +7,9 @@
 //!
 //! 1. one recruitment pass with the seeds (`find recruit --preset ont`, k 21: at k 15 the built-in
 //!    seed library's k-mers hit every read by chance, see `RECRUIT_K`);
-//! 2. self-correction of each organelle's reads (`assemble correct`, k 17 then 25);
+//! 2. self-correction of each organelle's reads (`assemble correct`, k 17 then 25; high-error
+//!    reads such as PacBio CLR recruit with wider bait blocks and correct from k 15, see
+//!    `HIGH_ERROR_MAX_Q`);
 //! 3. further rounds (`--recruit-rounds`): the round's reads and its partly covered ones (a 2 kb
 //!    block of the bait, see `split_partial`), corrected together, join the seeds as bait
 //!    (`find recruit --seed-reads`), so the reads that reach past the seeds, the sample's own
@@ -53,6 +55,96 @@ use crate::recruit::{classify, peak_rss_mb, Call, ClassifyParams};
 /// At 21 a chance hit is a hundred thousand times rarer, and a read of 5% error still keeps a
 /// third of its 21-mers.
 pub const RECRUIT_K: usize = 21;
+
+/// High-error long reads: PacBio CLR subreads (`m<movie>/<zmw>/<start>_<end>` names) or reads whose
+/// qualities put the effective Phred Q below `HIGH_ERROR_MAX_Q` (an error rate above 8%). At ~13%
+/// error a read keeps `0.87^21` = 5% of its 21-mers, and the ONT recruitment (bait blocks over 80%
+/// of a read, gaps up to 200 bp) took 6% of Nipponbare CLR's (SRR3743363) mitochondrial reads,
+/// about 15x of a 240x library: correction then had too little to build on and the mitochondrion
+/// came out as 7 pieces of 0.3-1.4 kb. ONT R9 (Nipponbare SRR25241091: Q 12.2-13.4) stays on the
+/// ONT settings.
+pub const HIGH_ERROR_MAX_Q: f64 = 11.0;
+
+/// Reads looked at to decide `high_error` (the first ones of the first readable file).
+const HIGH_ERROR_SAMPLE: usize = 2000;
+
+/// Recruitment of high-error reads: a read is the target's when bait blocks bridged across
+/// `HIGH_ERROR_BLOCK_GAP` cover `HIGH_ERROR_MIN_COVER` of it, with any share of its k-mers hitting
+/// (`--min-hit-frac 0.01`). k stays 21, where chance hits of the seed library are rare. On
+/// Nipponbare CLR this recruited 20% of the mitochondrial reads (13,818 reads, 34 Mb, 88% of them
+/// mitochondrial) where the ONT settings took 6%; the hit-fraction floor alone changes nothing
+/// (0.05 to 0.005: the same 289 reads of a 400k-read sample), the cover and the gap do.
+pub const HIGH_ERROR_MIN_COVER: f64 = 0.5;
+pub const HIGH_ERROR_BLOCK_GAP: usize = 400;
+pub const HIGH_ERROR_MIN_HIT_FRAC: f64 = 0.01;
+
+/// Self-correction k of high-error reads (`assemble correct --k`, in order). At k 17 a read of 13%
+/// error keeps 9% of its k-mers error-free, and on those 13,818 reads (~90x) the first round's
+/// solid count settled on a high-copy peak (71) and kept 5 Mb of 34; from k 15 it kept 30 Mb at
+/// 96.8% identity to the gold (13 kept more but at 92.2%).
+pub const HIGH_ERROR_CORRECT_K: [usize; 2] = [15, 25];
+
+/// Why `long` reads are high-error (`HIGH_ERROR_MAX_Q`), if they are: PacBio subread names in at
+/// least half of the reads looked at, or a mean error of their qualities above Q 11 (reads without
+/// qualities, or with one value for every base, as FASTA turned FASTQ, say nothing).
+fn high_error(long: &[PathBuf]) -> Result<Option<String>> {
+    let Some(path) = long.iter().find(|p| p.is_file() && fs::metadata(p).map_or(false, |m| m.len() > 0)) else {
+        return Ok(None);
+    };
+    let mut reader = needletail::parse_fastx_file(path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let (mut n, mut subread_names) = (0usize, 0usize);
+    let (mut qual_bases, mut err_sum) = (0u64, 0.0f64);
+    let mut q_hist = [0u64; 128];
+    while n < HIGH_ERROR_SAMPLE {
+        let Some(record) = reader.next() else { break };
+        let record = record.with_context(|| format!("malformed record in {}", path.display()))?;
+        n += 1;
+        if is_subread_name(record.id()) {
+            subread_names += 1;
+        }
+        if let Some(q) = record.qual() {
+            for &b in q {
+                q_hist[(b & 0x7f) as usize] += 1;
+                err_sum += 10f64.powf(-(b.saturating_sub(33) as f64) / 10.0);
+            }
+            qual_bases += q.len() as u64;
+        }
+    }
+    if n == 0 {
+        return Ok(None);
+    }
+    if subread_names * 2 >= n {
+        return Ok(Some(format!(
+            "{subread_names} of {n} reads named as PacBio subreads (m<movie>/<zmw>/<start>_<end>)"
+        )));
+    }
+    let uniform = q_hist.iter().copied().max().unwrap_or(0).saturating_mul(1000) >= qual_bases.saturating_mul(999);
+    if qual_bases > 0 && !uniform {
+        let q = -10.0 * (err_sum / qual_bases as f64).max(1e-10).log10();
+        if q < HIGH_ERROR_MAX_Q {
+            return Ok(Some(format!("effective Phred Q {q:.2} < {HIGH_ERROR_MAX_Q} over {n} reads")));
+        }
+    }
+    Ok(None)
+}
+
+/// `m<movie>/<zmw>/<start>_<end>` (a PacBio subread), the name's first word.
+fn is_subread_name(id: &[u8]) -> bool {
+    let word = id.split(|&b| b == b' ' || b == b'\t').next().unwrap_or(&[]);
+    let parts: Vec<&[u8]> = word.split(|&b| b == b'/').collect();
+    let digits = |x: &[u8]| !x.is_empty() && x.iter().all(u8::is_ascii_digit);
+    parts.len() == 3
+        && parts[0].first() == Some(&b'm')
+        && digits(parts[1])
+        && parts[2]
+            .split(|&b| b == b'_')
+            .collect::<Vec<_>>()
+            .as_slice()
+            .len()
+            == 2
+        && parts[2].split(|&b| b == b'_').all(digits)
+}
 
 /// The k of corrected noisy reads' graph is `ASSEMBLE_K_HIGH` unless the graph at `ASSEMBLE_K_LOW`
 /// holds `ASSEMBLE_K_GROWTH` times its sequence or more, which means the higher k lost sequence to
@@ -900,6 +992,7 @@ fn correct(
     reads: &[PathBuf],
     short: Option<&Path>,
     chemistry: crate::r10_correct::OntChemistry,
+    ks: &[usize],
     fasta: &Path,
     salt: u64,
 ) -> Result<Value> {
@@ -913,6 +1006,9 @@ fn correct(
         argv = argv.opt("--short-reads", s);
     } else {
         argv = argv.opt("--chemistry", chemistry.as_arg());
+        for k in ks {
+            argv = argv.opt("--k", k.to_string());
+        }
     }
     argv.run()?;
     let report = read_json(&json)?;
@@ -991,11 +1087,21 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
             .build_global()?;
     }
     let pipeline_name = if short.is_some() { "hybrid" } else { "ont" };
-    let self_chemistry = if short.is_some() {
+    // `run ont` only: `run hybrid` corrects with the short reads
+    let high_error = if short.is_none() { high_error(long)? } else { None };
+    if let Some(why) = &high_error {
+        log(&format!(
+            "high-error long reads ({why}): recruitment with bait cover {HIGH_ERROR_MIN_COVER} \
+             across {HIGH_ERROR_BLOCK_GAP} bp gaps, legacy self-correction from k {:?}",
+            HIGH_ERROR_CORRECT_K
+        ));
+    }
+    let self_chemistry = if short.is_some() || high_error.is_some() {
         crate::r10_correct::OntChemistry::Legacy
     } else {
         o.chemistry
     };
+    let correct_ks: &[usize] = if high_error.is_some() { &HIGH_ERROR_CORRECT_K } else { &[] };
     let organelles: &[&'static str] = match o.organelle {
         OrganelleChoice::Mitochondrion => &["mitochondrion"],
         OrganelleChoice::Plastid => &["plastid"],
@@ -1033,7 +1139,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
             let organelle = organelles[0];
             log(&format!("correcting the supplied {organelle} long reads"));
             let fasta = o.out.join(format!("correct/{organelle}.fasta"));
-            let mut c = correct(long, None, self_chemistry, &fasta, o.salt)?;
+            let mut c = correct(long, None, self_chemistry, correct_ks, &fasta, o.salt)?;
             c["purpose"] = "assembly".into();
             reads.insert(
                 organelle,
@@ -1076,6 +1182,12 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     .each("--reads", long);
                 if o.recruit_max_bases > 0 {
                     argv = argv.opt("--max-bases", o.recruit_max_bases.to_string());
+                }
+                if high_error.is_some() {
+                    argv = argv
+                        .opt("--min-cover", HIGH_ERROR_MIN_COVER.to_string())
+                        .opt("--block-gap", HIGH_ERROR_BLOCK_GAP.to_string())
+                        .opt("--min-hit-frac", HIGH_ERROR_MIN_HIT_FRAC.to_string());
                 }
                 let effective_max_meth = o.max_read_methylation.or_else(|| {
                     if !o.methylation {
@@ -1217,7 +1329,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     }
                     let fasta = o.out.join(format!("correct/round{round}/{organelle}.bait.fasta"));
                     let result = (|| -> Result<(Value, PathBuf)> {
-                        let mut c = correct(&inputs, None, self_chemistry, &fasta, o.salt)?;
+                        let mut c = correct(&inputs, None, self_chemistry, correct_ks, &fasta, o.salt)?;
                         c["purpose"] = "bait".into();
                         c["partial_reads"] = partial.get(organelle).map(|x| x.1).into();
                         let masked = fasta.with_extension("masked.fasta");
@@ -1245,7 +1357,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     ));
                     let fasta = o.out.join(format!("correct/{organelle}.fasta"));
                     let result = (|| -> Result<(Value, PathBuf)> {
-                        let mut c = correct(&r.raw, None, self_chemistry, &fasta, o.salt)?;
+                        let mut c = correct(&r.raw, None, self_chemistry, correct_ks, &fasta, o.salt)?;
                         c["purpose"] = "assembly".into();
                         let masked = fasta.with_extension("masked.fasta");
                         c["tandem_masked_bases"] = mask_tandem_fasta(&fasta, &masked)?.into();
@@ -1280,7 +1392,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                 }
                 log(&format!("self-correcting the {organelle} long reads to assemble"));
                 let fasta = o.out.join(format!("correct/{organelle}.fasta"));
-                match correct(&r.raw, None, self_chemistry, &fasta, o.salt) {
+                match correct(&r.raw, None, self_chemistry, correct_ks, &fasta, o.salt) {
                     Ok(mut c) => { c["purpose"] = "assembly".into(); r.corrected = fasta; r.corrections.push(c); }
                     Err(e) => { *entry = Err(e.context("self correction for assembly")); }
                 }
@@ -1349,6 +1461,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                         &r.raw,
                         Some(&dir.join(format!("{organelle}.fastq"))),
                         crate::r10_correct::OntChemistry::Legacy,
+                        &[],
                         &fasta,
                         o.salt,
                     )?;
@@ -1373,7 +1486,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
             .remove(organelle)
             .unwrap_or_else(|| Err(anyhow::anyhow!("no reads of the {organelle}")))
             .and_then(|r| {
-                assemble(o, long, organelle, &r, &dir, &seeds, &builtin, files.clone(), pipeline_name, t0)
+                assemble(o, long, organelle, &r, &dir, &seeds, &builtin, files.clone(), pipeline_name, high_error.as_deref(), t0)
             });
         match result {
             Ok(report) => {
@@ -1486,6 +1599,7 @@ fn assemble(
     builtin: &BTreeSet<String>,
     mut files: BTreeMap<String, String>,
     pipeline_name: &str,
+    high_error: Option<&str>,
     t0: Instant,
 ) -> Result<Value> {
     let organelle_choice = match organelle {
@@ -1638,6 +1752,13 @@ fn assemble(
         json!({
             "pipeline": pipeline_name,
             "recruit_k": o.recruit_k,
+            "high_error": high_error.map(|why| json!({
+                "reason": why,
+                "min_cover": HIGH_ERROR_MIN_COVER,
+                "block_gap": HIGH_ERROR_BLOCK_GAP,
+                "min_hit_frac": HIGH_ERROR_MIN_HIT_FRAC,
+                "correct_k": HIGH_ERROR_CORRECT_K,
+            })),
             "rounds": r.rounds,
             "raw_reads": r.raw.iter().map(|p| path_str(p)).collect::<Vec<_>>(),
             "corrections": r.corrections,
@@ -2193,6 +2314,38 @@ mod tests {
         assert_eq!(m["long_read"]["rounds"].as_array().unwrap().len(), 1);
         assert_ne!(m["circular"], json!([true]), "no read crosses 11,600-12,400: {m}");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn high_error_reads_are_recognised_by_subread_names_or_quality() {
+        let dir = std::env::temp_dir().join(format!("ovasm-high-error-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, recs: &[(String, String)]| {
+            let p = dir.join(name);
+            let mut w = fs::File::create(&p).unwrap();
+            for (id, q) in recs {
+                let seq = "ACGT".repeat(q.len() / 4 + 1)[..q.len()].to_string();
+                writeln!(w, "@{id}\n{seq}\n+\n{q}").unwrap();
+            }
+            p
+        };
+        let q = |c: char, n: usize| std::iter::repeat(c).take(n).collect::<String>();
+        // PacBio RS II subreads, qualities all '!'... still CLR by name
+        let clr: Vec<_> = (0..50).map(|i| (format!("m150707_013206_42199_c100823782550000001823176011241540_s1_p0/{i}/0_{}", 800 + i), q('!', 40))).collect();
+        assert!(high_error(&[write("clr.fq", &clr)]).unwrap().unwrap().contains("subreads"));
+        // Q 9 noise (CLR/early ONT): high-error; Q 13 (ONT R9): not; one value everywhere (FASTA as FASTQ): not
+        let mixed = |a: char, b: char| (0..50).map(|i| (format!("read{i}"), format!("{}{}", q(a, 20), q(b, 20)))).collect::<Vec<_>>();
+        assert!(high_error(&[write("q9.fq", &mixed('&', '/'))]).unwrap().is_some()); // Q 5 and Q 14
+        assert!(high_error(&[write("q13.fq", &mixed('.', '.'))]).unwrap().is_none()); // uniform Q 13
+        assert!(high_error(&[write("q13b.fq", &mixed('-', '/'))]).unwrap().is_none()); // Q 12 and 14
+        assert!(high_error(&[write("i.fq", &mixed('I', 'I'))]).unwrap().is_none());
+        let fa = dir.join("r.fa");
+        fs::write(&fa, ">r1\nACGTACGT\n").unwrap();
+        assert!(high_error(&[fa]).unwrap().is_none());
+        assert!(is_subread_name(b"m54006_160523_011311/4194370/0_12039 RQ=0.8"));
+        assert!(!is_subread_name(b"m54006_160523_011311/4194370/ccs"));
+        assert!(!is_subread_name(b"SRR3743363.1"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
