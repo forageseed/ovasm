@@ -2288,6 +2288,10 @@ pub(crate) fn lay_read_copies(
         // for the array's four copies of the unit, single reads crossing its self-loop three
         // times (16 reads) 986 bp apart, and the walk u0+ u1+, which passes the self-loop no
         // time: a 22,106 bp circle against the 24,895 bp reference.
+        // Only where the walk holds the array between two other segments: at the end of a linear
+        // walk the reads' crossings give the copies the reads saw, not how far the array goes on
+        // (Ulmus glabra, plastid: an unresolved u3+ u4- fragment, 53 reads crossing the 10,363 bp
+        // u4's self-loop twice, laid u4 twice more, 11,584 -> 32,310 bp).
         for t in 0..n {
             let x = w[t];
             let key = link_key(x, x);
@@ -2296,6 +2300,13 @@ pub(crate) fn lay_read_copies(
             };
             if passes.get(&key).copied().unwrap_or(0) >= want || (circular && n == 1) {
                 continue;
+            }
+            if !circular {
+                let first = (0..=t).rev().take_while(|&i| w[i] == x).last().unwrap_or(t);
+                let last = (t..n).take_while(|&i| w[i] == x).last().unwrap_or(t);
+                if first == 0 || last + 1 == n {
+                    continue;
+                }
             }
             let adds = g.seqs[x.0].len().saturating_sub(overlaps.get(&(x, x)).copied().unwrap_or(0));
             if (adds as f64 - spacing as f64).abs() > (UNIT_SPACING_TOL * spacing as f64).max(50.0) {
@@ -3810,6 +3821,12 @@ mod tests {
         assert!(lay_read_copies(&g, &[a, r, b], true, &need, &next, &ov, &[true; 8]).is_none());
         need.insert(link_key(r, r), (3, 100));
         assert!(lay_read_copies(&g, &[r], true, &need, &next, &ov, &[true; 8]).is_none());
+        // a linear walk lays it between two other segments, never at its ends (Ulmus' plastid
+        // fragment u3+ u4-)
+        let (laid, _, _) = lay_read_copies(&g, &[a, r, b], false, &need, &next, &ov, &[true; 8]).unwrap();
+        assert_eq!(laid, vec![a, r, r, r, r, b]);
+        assert!(lay_read_copies(&g, &[a, r], false, &need, &next, &ov, &[true; 8]).is_none());
+        assert!(lay_read_copies(&g, &[r, b], false, &need, &next, &ov, &[true; 8]).is_none());
     }
 
     /// Anchors A, B, C, D around one repeat R: A->R, C->R, R->B, R->D, plus B->C and D->C.
