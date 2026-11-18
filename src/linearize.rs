@@ -582,6 +582,10 @@ fn bridges(
     Ok((out, self_loops))
 }
 
+/// Least share of the best walk's fitting spans another walk between the same anchor ends needs
+/// to stay (see `spanned_walks`).
+const SPAN_MAJORITY_SHARE: f64 = 0.75;
+
 /// Most walks `spanned_walks` tries from one anchor end.
 const SPANNED_MAX_STEPS: usize = 100_000;
 
@@ -596,6 +600,19 @@ const SPANNED_MAX_STEPS: usize = 100_000;
 /// two segments at 178-212x against 49.7x, depth said 4 copies of each where the 49 reads
 /// across the array, 3,489-3,544 bp between its flanks, say 5, and the circle came out
 /// 20,787 bp of 21,241.
+///
+/// Of the walks between one pair of anchor ends, only those that at least `SPAN_MAJORITY_SHARE`
+/// as many spans fit as the best are kept: the reads' majority length is the molecule's, and the
+/// fewer reads that fit another walk are a minority molecule's (an array's copy number varies
+/// between molecules), a read that left the array early, or one spanning a neighbouring loop
+/// count within the tolerance. Where two lengths are about as common, the reads cannot choose
+/// and both stay for the cover to weigh (Sarcophaga caerulescens, v3 draw: 22 spans at
+/// 2,420-2,480 bp and 21 at 2,880-2,890, one 455 bp unit apart; depth takes the longer, the
+/// 21,241 bp of the reference and PMAT2).
+/// PMAT2 panel, v3 random draws: Pheosia gnoma's 255 bp unit, 8 of 18 spans at 1,560-1,580 bp
+/// and 2 at 2,070, laid at 2,071 (17,468 bp against 16,962 for the reference, PMAT2, HiMT and
+/// oatk); Platycnemis pennipes' 179 bp unit, 5 of 14 at 1,610-1,630 and 3 at 1,250-1,260, laid
+/// at 1,255 (17,362 bp; HiMT 17,717, oatk 17,720).
 fn spanned_walks(
     g: &Graph,
     report: &Value,
@@ -639,6 +656,7 @@ fn spanned_walks(
         }
         let longest = *spans.iter().max().expect("non-empty");
         let bound = longest + (tol * longest as f64).max(50.0) as i64;
+        let from_row = out.len();
         // (walk so far, bases after x's end up to the end of its last segment)
         let mut stack: Vec<(Vec<Oriented>, i64)> = vec![(vec![x], 0)];
         let mut steps = 0;
@@ -671,14 +689,21 @@ fn spanned_walks(
                 }
             }
         }
+        // the majority length between these two anchor ends, and any about as common
+        let most = out[from_row..].iter().map(|(_, n)| *n).max().unwrap_or(0);
+        let mut row_walks = out.split_off(from_row);
+        row_walks.retain(|(_, n)| *n as f64 >= SPAN_MAJORITY_SHARE * most as f64);
+        out.extend(row_walks);
     }
     out.sort();
     Ok(out)
 }
 
 /// Bridges with `spanned_walks` in: each spanned walk (both directions) becomes a read-measured
-/// bridge, and a topological or weak bridge between the same two anchor ends through repeats
-/// that no span fits leaves; returns the canonical spanned walks.
+/// bridge, and any other bridge between the same two anchor ends through repeats leaves, read
+/// walks included (crossings say which segment follows which, not how often a loop is passed:
+/// Pheosia gnoma's read walks went round its unit 1 to 8 times); returns the canonical spanned
+/// walks.
 fn merge_spanned(br: &mut Vec<Bridge>, spanned: &[(Vec<Oriented>, u64)]) -> Vec<Vec<Oriented>> {
     if spanned.is_empty() {
         return Vec::new();
@@ -696,8 +721,7 @@ fn merge_spanned(br: &mut Vec<Bridge>, spanned: &[(Vec<Oriented>, u64)]) -> Vec<
         }
     }
     br.retain(|b| {
-        let unmeasured = b.topological || b.weak;
-        !(unmeasured && b.walk.len() >= 3 && ends.contains(&(b.walk[0], b.walk[b.walk.len() - 1])))
+        !(b.walk.len() >= 3 && ends.contains(&(b.walk[0], b.walk[b.walk.len() - 1])))
             || walks.contains_key(&b.walk)
     });
     for b in br.iter_mut() {
@@ -2825,7 +2849,16 @@ fn run_inner(
     for (s, n) in by_span {
         expected[s] = Some(n);
     }
-    let read_copies = read_copies(&g, &report, p.min_reads)?;
+    let mut read_copies = read_copies(&g, &report, p.min_reads)?;
+    // Where reads span an array from flank to flank, the spanned walk lays its copies and the
+    // crossings add none: a segment can hold several of the unit's copies itself, and then reads
+    // cross its junction more often than the walk passes the link (Bombylius major, PMAT2 panel:
+    // a 1,051 bp segment over a 230 bp unit, 32 of 41 spans at 1,280 bp, the walk passing the
+    // self-loop once and single reads crossing it 4 times laid three units more, 18,494 bp
+    // against 17,804 for the reference and PMAT2, HiMT and oatk).
+    let spanned_inside: FxHashSet<usize> =
+        spanned.iter().flat_map(|w| w[1..w.len() - 1].iter().map(|o| o.0)).collect();
+    read_copies.retain(|&(a, b), _| !(spanned_inside.contains(&a.0) && spanned_inside.contains(&b.0)));
     let mut graph_next: FxHashMap<Oriented, Vec<Oriented>> = FxHashMap::default();
     for &(x, y) in &g.links {
         graph_next.entry(x).or_default().push(y);
@@ -5150,6 +5183,14 @@ mod tests {
         // too few reads (min_reads 2) leave the graph's answer
         let one = run_graph(&gfa, ev(Some(vec![3000])), "ovasm-array-one");
         assert_eq!(length(&one), length(&by_depth));
+        // a minority length (5 reads at eight copies against 8 at ten) is not laid
+        let mixed: Vec<i64> = (0..8).map(|i| 2990 + 2 * i).chain((0..5).map(|i| 2390 + 2 * i)).collect();
+        let majority = run_graph(&gfa, ev(Some(mixed)), "ovasm-array-majority");
+        assert_eq!(length(&majority), 1000 + 10 * 300);
+        // two about as common (6 and 6) both stay, and the cover takes one of them
+        let even: Vec<i64> = (0..6).map(|i| 2990 + 2 * i).chain((0..6).map(|i| 2390 + 2 * i)).collect();
+        let tied = length(&run_graph(&gfa, ev(Some(even)), "ovasm-array-tied"));
+        assert!(tied == 1000 + 10 * 300 || tied == 1000 + 8 * 300, "{tied}");
     }
 
     #[test]
