@@ -2004,6 +2004,14 @@ fn link_key(a: Oriented, b: Oriented) -> (Oriented, Oriented) {
 /// or more, 18 three times or more and 2 four times (one read holds a unit more than the
 /// reference); four crossings laid the unit five times, a 26,050 bp circle (identity 0.956
 /// against the 24,895 bp OZ024793.1), three laid it four times, 25,064 bp (identity 0.993).
+///
+/// A self-loop counts only where `min_reads` reads come into its segment from another and then
+/// cross the self-loop (evidence `traversals`, y x x): a tandem array's reads run from its flank
+/// into the copies (Haliclona: u0+ u1+ u1+, 25 reads), while a single-copy segment that also
+/// closes on itself as a subcircle is passed once by the molecule that holds it, and reads
+/// longer than the subcircle cross its self-loop going round it alone. Its depth cannot tell the
+/// two apart: a read counts a k-mer once however many copies it holds, so Haliclona's
+/// four-copy unit stands at 1.43x the median, below the repeat fold.
 fn read_copies(
     g: &Graph,
     report: &Value,
@@ -2016,10 +2024,27 @@ fn read_copies(
     let Some(rows) = report["link_copies_in_reads"].as_array() else {
         return Ok(out);
     };
+    // reads coming into a segment from another and crossing its self-loop next (y x x)
+    let mut entered: FxHashMap<usize, u64> = FxHashMap::default();
+    for t in report["traversals"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let (Some(path), Some(reads)) = (t["path"].as_str(), t["reads"].as_u64()) else {
+            continue;
+        };
+        let walk: Vec<Oriented> =
+            path.split_whitespace().filter_map(|l| parse_label(&index, l).ok()).collect();
+        for w in walk.windows(3) {
+            if w[0].0 != w[1].0 && w[1] == w[2] {
+                *entered.entry(w[1].0).or_default() += reads;
+            }
+        }
+    }
     for row in rows {
         let spacing = row["median_spacing"].as_i64().unwrap_or(0).max(0) as usize;
         let a = parse_label(&index, row["from"].as_str().context("link copies without from")?)?;
         let b = parse_label(&index, row["to"].as_str().context("link copies without to")?)?;
+        if a == b && entered.get(&a.0).copied().unwrap_or(0) < min_reads.max(1) {
+            continue;
+        }
         let mut by: Vec<(u64, u64)> = row["reads_by_crossings"]
             .as_array()
             .context("link copies without reads_by_crossings")?
@@ -3620,7 +3645,8 @@ mod tests {
         let (g, _, _) = blunt(&[21_089, 986], &[((0, true), (1, true)), ((1, true), (1, true))]);
         let report = |by: &[(u64, u64)]| {
             json!({"link_copies_in_reads": [{"from": "u1-", "to": "u1-", "median_spacing": 986,
-                "reads_by_crossings": by.iter().map(|&(n, r)| json!([n, r])).collect::<Vec<_>>()}]})
+                "reads_by_crossings": by.iter().map(|&(n, r)| json!([n, r])).collect::<Vec<_>>()}],
+                "traversals": [{"path": "u0+ u1+ u1+", "reads": 25}]})
         };
         let key = link_key((1, true), (1, true));
         let copies = |by: &[(u64, u64)], min: u64| read_copies(&g, &report(by), min).unwrap().get(&key).copied();
@@ -3630,6 +3656,11 @@ mod tests {
         // and min_reads still holds the top count back
         assert_eq!(copies(&[(2, 13), (3, 16), (4, 2)], 3), Some((3, 986)));
         assert_eq!(copies(&[(2, 1)], 2), None);
+        // a subcircle: reads cross the self-loop going round the segment alone, none comes into
+        // it from u0 and goes on round it
+        let mut sub = report(&[(2, 4)]);
+        sub["traversals"] = json!([{"path": "u0+ u1+ u0+", "reads": 9}, {"path": "u1+ u1+ u1+", "reads": 4}]);
+        assert_eq!(read_copies(&g, &sub, 2).unwrap().get(&key), None);
     }
 
     /// The Haliclona shape: unique u0, tandem unit u1-u2. The circle u0+ u1- u2+ u1- laid the
