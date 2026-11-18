@@ -1816,6 +1816,287 @@ fn assessment_summary(a: &Value) -> Value {
 }
 
 /// Assemble one organelle's reads into `dir` and write its `summary.json`.
+
+const AUTONOMOUS_CIRCLE_RESCUE_DIR: &str = "autonomous-circles";
+
+/// Pillar 3 (tri-seed): rescue completely protein-gene-less and RNA-less autonomous mitochondrial
+/// circles (e.g. Silene noctiflora non-coding minicircles) by assembling unrecruited `organelle_like`
+/// reads inside `[0.5x, 2.0x]` of the primary mitochondrion's read depth and admitting ONLY
+/// components that close into non-tandem, plastid-free, nuclear-rDNA-free circular chromosomes.
+fn rescue_autonomous_closed_circles(
+    cfg: &RunConfig,
+    recruited: &Recruited,
+    other_reads: &[PathBuf],
+    primary_molecules: &Path,
+    sub_dir: &Path,
+) -> Result<Option<(PathBuf, usize, u64)>> {
+    use rayon::prelude::*;
+    let Some(d_mt) = recruited.recruitment["read_depth"].as_f64().filter(|&d| d > 0.0) else {
+        return Ok(None);
+    };
+    let Some(d_nuc_raw) = recruited.recruitment["depth_gate"]["nuclear_peak_depth"].as_f64().filter(|&d| d > 0.0) else {
+        return Ok(None);
+    };
+    let d_kmer = recruited.recruitment["depth_gate"]["kmer_peak_depth"].as_f64().unwrap_or(0.0);
+    let d_nuc = if d_kmer >= 10.0 && (1.7..=2.5).contains(&(d_nuc_raw / d_kmer)) {
+        d_kmer
+    } else {
+        d_nuc_raw
+    };
+    if d_mt < 3.0 * d_nuc {
+        return Ok(None);
+    }
+    fs::create_dir_all(sub_dir)?;
+
+    // Known k-mers: already-assembled mitochondrion + plastid seeds + recruited plastid reads.
+    let mut known_bait = crate::bait::BaitSet::new(21);
+    let k_idx = known_bait.target("known")?;
+    if primary_molecules.exists() && fs::metadata(primary_molecules)?.len() > 0 {
+        known_bait.add_seed_file(k_idx, primary_molecules)?;
+    }
+    if let Some(pt_seeds) = cfg.seeds.get("plastid") {
+        for p in pt_seeds {
+            if p.exists() && fs::metadata(p)?.len() > 0 {
+                known_bait.add_seed_file(k_idx, p)?;
+            }
+        }
+    }
+    for p in other_reads {
+        if p.exists() && fs::metadata(p)?.len() > 0 {
+            known_bait.add_seed_file(k_idx, p)?;
+        }
+    }
+    known_bait.prepare_lookup();
+
+    let mut gate = crate::seedfree::DepthGate::long_reads(&cfg.reads)?;
+    gate.set_nuclear_depth((d_nuc.round() as u32).max(1), "autonomous_rescue");
+    if let Some(f) = cfg.recruit_gate_fold {
+        gate.set_depth_fold(f);
+    }
+
+    let (lo_d, hi_d) = (0.50 * d_mt, 2.00 * d_mt);
+    let keep_frac = (300.0 / d_mt).min(1.0);
+    let cand_fq = sub_dir.join("candidates.fastq");
+    let mut w = BufWriter::with_capacity(1 << 20, fs::File::create(&cand_fq)?);
+    let (mut cand_reads, mut cand_bases) = (0u64, 0u64);
+    let (rx, reader) = crate::recruit::read_batches(&cfg.reads);
+    for batch in rx {
+        let kept: Vec<&crate::recruit::Rec> = batch
+            .par_iter()
+            .filter(|r| {
+                if r.seq.len() < 1_000 {
+                    return false;
+                }
+                if crate::protein_seed::has_nuclear_rdna_signature(&r.seq) {
+                    return false;
+                }
+                let mut tot = 0usize;
+                let mut hit = 0usize;
+                let mut dist = FxHashSet::default();
+                known_bait.scan_masks(&r.seq, |_, mask| {
+                    tot += 1;
+                    if mask != 0 {
+                        hit += 1;
+                    }
+                });
+                if tot == 0 || (hit as f64 / tot as f64) >= 0.15 {
+                    return false;
+                }
+                for (_, km) in crate::kmer::CanonicalKmers::new(&r.seq, 21) {
+                    dist.insert(km);
+                }
+                if (dist.len() as f64 / tot as f64) < 0.82 {
+                    return false;
+                }
+                let Some(prof) = gate.profile(&r.seq) else {
+                    return false;
+                };
+                prof.organelle_like && (lo_d..=hi_d).contains(&prof.median)
+            })
+            .collect();
+        for r in kept {
+            if keep_frac < 1.0 {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(&r.id, &mut h);
+                let u = (std::hash::Hasher::finish(&h) as f64) / (u64::MAX as f64);
+                if u >= keep_frac {
+                    continue;
+                }
+            }
+            replicate::write_fastq_record(&mut w, &r.id, &r.seq, r.qual.as_deref())?;
+            cand_reads += 1;
+            cand_bases += r.seq.len() as u64;
+        }
+    }
+    reader.join().expect("reader thread panicked")?;
+    w.flush()?;
+
+    let eff_depth = d_mt.min(300.0);
+    if cand_reads < 10 || (cand_bases as f64) < 5_000.0 * eff_depth {
+        return Ok(None);
+    }
+
+    let asm_dir = sub_dir.join("asm");
+    fs::create_dir_all(&asm_dir)?;
+    let cand_slice = std::slice::from_ref(&cand_fq);
+    let mut sub_attempts = GraphAttempts {
+        reads: cand_slice,
+        read_context: None,
+        dir: &asm_dir,
+        read_type: ReadType::Hifi,
+        filter: None,
+        nuclear_share: None,
+        depth_reference: None,
+        experimental_deep_bubble_fraction: None,
+    };
+    let sub_ladder = k_ladder(&mut sub_attempts, true, None)?;
+    let mol_path = asm_dir.join("molecules.fasta");
+    let gfa_path = asm_dir.join("assembly.gfa");
+    if sub_ladder.result().molecules == 0 || !mol_path.exists() || !gfa_path.exists() {
+        return Ok(None);
+    }
+
+    // Check which connected components in assembly.gfa have 0 open ends (`closed == true`).
+    let g = parse_gfa(&gfa_path)?;
+    let n_segs = g.seqs.len();
+    let mut has_out = vec![[false; 2]; n_segs];
+    for &(from, to, _) in &g.links {
+        has_out[from.seg][usize::from(from.rev)] = true;
+        let to_in = flip(to);
+        has_out[to_in.seg][usize::from(to_in.rev)] = true;
+    }
+    let mut adj = vec![Vec::new(); n_segs];
+    for &(from, to, _) in &g.links {
+        adj[from.seg].push(to.seg);
+        adj[to.seg].push(from.seg);
+    }
+    let mut seg_closed_comp = vec![false; n_segs];
+    let mut vis = vec![false; n_segs];
+    for s in 0..n_segs {
+        if vis[s] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut stack = vec![s];
+        vis[s] = true;
+        while let Some(u) = stack.pop() {
+            comp.push(u);
+            for &v in &adj[u] {
+                if !vis[v] {
+                    vis[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        let closed = comp.iter().all(|&u| has_out[u][0] && has_out[u][1]);
+        if closed {
+            for u in comp {
+                seg_closed_comp[u] = true;
+            }
+        }
+    }
+    let mut closed_kmers = FxHashSet::default();
+    for (u, seq) in g.seqs.iter().enumerate() {
+        if seg_closed_comp[u] {
+            for (_, km) in crate::kmer::CanonicalKmers::new(seq, 31) {
+                closed_kmers.insert(km);
+            }
+        }
+    }
+    if closed_kmers.is_empty() {
+        return Ok(None);
+    }
+
+    let panel = Panel::embedded(6, &[])?;
+    let panel_p = crate::panel::PanelParams::default();
+    let text = fs::read_to_string(&mol_path)?;
+    let mut mols: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut cur_h = None;
+    let mut cur_s = Vec::new();
+    for line in text.lines() {
+        if let Some(h) = line.strip_prefix('>') {
+            if let Some(h0) = cur_h.take() {
+                mols.push((h0, std::mem::take(&mut cur_s)));
+            }
+            cur_h = Some(h.to_string());
+        } else {
+            cur_s.extend(line.trim().bytes().map(|b| b.to_ascii_uppercase()));
+        }
+    }
+    if let Some(h0) = cur_h {
+        mols.push((h0, cur_s));
+    }
+
+    let mut verified_bait = crate::bait::BaitSet::new(21);
+    let v_idx = verified_bait.target("verified")?;
+    let mut accepted_circles = 0usize;
+    let mut accepted_bp = 0u64;
+    for (hdr, seq) in &mols {
+        if !hdr.contains("circular=true") || !(5_000..=500_000).contains(&seq.len()) {
+            continue;
+        }
+        if crate::protein_seed::has_nuclear_rdna_signature(seq) {
+            continue;
+        }
+        // Must come from a closed component in assembly.gfa and not be a tandem repeat array.
+        let mut tot31 = 0usize;
+        let mut closed31 = 0usize;
+        let mut dist31 = FxHashSet::default();
+        for (_, km) in crate::kmer::CanonicalKmers::new(seq, 31) {
+            tot31 += 1;
+            dist31.insert(km);
+            if closed_kmers.contains(&km) {
+                closed31 += 1;
+            }
+        }
+        if tot31 == 0 || (closed31 as f64 / tot31 as f64) < 0.95 || (dist31.len() as f64 / tot31 as f64) < 0.85 {
+            continue;
+        }
+        // Veto any plastid circle (other_genes > 0 without mitochondrial genes).
+        let genes = crate::panel::sequence_genes(&panel, &[seq.as_slice()], 80, 5);
+        let mt_genes = genes.iter().filter(|&&(g_id, _)| panel.gene_organelle(g_id) == "mitochondrion").count();
+        let pt_genes = genes.iter().filter(|&&(g_id, _)| panel.gene_organelle(g_id) == "plastid").count();
+        let _ = &panel_p;
+        if pt_genes > 0 && pt_genes >= mt_genes {
+            continue;
+        }
+        verified_bait.add_sequence(v_idx, seq);
+        accepted_circles += 1;
+        accepted_bp += seq.len() as u64;
+    }
+    if accepted_circles == 0 {
+        return Ok(None);
+    }
+    verified_bait.prepare_lookup();
+
+    // Keep only reads covering >= 80% on the verified closed circles.
+    let verified_fq = sub_dir.join("verified.fastq");
+    let mut vw = BufWriter::with_capacity(1 << 20, fs::File::create(&verified_fq)?);
+    let mut kept_v = 0u64;
+    let mut parser = needletail::parse_fastx_file(&cand_fq)?;
+    while let Some(rec) = parser.next() {
+        let rec = rec?;
+        let seq = rec.seq();
+        let mut tot = 0usize;
+        let mut hit = 0usize;
+        verified_bait.scan_masks(&seq, |_, m| {
+            tot += 1;
+            if m != 0 {
+                hit += 1;
+            }
+        });
+        if tot > 0 && (hit as f64 / tot as f64) >= 0.80 {
+            replicate::write_fastq_record(&mut vw, rec.id(), &seq, rec.qual())?;
+            kept_v += 1;
+        }
+    }
+    vw.flush()?;
+    if kept_v == 0 {
+        return Ok(None);
+    }
+    Ok(Some((verified_fq, accepted_circles, accepted_bp)))
+}
+
 fn assemble_organelle(
     cfg: &RunConfig,
     organelle: &str,
@@ -1940,6 +2221,49 @@ fn assemble_organelle(
             )?;
             if !kept {
                 fs::remove_dir_all(&sub)?;
+            }
+        }
+    }
+    // Pillar 3 (tri-seed): autonomous closed-circle topological rescue for non-coding minicircles.
+    if cfg.read_type == ReadType::Hifi
+        && organelle == "mitochondrion"
+        && cfg.seed_lineage == crate::seeddb::Lineage::Landplants
+        && cfg.gated_recruit
+        && ladder.accepted
+    {
+        let sub_auto = dir.join(AUTONOMOUS_CIRCLE_RESCUE_DIR);
+        if let Some((verified_fq, n_circ, bp_circ)) = rescue_autonomous_closed_circles(
+            cfg,
+            recruited,
+            other_reads,
+            &dir.join("molecules.fasta"),
+            &sub_auto,
+        )? {
+            log(&format!(
+                "tri-seed autonomous rescue: found {n_circ} closed non-coding mitochondrial circle(s) ({bp_circ} bp); merging into assembly"
+            ));
+            let merged_dir = sub_auto.join("merged");
+            fs::create_dir_all(&merged_dir)?;
+            let mut with = reads_used.clone();
+            with.push(verified_fq);
+            let mut again = GraphAttempts {
+                reads: &with,
+                dir: &merged_dir,
+                ..attempts
+            };
+            let l = k_ladder(&mut again, true, start)?;
+            if l.accepted && l.result().molecule_bases > ladder.result().molecule_bases {
+                for f in ATTEMPT_FILES {
+                    let (from, to) = (merged_dir.join(f), dir.join(f));
+                    if to.exists() {
+                        fs::remove_file(&to)?;
+                    }
+                    if from.exists() {
+                        fs::rename(&from, &to)?;
+                    }
+                }
+                ladder = l;
+                reads_used = with;
             }
         }
     }

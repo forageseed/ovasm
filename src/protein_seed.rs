@@ -753,6 +753,80 @@ fn class_seeds(
     (counts(forward) || diluted) && !counts(reversed) && span >= MIN_CLUSTER_SPAN
 }
 
+/// Largest span (bases over depth) a depth cluster may stand for to seed the mitochondrion by its
+/// genes' spread (`spread_mitochondrion_seeds`): about twice the largest mitochondrial genomes
+/// known (Cathaya argyrophylla 19.0 Mb in 9 chromosomes, Musa hybrid 18.2 Mb), so that a cluster
+/// of nuclear reads, hundreds of megabases, never seeds by it whatever genes its NUMTs hold.
+pub const MAX_SPREAD_SPAN: f64 = 40.0e6;
+/// Share of the stretches per read its genes would give once each over the cluster's span that a
+/// spread mitochondrion must reach (`spread_mitochondrion_seeds`).
+pub const SPREAD_SHARE: f64 = 0.5;
+
+/// Whether the mitochondrion seeds from a cluster whose genes are spread thin over a large genome:
+/// at least `min_genes` genes (in excess of the reversed control), the reversed control not
+/// counting, the cluster at most `MAX_SPREAD_SPAN`, and its stretches per read `d` at least
+/// `SPREAD_SHARE` of what its genes give where each lies once in the cluster's span: a read of
+/// length `read_len` holds a given gene with probability about read_len / span, so g genes give
+/// g * read_len / span stretches per read (more where a long read holds a gene's stretches in
+/// several frames or exons). The mitochondrion's genes stay about forty while its size runs from
+/// 200 kb to 19 Mb, so `class_seeds`' fixed densities (0.3 per read, or a quarter of it for a
+/// near-complete set) stop at about 3 Mb: Silene noctiflora (DToL, 10 Gb), the 35x cluster of
+/// 5.8 Mb with 22 genes at 0.066 per read (0.035 expected, 1.9 times); Larix sibirica, 83x,
+/// 13.2 Mb, 26 genes at 0.052 (0.027 expected, 1.9 times); neither seeded, both mitochondria
+/// came out under 1% (the reference's 20 and 9 chromosomes covered by reads at 26-43x). A
+/// repeat holding a few genes many times over is far below: the Larix 42,495x cluster seeded the
+/// mitochondrion by `class_seeds` with 5 genes at 0.56 per read over 9.3 kb, where once each they
+/// give 8.0 (0.07 of it); its reads are none of the mitochondrion (59 kb assembled, nothing of the
+/// reference). Mitochondria the fixed densities seed stand at 1.4 (Musa hybrid 197x, 37 genes,
+/// 1.1 Mb) to 7.8 (Amborella trichopoda, 41 genes, 3.4 Mb). The plastid, at most 1.4 Mb and
+/// dense in genes, is not judged so: its genes in a mitochondrial cluster's insertions would
+/// count. Nor are the animal and fungal panels (`landplant` false): their mitochondria are tens
+/// of kilobases, and a cluster of a megabase holding their genes is nuclear (NUMTs). Saved
+/// reports of 662 runs: only animal clusters would newly seed without that, Meta bourneti 49x
+/// (315 kb, 11 genes), Acanthosoma haemorrhoidale 197x (1.1 Mb, 12), Pheosia 25x (989 kb, 11),
+/// Athalia rosae 21x (2.5 Mb, 12), against mitochondria of 15-17 kb; of 530 land-plant runs none
+/// but Carex laevigata 664x, which the diluted density already seeds.
+fn spread_mitochondrion_seeds(
+    forward: (&ClassReport, f64),
+    reversed: (&ClassReport, f64),
+    span: f64,
+    read_len: f64,
+    landplant: bool,
+    p: &PanelParams,
+) -> bool {
+    let spread = |(r, d): (&ClassReport, f64)| {
+        r.genes >= p.min_genes
+            && span > 0.0
+            && d >= SPREAD_SHARE * r.genes as f64 * read_len / span
+    };
+    let counts = |(r, d): (&ClassReport, f64)| r.genes >= p.min_genes && d >= p.min_density;
+    landplant
+        && (MIN_CLUSTER_SPAN..=MAX_SPREAD_SPAN).contains(&span)
+        && spread(forward)
+        && !counts(reversed)
+        && !spread(reversed)
+}
+
+/// Most times a mitochondrion's own repeats stand deeper than its single-copy sequence, as
+/// `recruit::HIGH_COPY_FOLD` takes it: a mitochondrial cluster deeper than that against a cluster
+/// whose genes' spread seeds the mitochondrion is a repeat (`repeat_of_spread_mitochondrion`).
+pub const MITOCHONDRION_REPEAT_FOLD: f64 = 10.0;
+
+/// The depth of the mitochondrion a cluster at `depth` is a repeat of, where its genes do not
+/// spread as a genome's (`spread` false) and it is over `MITOCHONDRION_REPEAT_FOLD` times as deep
+/// as the shallowest cluster whose do (`spread_depths`). The Larix sibirica 42,495x cluster seeded
+/// the mitochondrion by `class_seeds` (5 genes at 0.56 per read over 9.3 kb, 0.07 of their
+/// once-each density) beside the 83x one its 26 genes' spread seeds; its seeds recruited 26,474
+/// reads of it, the target's read depth came out at 35,228x ("standing for 24 kb") and the output
+/// kept 354 of 51,648 recruited reads (fraction 0.007), 60 kb assembled of an 11.7 Mb genome. A
+/// mitochondrion's own repeats stand within the fold: Juncus bufonius 1,878x beside 939x (7 genes,
+/// 0.29), Rubus caesius 1,448x beside 470x (14 genes, 0.22) stay seeds. Of the saved reports of
+/// land-plant runs, only Larix's call goes.
+fn repeat_of_spread_mitochondrion(depth: f64, spread: bool, spread_depths: &[f64]) -> Option<f64> {
+    let anchor = spread_depths.iter().copied().min_by(f64::total_cmp)?;
+    (!spread && depth > MITOCHONDRION_REPEAT_FOLD * anchor).then_some(anchor)
+}
+
 /// Drops from a cluster's `calls`, where both classes count in it, each class some other cluster
 /// seeds alone (`alone`), and returns them. A cluster at the mitochondrion's depth holds plastid
 /// genes in its plastid insertions (MTPTs); where the plastid has a cluster of its own, those are
@@ -856,6 +930,235 @@ fn cluster_gene_counts(
 
 /// Protein seeds for the organelles in `want` (the others are not looked for in the whole-read
 /// scan; depth clusters may still seed them).
+
+/// Universal eukaryotic nuclear 18S/28S rDNA signature 21-mers (absent from plant mitochondria and
+/// plastids) used to veto nuclear 45S rDNA arrays that happen to share an organelle's depth band.
+const NUCLEAR_RDNA_PROBES: &[&[u8; 21]] = &[
+    b"GTAACAAGGTTTCCGTAGGTG",
+    b"CCTGCGGAAGGATCATTGTCG",
+    b"CCTGACCTCGGATCAGGTAGG",
+    b"TACCTGGTTGATCCTGCCAGT",
+    b"GACTCAACACGGGGAAACTCA",
+    b"AGAGGAAGTAAAAGTCGTAAC",
+    b"CCGCTGAACTTAAGCATATCA",
+    b"ACCCGCTGAACTTAAGCATAT",
+];
+
+pub(crate) fn has_nuclear_rdna_signature(seq: &[u8]) -> bool {
+    let mut probe_set = rustc_hash::FxHashSet::default();
+    for &p in NUCLEAR_RDNA_PROBES {
+        for (_, km) in crate::kmer::CanonicalKmers::new(p, 21) {
+            probe_set.insert(km);
+        }
+    }
+    let mut hits = 0usize;
+    for (_, km) in crate::kmer::CanonicalKmers::new(seq, 21) {
+        if probe_set.contains(&km) {
+            hits += 1;
+            if hits >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn non_low_complexity_21mer(mut km: u64) -> bool {
+    // Require at least 6 distinct 3-mers among the 19 3-mers of a 21-mer (42 bits).
+    let mut seen = 0u64;
+    let mut prev_base = 255u8;
+    let mut run = 0usize;
+    for i in 0..21 {
+        let b = ((km >> (2 * (20 - i))) & 3) as u8;
+        if b == prev_base {
+            run += 1;
+            if run >= 6 {
+                return false;
+            }
+        } else {
+            prev_base = b;
+            run = 1;
+        }
+        if i + 3 <= 21 {
+            let tri = (km >> (2 * (18 - i))) & 0x3F;
+            seen |= 1u64 << tri;
+        }
+    }
+    let _ = &mut km;
+    seen.count_ones() >= 6
+}
+
+/// Build (conserved_mt_only_21mers, plastid_21mers) from the embedded 16-mitogenome and 44-plastome
+/// land-plant SeedDB (`in >= 3/16 mitos, 0/44 plastids`). Captures mitochondrial rrn26, rrn18,
+/// rrn5, tRNAs, group II intron cores and conserved intergenic islands on protein-gene-less circles.
+fn build_conserved_landplant_mt_kmers() -> (rustc_hash::FxHashSet<u64>, rustc_hash::FxHashSet<u64>) {
+    let parse_records = |bytes: &[u8]| -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut cur = Vec::new();
+        for line in bytes.split(|&b| b == b'\n') {
+            if line.starts_with(b">") {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.extend(line.iter().copied().filter(|b| !b.is_ascii_whitespace()));
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    };
+    let mut pt_set = rustc_hash::FxHashSet::default();
+    if let Some((_, pt_bytes)) = crate::seeddb::Lineage::Landplants.fasta("plastid") {
+        for rec in parse_records(pt_bytes) {
+            for (_, km) in crate::kmer::CanonicalKmers::new(&rec, 21) {
+                pt_set.insert(km);
+            }
+        }
+    }
+    let mut counts: FxHashMap<u64, u8> = FxHashMap::default();
+    if let Some((_, mt_bytes)) = crate::seeddb::Lineage::Landplants.fasta("mitochondrion") {
+        for rec in parse_records(mt_bytes) {
+            let mut per_rec = rustc_hash::FxHashSet::default();
+            for (_, km) in crate::kmer::CanonicalKmers::new(&rec, 21) {
+                if !pt_set.contains(&km) && non_low_complexity_21mer(km) {
+                    per_rec.insert(km);
+                }
+            }
+            for km in per_rec {
+                let e = counts.entry(km).or_insert(0);
+                *e = e.saturating_add(1);
+            }
+        }
+    }
+    let conserved: rustc_hash::FxHashSet<u64> = counts
+        .into_iter()
+        .filter_map(|(km, c)| (c >= 3).then_some(km))
+        .collect();
+    (conserved, pt_set)
+}
+
+/// Pillar 2 of 3-in-1 seeding: supplement protein CDS seeds with conserved mitochondrial non-plastid
+/// 21-mer islands (rRNAs, tRNAs, intron cores) on `organelle_like` reads inside `[0.45x, 2.5x]` of
+/// the protein-seeded mitochondrial anchor depth, vetoing plastid and nuclear 45S rDNA reads.
+fn supplement_conserved_mt_nucleotide_seeds(
+    inputs: &[PathBuf],
+    liked: &[(u64, f64, u64)],
+    already_seeded_ids: &rustc_hash::FxHashSet<Vec<u8>>,
+    mt_anchor_depth: f64,
+    flank: usize,
+    mt_seed_path: &Path,
+) -> Result<(usize, u64)> {
+    const MIN_CONSERVED_HITS: usize = 10;
+    const MIN_HIT_SPAN: usize = 80;
+    const MAX_RNA_SEED_READS: usize = 2500;
+    let (lo_d, hi_d) = (0.45 * mt_anchor_depth, 2.50 * mt_anchor_depth);
+    let eligible_ordinals: rustc_hash::FxHashSet<u64> = liked
+        .iter()
+        .filter(|&&(_, m, _)| (lo_d..=hi_d).contains(&m))
+        .take(80_000)
+        .map(|&(ord, _, _)| ord)
+        .collect();
+    if eligible_ordinals.is_empty() {
+        return Ok((0, 0));
+    }
+    let (conserved_mt, pt_set) = build_conserved_landplant_mt_kmers();
+    if conserved_mt.is_empty() {
+        return Ok((0, 0));
+    }
+    let mut out_crops: Vec<(Vec<u8>, usize, usize, Vec<u8>)> = Vec::new();
+    let (rx, reader) = read_batches(inputs);
+    let mut ordinal = 0u64;
+    for batch in rx {
+        let first = ordinal;
+        ordinal += batch.len() as u64;
+        if out_crops.len() >= MAX_RNA_SEED_READS {
+            continue;
+        }
+        let cand: Vec<&Rec> = batch
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| eligible_ordinals.contains(&(first + i as u64)).then_some(r))
+            .collect();
+        if cand.is_empty() {
+            continue;
+        }
+        let found: Vec<(Vec<u8>, usize, usize, Vec<u8>)> = cand
+            .par_iter()
+            .filter_map(|r| {
+                let short_id = r.id.split(|&b| b == b' ' || b == b'	').next().unwrap_or(&r.id);
+                if already_seeded_ids.contains(short_id) {
+                    return None;
+                }
+                if has_nuclear_rdna_signature(&r.seq) {
+                    return None;
+                }
+                let mut total_km = 0usize;
+                let mut pt_hits = 0usize;
+                let mut mt_distinct = rustc_hash::FxHashSet::default();
+                let mut all_distinct = rustc_hash::FxHashSet::default();
+                let (mut lo_pos, mut hi_pos) = (usize::MAX, 0usize);
+                for (pos, km) in crate::kmer::CanonicalKmers::new(&r.seq, 21) {
+                    total_km += 1;
+                    all_distinct.insert(km);
+                    if pt_set.contains(&km) {
+                        pt_hits += 1;
+                    } else if conserved_mt.contains(&km) {
+                        mt_distinct.insert(km);
+                        lo_pos = lo_pos.min(pos);
+                        hi_pos = hi_pos.max(pos + 21);
+                    }
+                }
+                if total_km < 100 {
+                    return None;
+                }
+                // Non-tandem (>= 80% distinct 21-mers) and < 5% plastid k-mers
+                if (all_distinct.len() as f64 / total_km as f64) < 0.80 {
+                    return None;
+                }
+                if (pt_hits as f64 / total_km as f64) >= 0.05 {
+                    return None;
+                }
+                if mt_distinct.len() >= MIN_CONSERVED_HITS && hi_pos > lo_pos && (hi_pos - lo_pos) >= MIN_HIT_SPAN {
+                    let a = lo_pos.saturating_sub(flank);
+                    let b = hi_pos.saturating_add(flank).min(r.seq.len());
+                    Some((short_id.to_vec(), a, b, r.seq[a..b].to_vec()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for item in found {
+            if out_crops.len() < MAX_RNA_SEED_READS {
+                out_crops.push(item);
+            }
+        }
+    }
+    reader.join().expect("reader thread panicked")?;
+    if out_crops.is_empty() {
+        return Ok((0, 0));
+    }
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(mt_seed_path)?;
+    let mut w = std::io::BufWriter::new(file);
+    let mut added_bases = 0u64;
+    for (id, a, b, crop_seq) in &out_crops {
+        w.write_all(b">")?;
+        w.write_all(id)?;
+        writeln!(w, " rna_conserved=true span={a}-{b}")?;
+        w.write_all(crop_seq)?;
+        w.write_all(b"
+")?;
+        added_bases += crop_seq.len() as u64;
+    }
+    w.flush()?;
+    eprintln!(
+        "[ovasm] protein seeds (tri-seed): supplemented {} conserved mitochondrial RNA/non-coding seed crops ({} bp) in [{:.0}x, {:.0}x]",
+        out_crops.len(), added_bases, lo_d, hi_d
+    );
+    Ok((out_crops.len(), added_bases))
+}
+
 pub fn run(
     inputs: &[PathBuf],
     panel: &Panel,
@@ -886,7 +1189,17 @@ pub fn run(
             let d = ((gate.report.sketch_bases as f64 / g as f64).round() as u32).max(1);
             gate.set_nuclear_depth(d, "genome size")
         }
-        (None, None) => {}
+        (None, None) => {
+            // Diploid-hybrid / repeat-rich libraries (e.g. Musa hybrid: read-median peak 46x at
+            // 2 copies vs k-mer peak 23x at 1 copy, mitochondrial chromosomes at 69-150x): align
+            // with `recruit::extension_nuclear` so 3x-nuclear mitochondrial chromosomes enter
+            // `liked` instead of being masked behind a single deeper subcircle.
+            let (reads_pk, kmers_pk) = (gate.nuclear_peak_depth, gate.report.kmer_peak_depth);
+            let ratio = f64::from(reads_pk) / f64::from(kmers_pk.max(1));
+            if gate.report.nuclear_source == "reads" && kmers_pk >= 10 && (1.7..=2.5).contains(&ratio) {
+                gate.set_nuclear_depth(kmers_pk, "kmer_peak_two_copy");
+            }
+        }
     }
     if let Some(f) = p.depth_fold {
         gate.set_depth_fold(f);
@@ -961,6 +1274,7 @@ pub fn run(
         FxHashMap::default();
     let mut seeds = FxHashMap::default();
     let (mut seed_reads, mut seed_bases) = (FxHashMap::default(), FxHashMap::default());
+    let mut already_seeded_mt_ids: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
     let mut clusters = Vec::new();
     // Each cluster's calls first: a class seeded by a cluster of its own elsewhere is not seeded
     // from a cluster both classes count in (`insertion_calls`).
@@ -1003,27 +1317,40 @@ pub fn run(
         // reversed control seeds from its reads, also where both count (a cluster holding parts of
         // both genomes at one depth)
         let span = cluster_bases[c] as f64 / 2f64.powf(peak);
+        let read_len = cluster_bases[c] as f64 / cluster_reads[c].max(1) as f64;
+        // the land-plant panel is the one with plastid genes
+        let landplant = panel.organelle_gene_count("plastid") > 0;
+        let spread = spread_mitochondrion_seeds((&mitochondrion, md), (&cm, cmd), span, read_len, landplant, &p.panel);
         let legacy_calls: Vec<&'static str> = [((&mitochondrion, md), (&cm, cmd), pd), ((&plastid, pd), (&cp, cpd), md)]
             .iter()
             .zip(ORGANELLES)
             .filter(|((fwd, rev, other), o)| {
                 class_seeds(*fwd, *rev, span, panel.organelle_gene_count(o), *other, &p.panel)
+                    || (*o == "mitochondrion" && spread)
             })
             .map(|(_, o)| o)
             .collect();
         (mine, classes, gene_evidence, gene_set_evidence, mitochondrion, plastid, md, pd, call,
-         cm, cp, ccall, span, n, legacy_calls)
+         cm, cp, ccall, span, n, legacy_calls, spread)
     }).collect();
     let alone: Vec<&'static str> = judged.iter()
         .filter(|j| j.14.len() == 1)
         .map(|j| j.14[0])
         .collect();
+    let spread_depths: Vec<f64> = peaks.iter().zip(&judged)
+        .filter(|(_, j)| j.15)
+        .map(|(&peak, _)| 2f64.powf(peak))
+        .collect();
     for (c, (&peak, j)) in peaks.iter().zip(judged).enumerate() {
         let (mine, classes, gene_evidence, gene_set_evidence, mitochondrion, plastid, md, pd, call,
-             cm, cp, ccall, span, n, mut legacy_calls) = j;
+             cm, cp, ccall, span, n, mut legacy_calls, spread) = j;
         let dropped = insertion_calls(&mut legacy_calls, &alone);
         if !dropped.is_empty() {
             eprintln!("[ovasm] protein seeds: cluster {} ({:.0}x) holds {:?} genes beside its other class, and a cluster of their own seeds them: insertions, not seeds", c + 1, 2f64.powf(peak), dropped);
+        }
+        if let Some(anchor) = repeat_of_spread_mitochondrion(2f64.powf(peak), spread, &spread_depths).filter(|_| legacy_calls.contains(&"mitochondrion")) {
+            legacy_calls.retain(|&o| o != "mitochondrion");
+            eprintln!("[ovasm] protein seeds: cluster {} ({:.0}x) counts mitochondrial genes but is over {MITOCHONDRION_REPEAT_FOLD} times as deep as the mitochondrion its genes' spread seeds ({anchor:.0}x): a repeat, not a seed", c + 1, 2f64.powf(peak));
         }
         let nominated = gene_set_evidence.as_deref().filter(|_| paired_candidates)
             .map(|rows| nominated_organelle_sets(rows, want, p.panel.min_genes));
@@ -1051,8 +1378,12 @@ pub fn run(
                     seeds.insert(organelle, path);
                 }
                 let w = fasta.get_mut(organelle).expect("just inserted");
+                let short_id = id.split(|&b| b == b' ' || b == b'\t').next().unwrap_or(id);
+                if organelle == "mitochondrion" {
+                    already_seeded_mt_ids.insert(short_id.to_vec());
+                }
                 w.write_all(b">")?;
-                w.write_all(id.split(|&b| b == b' ' || b == b'\t').next().unwrap_or(id))?;
+                w.write_all(short_id)?;
                 writeln!(w, " cluster={} span={}-{}", c + 1, a, b)?;
                 w.write_all(&seq[a..b])?;
                 w.write_all(b"\n")?;
@@ -1093,6 +1424,34 @@ pub fn run(
     }
     for (_, mut w) in fasta {
         w.flush()?;
+    }
+    // Pillar 2 (tri-seed): when land-plant mitochondrion has a protein-seeded cluster anchor,
+    // supplement conserved mitochondrial RNA/non-coding 21-mer crops from `[0.45x, 2.5x]` reads.
+    if panel.organelle_gene_count("plastid") > 0
+        && !paired_candidates
+        && want.contains(&"mitochondrion")
+    {
+        if let Some(mt_path) = seeds.get("mitochondrion").cloned() {
+            let mt_depths: Vec<f64> = clusters
+                .iter()
+                .filter(|c| c.seeded.contains(&"mitochondrion"))
+                .map(|c| c.depth)
+                .collect();
+            if let Some(&anchor_d) = mt_depths.iter().min_by(|a, b| a.total_cmp(b)) {
+                let (extra_n, extra_b) = supplement_conserved_mt_nucleotide_seeds(
+                    inputs,
+                    &liked,
+                    &already_seeded_mt_ids,
+                    anchor_d,
+                    p.flank,
+                    &mt_path,
+                )?;
+                if extra_n > 0 {
+                    *seed_reads.entry("mitochondrion").or_insert(0) += extra_n;
+                    *seed_bases.entry("mitochondrion").or_insert(0) += extra_b;
+                }
+            }
+        }
     }
     // organelles no cluster seeded: every read, without the depth gate
     let missing: Vec<&'static str> = want
@@ -2017,6 +2376,20 @@ mod tests {
     }
 
     #[test]
+    fn a_mitochondrial_cluster_far_deeper_than_a_spread_one_is_a_repeat() {
+        // Larix sibirica: 42,495x beside the 83x cluster its genes' spread seeds
+        assert_eq!(repeat_of_spread_mitochondrion(42_495.0, false, &[83.0]), Some(83.0));
+        // the mitochondrion's own repeats: Juncus bufonius 1,878x beside 939x, Rubus caesius 1,448x beside 470x
+        assert_eq!(repeat_of_spread_mitochondrion(1_878.0, false, &[939.0]), None);
+        assert_eq!(repeat_of_spread_mitochondrion(1_448.0, false, &[470.0]), None);
+        // a cluster that spreads itself stays, and none without a spread cluster to weigh against
+        assert_eq!(repeat_of_spread_mitochondrion(42_495.0, true, &[83.0]), None);
+        assert_eq!(repeat_of_spread_mitochondrion(42_495.0, false, &[]), None);
+        // weighed against the shallowest spread cluster
+        assert_eq!(repeat_of_spread_mitochondrion(5_000.0, false, &[790.0, 83.0]), Some(83.0));
+    }
+
+    #[test]
     fn a_class_seeded_alone_elsewhere_is_no_seed_of_a_mixed_cluster() {
         // Convolvulus arvensis: plastid clusters of their own, the 470x mitochondrial cluster
         // counting plastid insertions too
@@ -2048,6 +2421,30 @@ mod tests {
         // too thin even for a near-complete set, or counting reversed too
         assert!(!class_seeds((&class(34, 100), 0.05), (&none, 0.0), 2_911_120.0, 42, 0.0, &p));
         assert!(!class_seeds((&class(34, 584), 0.195), (&class(9, 900), 0.4), 2_911_120.0, 42, 0.0, &p));
+    }
+
+    #[test]
+    fn a_large_mitochondrion_seeds_by_the_spread_of_its_genes() {
+        let p = PanelParams::default();
+        let none = class(0, 0);
+        // Silene noctiflora 35x: 22 genes at 0.066 per read over 5.8 Mb, reads 9.3 kb
+        assert!(!class_seeds((&class(22, 198), 0.066), (&none, 0.0), 5_786_754.0, 42, 0.003, &p));
+        assert!(spread_mitochondrion_seeds((&class(22, 198), 0.066), (&none, 0.0), 5_786_754.0, 9_261.0, true, &p));
+        // Larix sibirica 83x: 26 genes at 0.052 over 13.2 Mb, reads 13.6 kb
+        assert!(spread_mitochondrion_seeds((&class(26, 156), 0.052), (&none, 0.0), 13_224_071.0, 13_550.0, true, &p));
+        // the Larix 42,495x repeat: 5 genes at 0.56 over 9.3 kb would give 8.0 once each
+        assert!(!spread_mitochondrion_seeds((&class(5, 1680), 0.56), (&none, 0.0), 9_347.0, 15_003.0, true, &p));
+        // too few genes, or counting reversed too
+        assert!(!spread_mitochondrion_seeds((&class(4, 198), 0.066), (&none, 0.0), 5_786_754.0, 9_261.0, true, &p));
+        assert!(!spread_mitochondrion_seeds((&class(22, 198), 0.066), (&class(22, 198), 0.066), 5_786_754.0, 9_261.0, true, &p));
+        // a nuclear cluster, however its NUMTs spread: beyond the largest mitochondria
+        assert!(!spread_mitochondrion_seeds((&class(30, 300), 0.1), (&none, 0.0), 400_000_000.0, 15_000.0, true, &p));
+        // Musa hybrid 197x and Amborella trichopoda 790x pass too (they seed by `class_seeds` anyway)
+        assert!(spread_mitochondrion_seeds((&class(37, 2000), 0.667), (&none, 0.0), 1_062_304.0, 13_858.0, true, &p));
+        assert!(spread_mitochondrion_seeds((&class(41, 6588), 2.196), (&none, 0.0), 3_377_292.0, 23_312.0, true, &p));
+        // never for the animal panel: Athalia rosae 21x, 12 genes over 2.5 Mb, its mitochondrion 16 kb
+        assert!(spread_mitochondrion_seeds((&class(12, 411), 0.137), (&none, 0.0), 2_481_533.0, 13_000.0, true, &p));
+        assert!(!spread_mitochondrion_seeds((&class(12, 411), 0.137), (&none, 0.0), 2_481_533.0, 13_000.0, false, &p));
     }
 
     fn scan(seeds: &[(&'static str, usize, usize)]) -> WholeReadScan {

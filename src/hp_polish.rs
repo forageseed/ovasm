@@ -214,18 +214,115 @@ fn em_lengths(runs: &[(usize, &[u32; MAX_RUN + 1])], start: &[u32]) -> (Vec<u32>
         let mut logprior = vec![vec![f64::NEG_INFINITY; MAX_RUN + 1]; 2];
         for c in 0..2 {
             let runs_c: u64 = prior[c].iter().sum();
+            // Empirical probabilities P(o | l) before log, so sparse/unobserved long runs can
+            // extrapolate smoothly from the highest well-sampled anchor length.
+            let mut prob = vec![[0.0f64; MAX_RUN + 1]; MAX_RUN + 1];
+            let mut anchor_l = 0usize;
             for l in 1..=MAX_RUN {
                 if prior[c][l] > 0 {
                     logprior[c][l] = (prior[c][l] as f64 / runs_c as f64).ln();
                 }
-                // add-half smoothing: a call never seen at this length is unlikely, not impossible
                 let n: u64 = counts[c][l].iter().sum();
                 let denom = n as f64 + 0.5 * (MAX_RUN + 1) as f64;
                 for o in 0..=MAX_RUN {
-                    logp[c][l][o] = ((counts[c][l][o] as f64 + 0.5) / denom).ln();
+                    prob[l][o] = (counts[c][l][o] as f64 + 0.5) / denom;
                 }
-                if l <= 12 && n > 0 {
-                    exact[c][l] = counts[c][l][l] as f64 / n as f64;
+                if l >= 4 && prior[c][l] >= 8 && n >= 80 {
+                    anchor_l = l;
+                }
+            }
+            // Parametric extrapolation for sparse/unobserved long runs (l > anchor_l):
+            // 1. Geometric tail prior ratio r_c fit from adjacent well-sampled lengths (clamped to [0.15, 0.50]).
+            // 2. Per-added-base slippage kernel: each extra homopolymer base is read as +1 base
+            //    with probability (1 - q_del - q_ins), deleted (+0 shift, i.e. 1 short) with q_del,
+            //    or over-called (+2 shift, i.e. 1 long) with q_ins, fit from mean call deficit growth.
+            if anchor_l >= 4 && runs_c > 0 {
+                let mut ratios = Vec::new();
+                for l in 3..=anchor_l {
+                    if prior[c][l - 1] >= 8 && prior[c][l] >= 3 {
+                        ratios.push(prior[c][l] as f64 / prior[c][l - 1] as f64);
+                    }
+                }
+                let r_prior = if ratios.is_empty() {
+                    0.30
+                } else {
+                    ratios.sort_by(f64::total_cmp);
+                    ratios[ratios.len() / 2].clamp(0.15, 0.50)
+                };
+                let mean_deficit = |l: usize| -> Option<f64> {
+                    let n: u64 = counts[c][l].iter().sum();
+                    if n < 50 {
+                        return None;
+                    }
+                    let mean_o: f64 = counts[c][l]
+                        .iter()
+                        .enumerate()
+                        .map(|(o, &v)| o as f64 * v as f64)
+                        .sum::<f64>()
+                        / n as f64;
+                    Some((l as f64 - mean_o).max(0.0))
+                };
+                let d_hi = mean_deficit(anchor_l).unwrap_or(0.06 * anchor_l as f64);
+                let d_lo = mean_deficit(anchor_l.saturating_sub(2).max(2)).unwrap_or(0.0);
+                let span_l = (anchor_l - anchor_l.saturating_sub(2).max(2)).max(1) as f64;
+                let q_del = ((d_hi - d_lo) / span_l).clamp(0.04, 0.22);
+                let q_ins = 0.015f64;
+                let q_keep = (1.0 - q_del - q_ins).max(0.50);
+
+                let mut extrap = prob[anchor_l];
+                let mut lp_tail = logprior[c][anchor_l];
+                for l in (anchor_l + 1)..=MAX_RUN {
+                    lp_tail += r_prior.ln();
+                    // Convolve previous true length (l - 1) distribution with 1 added base:
+                    // keep -> o + 1, deleted -> o + 0, over-called -> o + 2.
+                    let mut next_p = [0.0f64; MAX_RUN + 1];
+                    for o in 0..=MAX_RUN {
+                        let p0 = extrap[o];
+                        if p0 == 0.0 {
+                            continue;
+                        }
+                        next_p[o] += p0 * q_del;
+                        next_p[(o + 1).min(MAX_RUN)] += p0 * q_keep;
+                        next_p[(o + 2).min(MAX_RUN)] += p0 * q_ins;
+                    }
+                    let sum_p: f64 = next_p.iter().sum();
+                    if sum_p > 0.0 {
+                        for x in &mut next_p {
+                            *x /= sum_p;
+                        }
+                    }
+                    extrap = next_p;
+                    if prior[c][l] == 0 {
+                        logprior[c][l] = lp_tail;
+                    } else if prior[c][l] < 5 {
+                        let w = prior[c][l] as f64 / 5.0;
+                        let emp_lp = (prior[c][l] as f64 / runs_c as f64).ln();
+                        logprior[c][l] = w * emp_lp + (1.0 - w) * lp_tail;
+                    }
+                    let n_obs: u64 = counts[c][l].iter().sum();
+                    if n_obs < 150 {
+                        // Blend empirical counts with pseudo-count weight PSEUDO from extrapolated model.
+                        const PSEUDO: f64 = 40.0;
+                        let denom = n_obs as f64 + PSEUDO + 0.5 * (MAX_RUN + 1) as f64;
+                        for o in 0..=MAX_RUN {
+                            prob[l][o] = (counts[c][l][o] as f64 + PSEUDO * extrap[o] + 0.5) / denom;
+                        }
+                    }
+                }
+            }
+            for l in 1..=MAX_RUN {
+                for o in 0..=MAX_RUN {
+                    logp[c][l][o] = prob[l][o].max(1e-12).ln();
+                }
+                let n: u64 = counts[c][l].iter().sum();
+                if l <= 12 {
+                    exact[c][l] = if n > 0 {
+                        counts[c][l][l] as f64 / n as f64
+                    } else if anchor_l >= 4 && l > anchor_l {
+                        prob[l][l]
+                    } else {
+                        0.0
+                    };
                 }
             }
         }
@@ -606,5 +703,48 @@ mod tests {
         assert_eq!(rep.molecules[0].runs_shortened, 0);
         assert!(rep.molecules[0].runs_lengthened > 0);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unseen_mode_eleven_is_recovered_by_extrapolation_without_lengthening_tens() {
+        let mut seed = 29u64;
+        let p = |l: usize| -> Vec<(usize, f64)> {
+            match l {
+                11 => vec![(9, 0.14), (10, 0.46), (11, 0.36), (12, 0.04)],
+                10 => vec![(8, 0.12), (9, 0.40), (10, 0.43), (11, 0.05)],
+                9 => vec![(7, 0.10), (8, 0.33), (9, 0.51), (10, 0.06)],
+                8 => vec![(6, 0.07), (7, 0.27), (8, 0.60), (9, 0.06)],
+                7 => vec![(5, 0.05), (6, 0.21), (7, 0.69), (8, 0.05)],
+                6 => vec![(5, 0.16), (6, 0.80), (7, 0.04)],
+                5 => vec![(4, 0.11), (5, 0.86), (6, 0.03)],
+                4 => vec![(3, 0.06), (4, 0.92), (5, 0.02)],
+                3 => vec![(2, 0.03), (3, 0.95), (4, 0.02)],
+                _ => vec![(1, 0.02), (2, 0.97), (3, 0.01)],
+            }
+        };
+        let mut dist = Vec::new();
+        for (l, n) in [(2, 3000), (3, 1000), (4, 350), (5, 130), (6, 55), (7, 25), (8, 12), (9, 5), (10, 4), (11, 3)] {
+            dist.extend(std::iter::repeat(l).take(n));
+        }
+        let mut seen = Vec::new();
+        for &l in &dist {
+            let mut s = [0u32; MAX_RUN + 1];
+            for _ in 0..60 {
+                let mut u = lcg(&mut seed);
+                for (o, w) in p(l) {
+                    if u < w { s[o] += 1; break; }
+                    u -= w;
+                }
+            }
+            seen.push(s);
+        }
+        let start: Vec<u32> = seen.iter().map(|s| judge(1, s, 1).unwrap()).collect();
+        assert_eq!(start.iter().filter(|&&c| c == 11).count(), 0, "no run starts at mode 11");
+        let runs: Vec<(usize, &[u32; MAX_RUN + 1])> = seen.iter().map(|s| (0, s)).collect();
+        let (call, _, _) = em_lengths(&runs, &start);
+        let elevens = call.iter().zip(&dist).filter(|(&c, &t)| t == 11 && c == 11).count();
+        let tens_ok = call.iter().zip(&dist).filter(|(&c, &t)| t == 10 && c == 10).count();
+        assert!(elevens >= 2, "extrapolated model recovers true 11s: {elevens}/3");
+        assert!(tens_ok >= 3, "true 10s are not over-lengthened to 11: {tens_ok}/4");
     }
 }
