@@ -36,6 +36,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::evidence::{flip, parse_gfa, Graph, Oriented};
+use crate::kmer::CanonicalKmers;
 
 #[cfg(test)]
 #[path = "multichrom_diagnostics.rs"]
@@ -601,6 +602,45 @@ const SPANNED_MAX_STEPS: usize = 100_000;
 /// across the array, 3,489-3,544 bp between its flanks, say 5, and the circle came out
 /// 20,787 bp of 21,241.
 ///
+/// An anchor whose 21-mers lie at least this share in the repeat segments is a copy of a repeat,
+/// not a unique place a read can be pinned to (`repeat_like_anchors`).
+const REPEAT_LIKE_SHARE: f64 = 0.8;
+const REPEAT_LIKE_K: usize = 21;
+
+/// Anchors (segments outside `repeat`) that are copies of a repeat: most of their k-mers are in
+/// the repeat segments. Depth makes them anchors (an array's last copy, read less often than the
+/// copies inside), but a read that stops anywhere in the array finds one of its copies there, so
+/// the spans the evidence measures to such an anchor are where the reads stopped, not where the
+/// array ends. Athalia rosae (PMAT2 panel, v3 draw): u4, 414 bp at 13x, is the last copy of the
+/// control region's 603 bp unit (u1-u5 agree at 98-100%); of the 16 spans from u0 to u4, 13 were
+/// 590-1,816 bp and one 6,056, the majority laid one copy (17,741 bp), and the two reads that hold
+/// both ends of u0 carry 7,541 and 7,561 bp, 12.5 units, where depth lays 12 (24,374 bp).
+fn repeat_like_anchors(g: &Graph, repeat: &[bool]) -> Vec<bool> {
+    let mut rep: FxHashSet<u64> = FxHashSet::default();
+    for (i, s) in g.seqs.iter().enumerate() {
+        if repeat[i] {
+            rep.extend(CanonicalKmers::new(s, REPEAT_LIKE_K).map(|(_, k)| k));
+        }
+    }
+    g.seqs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            if repeat[i] || rep.is_empty() {
+                return false;
+            }
+            let mine: FxHashSet<u64> = CanonicalKmers::new(s, REPEAT_LIKE_K).map(|(_, k)| k).collect();
+            // a low-complexity anchor (fewer distinct k-mers than half its length) shares k-mers with
+            // anything of the same composition: no evidence that it copies the repeat
+            if mine.is_empty() || mine.len() * 2 < s.len().saturating_sub(REPEAT_LIKE_K - 1) {
+                return false;
+            }
+            let hit = mine.iter().filter(|k| rep.contains(k)).count();
+            hit as f64 >= REPEAT_LIKE_SHARE * mine.len() as f64
+        })
+        .collect()
+}
+
 /// Of the walks between one pair of anchor ends, only those that at least `SPAN_MAJORITY_SHARE`
 /// as many spans fit as the best are kept: the reads' majority length is the molecule's, and the
 /// fewer reads that fit another walk are a minority molecule's (an array's copy number varies
@@ -623,6 +663,7 @@ fn spanned_walks(
         return Ok(Vec::new());
     };
     let tol = report["params"]["spacing_tol"].as_f64().unwrap_or(0.05);
+    let copies = repeat_like_anchors(g, repeat);
     let index: FxHashMap<&str, usize> = g
         .names
         .iter()
@@ -651,7 +692,7 @@ fn spanned_walks(
             .iter()
             .filter_map(Value::as_i64)
             .collect();
-        if (spans.len() as u64) < min_reads || repeat[x.0] || repeat[y.0] {
+        if (spans.len() as u64) < min_reads || repeat[x.0] || repeat[y.0] || copies[x.0] || copies[y.0] {
             continue;
         }
         let longest = *spans.iter().max().expect("non-empty");
@@ -5166,6 +5207,51 @@ mod tests {
         .unwrap();
         std::fs::remove_dir_all(&dir).ok();
         r
+    }
+
+    #[test]
+    fn spans_to_an_anchor_that_copies_the_repeat_unit_do_not_choose_the_array() {
+        // A linear molecule A, then a 300 bp unit R that loops on itself, then E: E is the
+        // array's last copy (R's sequence) at a lower depth, so an anchor. Reads that stop
+        // inside the array are placed at E: eight spans fit one copy and two fit ten. They must
+        // not lay one copy; the graph's answer (depth) stands, as without spans.
+        // pseudo-random sequences: seq() repeats every 12 bases, so all its segments share k-mers
+        let s = |n: usize, seed: u64| {
+            let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    b"ACGT"[(x >> 33) as usize % 4] as char
+                })
+                .collect::<String>()
+        };
+        let unit = s(300, 7);
+        let gfa = format!(
+            "H\tVN:Z:1.0\nS\tA\t{}\nS\tR\t{}\nS\tE\t{}\nL\tA\t+\tR\t+\t0M\nL\tR\t+\tR\t+\t0M\nL\tR\t+\tE\t+\t0M\n",
+            s(1000, 1),
+            unit,
+            unit
+        );
+        let ev = |spans: Option<Vec<i64>>| {
+            let mut v = json!({
+                "repeat_segments": ["R"],
+                "segment_depths": {"A": 50.0, "R": 150.0, "E": 30.0},
+                "median_depth": 50.0,
+                "phased_paths": [],
+                "links": link_reads(&[("A+", "R+", 20), ("R+", "R+", 20), ("R+", "E+", 20)]),
+                "params": {"spacing_tol": 0.05},
+            });
+            if let Some(s) = spans {
+                v["anchor_spans"] = json!([{"from": "A+", "to": "E+", "spans": s}]);
+            }
+            v
+        };
+        let length = |r: &LinearizeReport| r.components[0].best.as_ref().unwrap().molecules[0].length;
+        let by_depth = length(&run_graph(&gfa, ev(None), "ovasm-copy-anchor-depth"));
+        let spans: Vec<i64> = (0..8).map(|i| 298 + i).chain([2995, 3002]).collect();
+        let with_spans = length(&run_graph(&gfa, ev(Some(spans)), "ovasm-copy-anchor-spans"));
+        assert_eq!(with_spans, by_depth);
+        assert_ne!(with_spans, 1000 + 300 + 300, "one copy, the reads' stops");
     }
 
     #[test]
