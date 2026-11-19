@@ -85,8 +85,11 @@ pub const HIGH_ERROR_MIN_HIT_FRAC: f64 = 0.01;
 pub const HIGH_ERROR_CORRECT_K: [usize; 2] = [15, 25];
 
 /// Why `long` reads are high-error (`HIGH_ERROR_MAX_Q`), if they are: PacBio subread names in at
-/// least half of the reads looked at, or a mean error of their qualities above Q 11 (reads without
-/// qualities, or with one value for every base, as FASTA turned FASTQ, say nothing).
+/// least half of the reads looked at, qualities that are Phred 0 at every base, or a mean error of
+/// their qualities above Q 11. PacBio Sequel subreads carry no base qualities, and SRA writes them
+/// as '!' under its own read names (cucumber SRR12474143: `@SRR12474143.1 1/1`, all '!'); no ONT or
+/// HiFi FASTQ has that. One other value at every base (FASTA turned FASTQ, often 'I') and reads
+/// without qualities say nothing.
 fn high_error(long: &[PathBuf]) -> Result<Option<String>> {
     let Some(path) = long.iter().find(|p| p.is_file() && fs::metadata(p).map_or(false, |m| m.len() > 0)) else {
         return Ok(None);
@@ -120,6 +123,11 @@ fn high_error(long: &[PathBuf]) -> Result<Option<String>> {
         )));
     }
     let uniform = q_hist.iter().copied().max().unwrap_or(0).saturating_mul(1000) >= qual_bases.saturating_mul(999);
+    if qual_bases > 0 && q_hist[b'!' as usize].saturating_mul(1000) >= qual_bases.saturating_mul(999) {
+        return Ok(Some(format!(
+            "Phred 0 qualities at every base of {n} reads (PacBio subreads without base qualities)"
+        )));
+    }
     if qual_bases > 0 && !uniform {
         let q = -10.0 * (err_sum / qual_bases as f64).max(1e-10).log10();
         if q < HIGH_ERROR_MAX_Q {
@@ -2371,6 +2379,9 @@ mod tests {
         assert!(high_error(&[write("q13.fq", &mixed('.', '.'))]).unwrap().is_none()); // uniform Q 13
         assert!(high_error(&[write("q13b.fq", &mixed('-', '/'))]).unwrap().is_none()); // Q 12 and 14
         assert!(high_error(&[write("i.fq", &mixed('I', 'I'))]).unwrap().is_none());
+        // Sequel subreads through SRA: SRA names, every quality '!'
+        let sra: Vec<_> = (0..50).map(|i| (format!("SRR12474143.{i} {i}/1"), q('!', 40))).collect();
+        assert!(high_error(&[write("sra.fq", &sra)]).unwrap().unwrap().contains("Phred 0"));
         let fa = dir.join("r.fa");
         fs::write(&fa, ">r1\nACGTACGT\n").unwrap();
         assert!(high_error(&[fa]).unwrap().is_none());
