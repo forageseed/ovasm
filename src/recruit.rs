@@ -2405,6 +2405,19 @@ fn runaway_growth(previous: Option<usize>, gain: usize, closing: bool) -> bool {
     !closing && runaway_bait_gain(previous, gain)
 }
 
+/// The share of a pass's bait gain the growth guards weigh (`runaway_growth`, `runaway_bait_gain`):
+/// all of it (`added`) but the frontier walk's (`walked`), plus the `new` k-mers about to join.
+/// With bridges only, every piece the walk keeps leads back to the bait at both ends: it closes a
+/// gap, and the gaps a bait holds bound it. A walk growing into the nucleus multiplies its ends,
+/// which its own rule bounds (`KMER_FRONTIER_MAX_END_GROWTH`), and the reads' extension is bounded
+/// from then on (`walk_stopped`). Counted as growth, the walk's gap filling stopped ZM4's
+/// mitochondrion (`run short`) at its first pass: the walk bridged 4,408 of 5,762 ends, 186,208
+/// k-mers against the 103,784 its bait held at its depth (its HiFi circles ~307 kb), and it ended in
+/// 8 pieces where, walking on, it had reached one.
+fn reads_gain(added: usize, walked: usize, new: usize) -> usize {
+    added.saturating_sub(walked).saturating_add(new)
+}
+
 /// The gain a pass's bait gain is weighed against (`runaway_bait_gain`): the last pass's (`last`),
 /// or in the first pass, which has none, the k-mers the bait held at the target's depth when the
 /// k-mer gate's table was counted (`present`). What the individual holds that its bait lacks is
@@ -2769,7 +2782,7 @@ pub(crate) fn run_with_options(
                 ));
             }
         }
-        let mut added = walked;
+        let mut added = walked.clone();
         let mut extended_from = vec![0u64; n_targets];
         let mut mate_reads = vec![0u64; n_targets];
         let mut gated_out = vec![0u64; n_targets];
@@ -2953,13 +2966,14 @@ pub(crate) fn run_with_options(
                     frontier_withheld[t] |= new.len() < before;
                     let last = iterations.last().map(|s: &IterationStats| s.bait_kmers_added[t]);
                     let previous = previous_gain(last, kmer_present[t]);
-                    if runaway_growth(previous, added[t] + new.len(), closing[t]) {
+                    let gain = reads_gain(added[t], walked[t], new.len());
+                    if runaway_growth(previous, gain, closing[t]) {
                         saturated[t] = true;
                         stopped[t] = Some("growing");
                         let than = if last.is_some() { "the previous gain" } else { "the bait's k-mers at its depth" };
                         let w = format!(
-                            "{}: extension stopped at pass {}: bait gain {} exceeds 1.5 times {than} {:?}; rapid bait growth, sequence source unresolved",
-                            bait.targets[t].name, it + 1, added[t] + new.len(), previous
+                            "{}: extension stopped at pass {}: bait gain {} from reads exceeds 1.5 times {than} {:?}; rapid bait growth, sequence source unresolved",
+                            bait.targets[t].name, it + 1, gain, previous
                         );
                         eprintln!("[ovasm] warning: {w}");
                         warnings.push(w);
@@ -3044,11 +3058,12 @@ pub(crate) fn run_with_options(
                         // target goes on as it would without them: stopping the target itself
                         // left the whole Nipponbare library's mitochondrion at pass 4, where at a
                         // quarter of it the reads went on to pass 7.
-                        if runaway_growth(previous, added[t].saturating_add(new.len()), closing[t]) {
+                        let gain = reads_gain(added[t], walked[t], new.len());
+                        if runaway_growth(previous, gain, closing[t]) {
                             mates_stopped[t] = true;
                             let w = format!(
-                                "{}: extension from read pairs stopped at pass {}: bait gain {} exceeds 1.5 times the previous gain {:?}; rapid bait growth, sequence source unresolved; extension from reads goes on",
-                                bait.targets[t].name, it + 1, added[t].saturating_add(new.len()), previous
+                                "{}: extension from read pairs stopped at pass {}: bait gain {} from reads exceeds 1.5 times the previous gain {:?}; rapid bait growth, sequence source unresolved; extension from reads goes on",
+                                bait.targets[t].name, it + 1, gain, previous
                             );
                             eprintln!("[ovasm] warning: {w}");
                             warnings.push(w);
@@ -3158,10 +3173,11 @@ pub(crate) fn run_with_options(
                             iterations.last().map(|s: &IterationStats| s.bait_kmers_added[t]),
                             kmer_present[t],
                         );
-                        if runaway_bait_gain(previous, added[t].saturating_add(new.len())) {
+                        let gain = reads_gain(added[t], walked[t], new.len());
+                        if runaway_bait_gain(previous, gain) {
                             saturated[t] = true;
                             stopped[t] = Some("growing");
-                            let w = format!("{}: frontier extension stopped at pass {}: cumulative bait gain {}; rapid bait growth, sequence source unresolved", bait.targets[t].name, it + 1, added[t].saturating_add(new.len()));
+                            let w = format!("{}: frontier extension stopped at pass {}: cumulative bait gain {} from reads; rapid bait growth, sequence source unresolved", bait.targets[t].name, it + 1, gain);
                             eprintln!("[ovasm] warning: {w}");
                             warnings.push(w);
                             break;
@@ -4197,6 +4213,18 @@ mod tests {
         assert!(runaway_growth(Some(7_156), 22_084, false));
         assert!(!runaway_growth(Some(7_156), 22_084, true));
         assert!(!runaway_growth(Some(20_000), 15_001, false));
+    }
+
+    #[test]
+    fn the_walks_gap_filling_is_not_growth() {
+        // ZM4's mitochondrion (`run short`), pass 1: the walk's 186,208 k-mers and the reads' 2,883
+        let present = previous_gain(None, Some(103_784));
+        assert!(runaway_growth(present, 189_091, false));
+        assert!(!runaway_growth(present, reads_gain(189_091, 186_208, 0), false));
+        // the reads' own growth still counts, the k-mers about to join with it
+        assert_eq!(reads_gain(189_091, 186_208, 160_000), 162_883);
+        assert!(runaway_growth(present, reads_gain(189_091, 186_208, 160_000), false));
+        assert_eq!(reads_gain(10, 20, 5), 5);
     }
 
     #[test]
