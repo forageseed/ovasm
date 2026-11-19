@@ -427,6 +427,34 @@ fn read_depths(seqs: &[&[u8]]) -> Vec<Option<u32>> {
         .collect()
 }
 
+/// Per read, its depth for high-error reads: the median count of its `depth_kmers` that occur at
+/// least twice (error-free ones), divided by their share of its `depth_kmers`. The plain median of
+/// `read_depths` is an error k-mer's count of 1 once fewer than half of a read's k-mers are free of
+/// errors: at 13% error `0.87^17` = 9% are, and Nipponbare CLR's plastid reads (330 Mb, about
+/// 2,600x) measured under `CORRECT_MAX_DEPTH`, went into correction whole and took 2.5 hours.
+fn read_depths_noisy(seqs: &[&[u8]]) -> Vec<Option<u32>> {
+    use rayon::prelude::*;
+    let mut counts: rustc_hash::FxHashMap<u64, u32> = Default::default();
+    for seq in seqs {
+        for kmer in depth_kmers(seq) {
+            *counts.entry(kmer).or_insert(0) += 1;
+        }
+    }
+    seqs.par_iter()
+        .map(|seq| {
+            let all: Vec<u32> = depth_kmers(seq).map(|kmer| counts[&kmer]).collect();
+            let mut solid: Vec<u32> = all.iter().copied().filter(|&c| c >= 2).collect();
+            if solid.is_empty() {
+                return None;
+            }
+            let mid = solid.len() / 2;
+            let median = *solid.select_nth_unstable(mid).1 as f64;
+            let share = solid.len() as f64 / all.len() as f64;
+            Some((median / share).round().min(u32::MAX as f64) as u32)
+        })
+        .collect()
+}
+
 /// The `quantile` (0 to 1) of the known depths.
 fn depth_quantile(depths: &[Option<u32>], quantile: f64) -> Option<f64> {
     let mut d: Vec<u32> = depths.iter().flatten().copied().collect();
@@ -751,7 +779,7 @@ fn write_fastx_record(
     Ok(())
 }
 
-fn cap_depth(reads: &[PathBuf], out: &Path, salt: u64) -> Result<(Vec<PathBuf>, Value)> {
+fn cap_depth(reads: &[PathBuf], out: &Path, salt: u64, high_error: bool) -> Result<(Vec<PathBuf>, Value)> {
     let mut records: Vec<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
     for path in reads {
         if !path.is_file() || fs::metadata(path)?.len() == 0 {
@@ -761,7 +789,8 @@ fn cap_depth(reads: &[PathBuf], out: &Path, salt: u64) -> Result<(Vec<PathBuf>, 
             records.push((rec.id, rec.seq, rec.qual));
         })?;
     }
-    let depths = read_depths(&records.iter().map(|r| r.1.as_slice()).collect::<Vec<_>>());
+    let seqs = records.iter().map(|r| r.1.as_slice()).collect::<Vec<_>>();
+    let depths = if high_error { read_depths_noisy(&seqs) } else { read_depths(&seqs) };
     let depth = depth_quantile(&depths, 0.5);
     let Some(d) = depth.filter(|&d| d > CORRECT_MAX_DEPTH) else {
         return Ok((reads.to_vec(), json!({"depth": depth, "kept_fraction": 1.0})));
@@ -988,6 +1017,8 @@ fn seed_spec(name: &str, path: &Path) -> OsString {
 /// `assemble correct` of `reads` into `fasta` (and its report beside it): self-correction, or
 /// hybrid with `short` (then the self rounds of `assemble correct`'s default); the reads down to
 /// `CORRECT_MAX_DEPTH` first (see `cap_depth`).
+/// `ks`: the correction k of high-error reads (`HIGH_ERROR_CORRECT_K`), empty otherwise; it also
+/// has their depth measured by `read_depths_noisy`.
 fn correct(
     reads: &[PathBuf],
     short: Option<&Path>,
@@ -997,7 +1028,8 @@ fn correct(
     salt: u64,
 ) -> Result<Value> {
     let json = fasta.with_extension("json");
-    let (reads, depth_cap) = cap_depth(reads, &fasta.with_extension("capped.fasta"), salt)?;
+    let (reads, depth_cap) =
+        cap_depth(reads, &fasta.with_extension("capped.fasta"), salt, !ks.is_empty())?;
     let mut argv = Argv::new("assemble correct")
         .each("--reads", &reads)
         .opt("--out", fasta)
@@ -2086,7 +2118,7 @@ mod tests {
             (0..5000).step_by(5).map(|s| (format!("r{s}"), circ[s..s + 2000].to_vec())).collect();
         let path = dir.join("deep.fa");
         fasta(&path, &deep);
-        let (reads, cap) = cap_depth(&[path.clone()], &dir.join("capped.fa"), 0).unwrap();
+        let (reads, cap) = cap_depth(&[path.clone()], &dir.join("capped.fa"), 0, false).unwrap();
         assert_eq!(reads, vec![dir.join("capped.fa")]);
         let depth = cap["depth"].as_f64().unwrap();
         assert!((350.0..=400.0).contains(&depth), "{cap}");
@@ -2096,7 +2128,7 @@ mod tests {
         assert_eq!(read_seqs(&reads[0]).unwrap().len() as f64, n);
         // shallow reads go in as they are
         fasta(&path, &deep.iter().step_by(20).cloned().collect::<Vec<_>>());
-        let (reads, cap) = cap_depth(&[path.clone()], &dir.join("capped2.fa"), 0).unwrap();
+        let (reads, cap) = cap_depth(&[path.clone()], &dir.join("capped2.fa"), 0, false).unwrap();
         assert_eq!(reads, vec![path]);
         assert_eq!(cap["kept_fraction"], json!(1.0));
         assert!(!dir.join("capped2.fa").exists());
