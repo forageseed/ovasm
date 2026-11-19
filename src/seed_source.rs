@@ -109,7 +109,7 @@ struct Audit {
     windows: BTreeMap<String, Window>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct Provenance {
     report: PathBuf,
     report_sha256: String,

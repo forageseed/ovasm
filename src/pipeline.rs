@@ -112,6 +112,7 @@ pub enum Mode {
     Standard,
 }
 
+#[derive(Clone)]
 pub struct RunConfig {
     pub reads: Vec<PathBuf>,
     pub organelle: OrganelleChoice,
@@ -1816,6 +1817,114 @@ fn assessment_summary(a: &Value) -> Value {
 }
 
 /// Assemble one organelle's reads into `dir` and write its `summary.json`.
+/// The depth gate's organelle threshold for `shallow_gate_retry`, in multiples of the nuclear
+/// peak: half the default 3, still above the nucleus.
+const SHALLOW_GATE_FOLD: f64 = 1.5;
+/// Where the first attempt waits while `shallow_gate_retry` runs.
+const FIRST_GATE_DIR: &str = "first_gate";
+
+fn linear_molecules(report: &Value) -> Option<usize> {
+    let c = report["circular"].as_array()?;
+    if c.is_empty() {
+        return None;
+    }
+    Some(c.iter().filter(|v| v.as_bool() == Some(false)).count())
+}
+
+/// One organelle, HiFi reads, gated recruitment at the default fold: when the assembly leaves a
+/// molecule linear, recruit and assemble once more with the gate at `SHALLOW_GATE_FOLD` times the
+/// nuclear peak, and keep that only if it leaves fewer linear molecules. The gate is a single
+/// depth for the whole organelle, but an organelle's depth along its length is not one depth:
+/// Ceratobasidium cereale (PMAT2 panel, v3 draw, fungus; NCBI MT887630.1, 153,061 bp): the
+/// reads stand 30-40x over most of it and 15-19x over 77-99 kb, the nucleus 8x, the gate 24x;
+/// recruitment stopped at both edges of the shallow stretch and the molecule came out linear,
+/// 134,194 bp. At 12x the shallow stretch's reads joined and it closed, 156,349 bp circular.
+/// Nothing changes when the first assembly closes (no retry runs), when a fold was given
+/// (`--extend-gate-fold`), or for both organelles at once (the plastid's reads stand in the
+/// nucleus' depth range only as its insertions there, and a run of both keeps the default gate).
+/// The first attempt is moved aside while the second runs in the same directory, and moved back
+/// when it stays, so every report's paths name the files of the attempt kept.
+fn shallow_gate_retry(
+    cfg: &RunConfig,
+    organelle: &'static str,
+    first: &Value,
+    files: BTreeMap<String, String>,
+    sr_min_graph_bases: Option<u64>,
+    experimental_deep_bubble_fraction: Option<f64>,
+) -> Result<Option<Value>> {
+    if cfg.read_type != ReadType::Hifi
+        || !cfg.gated_recruit
+        || cfg.recruit_gate_fold.is_some()
+        || cfg.read_set != ReadSet::WholeGenome
+        || cfg.recruit == RecruitBy::Discover
+    {
+        return Ok(None);
+    }
+    let Some(open) = linear_molecules(first) else {
+        return Ok(None);
+    };
+    if open == 0 {
+        return Ok(None);
+    }
+    let aside = cfg.out.join(FIRST_GATE_DIR);
+    if aside.exists() {
+        fs::remove_dir_all(&aside)?;
+    }
+    // the seeds the recruitment reads (`protein-seeds/`, made before it) stay where they are
+    let stays = |e: &Path| e == aside.as_path() || e.file_name().is_some_and(|n| n == "protein-seeds");
+    let entries: Vec<PathBuf> = fs::read_dir(&cfg.out)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|e| !stays(e))
+        .collect();
+    fs::create_dir_all(&aside)?;
+    for e in &entries {
+        fs::rename(e, aside.join(e.file_name().expect("a directory entry has a name")))?;
+    }
+    log(&format!(
+        "{organelle}: {open} linear molecule(s) at the default gate: recruiting again at {SHALLOW_GATE_FOLD}x the nuclear peak"
+    ));
+    let mut lower = cfg.clone();
+    lower.recruit_gate_fold = Some(SHALLOW_GATE_FOLD);
+    let mut files2 = files.clone();
+    let second = recruit_all(&lower, &[organelle], &mut files2).and_then(|mut rec| {
+        let r = rec.remove(organelle).expect("one entry per organelle")?;
+        assemble_organelle(&lower, organelle, &r, &lower.out, files2, sr_min_graph_bases, experimental_deep_bubble_fraction, &[])
+    });
+    let kept = match &second {
+        Ok(s) => linear_molecules(s).is_some_and(|n| n < open),
+        Err(_) => false,
+    };
+    log(&format!(
+        "{organelle}: at the lower gate {}; {}",
+        match &second {
+            Ok(s) => format!("{} linear molecule(s) of {}", linear_molecules(s).map_or("no".into(), |n| n.to_string()), s["molecules"]),
+            Err(e) => format!("failed: {e:#}"),
+        },
+        if kept { "kept" } else { "the first attempt stays" }
+    ));
+    if kept {
+        fs::remove_dir_all(&aside)?;
+        let mut s = second?;
+        s["shallow_gate_retry"] = json!({"fold": SHALLOW_GATE_FOLD, "first_linear_molecules": open, "kept": true});
+        write_json(&cfg.out.join("summary.json"), &s)?;
+        return Ok(Some(s));
+    }
+    for e in fs::read_dir(&cfg.out)?.filter_map(|e| e.ok().map(|e| e.path())) {
+        if !stays(&e) {
+            if e.is_dir() {
+                fs::remove_dir_all(&e)?;
+            } else {
+                fs::remove_file(&e)?;
+            }
+        }
+    }
+    for e in fs::read_dir(&aside)?.filter_map(|e| e.ok().map(|e| e.path())) {
+        fs::rename(&e, cfg.out.join(e.file_name().expect("a directory entry has a name")))?;
+    }
+    fs::remove_dir(&aside)?;
+    Ok(None)
+}
+
 fn assemble_organelle(
     cfg: &RunConfig,
     organelle: &str,
@@ -2473,7 +2582,11 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
         let r = recruited
             .remove(organelle)
             .expect("one entry per organelle")?;
-        return assemble_organelle(cfg, organelle, &r, &cfg.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, &[]);
+        let first = assemble_organelle(cfg, organelle, &r, &cfg.out, files.clone(), sr_min_graph_bases, experimental_deep_bubble_fraction, &[])?;
+        if let Some(second) = shallow_gate_retry(cfg, organelle, &first, files, sr_min_graph_bases, experimental_deep_bubble_fraction)? {
+            return Ok(second);
+        }
+        return Ok(first);
     }
     let mut results = Map::new();
     let mut failed = Vec::new();
