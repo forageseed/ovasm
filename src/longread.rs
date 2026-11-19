@@ -1557,6 +1557,7 @@ fn assemble(
             long.iter().filter(|p| crate::methylation::is_bam_path(p)).cloned().collect()
         },
         max_read_methylation: o.max_read_methylation,
+        shared_depth_gate: None,
     })?;
     // homopolymer runs from the reads (see `hp_polish`): the molecules the stages wrote are kept
     // beside as molecules.unpolished.fasta. With short reads of the sample (`run hybrid`) those

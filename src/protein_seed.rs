@@ -31,8 +31,9 @@
 //! without a called cluster gets no protein seeds; `run` then seeds it from the library.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::io::{BufRead, BufReader, Write};
+use std::sync::OnceLock;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -944,13 +945,21 @@ const NUCLEAR_RDNA_PROBES: &[&[u8; 21]] = &[
     b"ACCCGCTGAACTTAAGCATAT",
 ];
 
-pub(crate) fn has_nuclear_rdna_signature(seq: &[u8]) -> bool {
-    let mut probe_set = rustc_hash::FxHashSet::default();
-    for &p in NUCLEAR_RDNA_PROBES {
-        for (_, km) in crate::kmer::CanonicalKmers::new(p, 21) {
-            probe_set.insert(km);
+fn nuclear_rdna_probe_set() -> &'static rustc_hash::FxHashSet<u64> {
+    static PROBES: OnceLock<rustc_hash::FxHashSet<u64>> = OnceLock::new();
+    PROBES.get_or_init(|| {
+        let mut probe_set = rustc_hash::FxHashSet::default();
+        for &p in NUCLEAR_RDNA_PROBES {
+            for (_, km) in crate::kmer::CanonicalKmers::new(p, 21) {
+                probe_set.insert(km);
+            }
         }
-    }
+        probe_set
+    })
+}
+
+pub(crate) fn has_nuclear_rdna_signature(seq: &[u8]) -> bool {
+    let probe_set = nuclear_rdna_probe_set();
     let mut hits = 0usize;
     for (_, km) in crate::kmer::CanonicalKmers::new(seq, 21) {
         if probe_set.contains(&km) {
@@ -1039,107 +1048,312 @@ fn build_conserved_landplant_mt_kmers() -> (rustc_hash::FxHashSet<u64>, rustc_ha
     (conserved, pt_set)
 }
 
-/// Pillar 2 of 3-in-1 seeding: supplement protein CDS seeds with conserved mitochondrial non-plastid
-/// 21-mer islands (rRNAs, tRNAs, intron cores) on `organelle_like` reads inside `[0.45x, 2.5x]` of
-/// the protein-seeded mitochondrial anchor depth, vetoing plastid and nuclear 45S rDNA reads.
-fn supplement_conserved_mt_nucleotide_seeds(
-    inputs: &[PathBuf],
-    liked: &[(u64, f64, u64)],
-    already_seeded_ids: &rustc_hash::FxHashSet<Vec<u8>>,
-    mt_anchor_depth: f64,
-    flank: usize,
-    mt_seed_path: &Path,
-) -> Result<(usize, u64)> {
-    const MIN_CONSERVED_HITS: usize = 10;
-    const MIN_HIT_SPAN: usize = 80;
-    const MAX_RNA_SEED_READS: usize = 2500;
-    let (lo_d, hi_d) = (0.45 * mt_anchor_depth, 2.50 * mt_anchor_depth);
-    let eligible_ordinals: rustc_hash::FxHashSet<u64> = liked
-        .iter()
-        .filter(|&&(_, m, _)| (lo_d..=hi_d).contains(&m))
-        .take(80_000)
-        .map(|&(ord, _, _)| ord)
-        .collect();
-    if eligible_ordinals.is_empty() {
-        return Ok((0, 0));
+const P2_BIN_WIDTH: f64 = 0.25;
+const P2_PER_BIN_CAP: usize = 500;
+const P2_MIN_CONSERVED_HITS: usize = 10;
+const P2_MIN_HIT_SPAN: usize = 80;
+const MAX_RNA_SEED_READS: usize = 2500;
+
+fn deterministic_rank(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct ConservedMtCandidate {
+    rank: u64,
+    ordinal: u64,
+    median_bits: u64,
+    short_id: Vec<u8>,
+    lo_pos: usize,
+    hi_pos: usize,
+    seq: Vec<u8>,
+}
+
+impl Ord for ConservedMtCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.rank
+            .cmp(&other.rank)
+            .then_with(|| self.ordinal.cmp(&other.ordinal))
     }
-    let (conserved_mt, pt_set) = build_conserved_landplant_mt_kmers();
-    if conserved_mt.is_empty() {
-        return Ok((0, 0));
+}
+
+impl PartialOrd for ConservedMtCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
-    let mut out_crops: Vec<(Vec<u8>, usize, usize, Vec<u8>)> = Vec::new();
-    let (rx, reader) = read_batches(inputs);
-    let mut ordinal = 0u64;
-    for batch in rx {
-        let first = ordinal;
-        ordinal += batch.len() as u64;
-        if out_crops.len() >= MAX_RNA_SEED_READS {
-            continue;
+}
+
+/// Quarter-log2 depth-binned reservoir (`<= P2_PER_BIN_CAP` crops per bin) populated in Pass 3 so
+/// Pillar 2 needs zero extra full-input decompression passes.
+#[derive(Default)]
+struct ConservedMtReservoir {
+    bins: BTreeMap<i64, BinaryHeap<ConservedMtCandidate>>,
+}
+
+impl ConservedMtReservoir {
+    fn offer(&mut self, median: f64, cand: ConservedMtCandidate) {
+        if !(median > 0.0 && median.is_finite()) {
+            return;
         }
-        let cand: Vec<&Rec> = batch
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| eligible_ordinals.contains(&(first + i as u64)).then_some(r))
-            .collect();
-        if cand.is_empty() {
-            continue;
+        let bin = (median.log2() / P2_BIN_WIDTH).floor() as i64;
+        let heap = self.bins.entry(bin).or_default();
+        if heap.len() < P2_PER_BIN_CAP {
+            heap.push(cand);
+        } else if heap.peek().is_some_and(|top| cand < *top) {
+            heap.pop();
+            heap.push(cand);
         }
-        let found: Vec<(Vec<u8>, usize, usize, Vec<u8>)> = cand
-            .par_iter()
-            .filter_map(|r| {
-                let short_id = r.id.split(|&b| b == b' ' || b == b'\t').next().unwrap_or(&r.id);
-                if already_seeded_ids.contains(short_id) {
-                    return None;
+    }
+
+    fn drain_band(&mut self, lo_d: f64, hi_d: f64) -> Vec<ConservedMtCandidate> {
+        let mut out = Vec::new();
+        for heap in self.bins.values_mut() {
+            for cand in heap.drain() {
+                let d = f64::from_bits(cand.median_bits);
+                if (lo_d..=hi_d).contains(&d) {
+                    out.push(cand);
                 }
-                if has_nuclear_rdna_signature(&r.seq) {
-                    return None;
-                }
-                let mut total_km = 0usize;
-                let mut pt_hits = 0usize;
-                let mut mt_distinct = rustc_hash::FxHashSet::default();
-                let mut all_distinct = rustc_hash::FxHashSet::default();
-                let (mut lo_pos, mut hi_pos) = (usize::MAX, 0usize);
-                for (pos, km) in crate::kmer::CanonicalKmers::new(&r.seq, 21) {
-                    total_km += 1;
-                    all_distinct.insert(km);
-                    if pt_set.contains(&km) {
-                        pt_hits += 1;
-                    } else if conserved_mt.contains(&km) {
-                        mt_distinct.insert(km);
-                        lo_pos = lo_pos.min(pos);
-                        hi_pos = hi_pos.max(pos + 21);
-                    }
-                }
-                if total_km < 100 {
-                    return None;
-                }
-                // Non-tandem (>= 80% distinct 21-mers) and < 5% plastid k-mers
-                if (all_distinct.len() as f64 / total_km as f64) < 0.80 {
-                    return None;
-                }
-                if (pt_hits as f64 / total_km as f64) >= 0.05 {
-                    return None;
-                }
-                if mt_distinct.len() >= MIN_CONSERVED_HITS && hi_pos > lo_pos && (hi_pos - lo_pos) >= MIN_HIT_SPAN {
-                    let a = lo_pos.saturating_sub(flank);
-                    let b = hi_pos.saturating_add(flank).min(r.seq.len());
-                    Some((short_id.to_vec(), a, b, r.seq[a..b].to_vec()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for item in found {
-            if out_crops.len() < MAX_RNA_SEED_READS {
-                out_crops.push(item);
+            }
+        }
+        out.sort_unstable_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.ordinal.cmp(&b.ordinal)));
+        out
+    }
+}
+
+/// Build the sample-specific plastid 21-mer set from the flushed `protein_seeds.plastid.fasta`
+/// to prevent plastid bleed-through into Pillar 1/2 mitochondrial crops.
+fn build_sample_pt_set(pt_path: &Path) -> Result<rustc_hash::FxHashSet<u64>> {
+    let mut set = rustc_hash::FxHashSet::default();
+    if !pt_path.exists() || std::fs::metadata(pt_path)?.len() == 0 {
+        return Ok(set);
+    }
+    let mut reader = needletail::parse_fastx_file(pt_path)?;
+    while let Some(rec) = reader.next() {
+        let rec = rec?;
+        for (_, km) in crate::kmer::CanonicalKmers::new(&rec.seq(), 21) {
+            set.insert(km);
+        }
+    }
+    Ok(set)
+}
+
+/// Count `(total_21mers, distinct_21mers, seeddb_pt_hits, sample_pt_hits)` on `seq`.
+fn count_kmer_sets(
+    seq: &[u8],
+    pt_set: &rustc_hash::FxHashSet<u64>,
+    sample_pt_set: &rustc_hash::FxHashSet<u64>,
+) -> (usize, usize, usize, usize) {
+    let mut total = 0usize;
+    let mut distinct = rustc_hash::FxHashSet::default();
+    let mut pt_hits = 0usize;
+    let mut sample_pt_hits = 0usize;
+    for (_, km) in crate::kmer::CanonicalKmers::new(seq, 21) {
+        total += 1;
+        distinct.insert(km);
+        if pt_set.contains(&km) {
+            pt_hits += 1;
+        }
+        if sample_pt_set.contains(&km) {
+            sample_pt_hits += 1;
+        }
+    }
+    (total, distinct.len(), pt_hits, sample_pt_hits)
+}
+
+/// Clamp mitochondrial crop flanks `[a, b]` around core `[lo, hi]` before hitting any `pt_set`
+/// or `sample_pt_set` 21-mer outside the core anchor.
+fn clamp_mt_flanks_away_from_plastid(
+    seq: &[u8],
+    lo: usize,
+    hi: usize,
+    a: usize,
+    b: usize,
+    pt_set: &rustc_hash::FxHashSet<u64>,
+    sample_pt_set: &rustc_hash::FxHashSet<u64>,
+) -> (usize, usize) {
+    if pt_set.is_empty() && sample_pt_set.is_empty() {
+        return (a, b);
+    }
+    let mut left_bound = 0usize;
+    let mut right_bound = seq.len();
+    for (pos, km) in crate::kmer::CanonicalKmers::new(seq, 21) {
+        if sample_pt_set.contains(&km) || pt_set.contains(&km) {
+            let end = pos + 21;
+            if end <= lo {
+                left_bound = left_bound.max(end);
+            } else if pos < lo {
+                left_bound = lo;
+            }
+            if pos >= hi {
+                right_bound = right_bound.min(pos);
+            } else if end > hi {
+                right_bound = hi;
             }
         }
     }
-    reader.join().expect("reader thread panicked")?;
+    (a.max(left_bound).min(lo), b.min(right_bound).max(hi))
+}
+
+/// Compute mitochondrial seed crop bounds `[a, b]` around `[lo, hi]`.
+/// Keeps `base_flank` (clamped before plastid k-mers) when plastid genes/k-mers, nuclear rDNA, or
+/// tandem structure are present; widens clean non-plastid HiFi reads to `>= 85%` of `seq.len()` so
+/// single-gene Revio reads clear `min_cover = 0.80` on Pass 1.
+fn crop_mt_seed_read(
+    seq: &[u8],
+    lo: usize,
+    hi: usize,
+    base_flank: usize,
+    pt_genes: usize,
+    pt_set: &rustc_hash::FxHashSet<u64>,
+    sample_pt_set: &rustc_hash::FxHashSet<u64>,
+    allow_widen: bool,
+) -> (usize, usize) {
+    let len = seq.len();
+    let mut a = lo.saturating_sub(base_flank);
+    let mut b = hi.saturating_add(base_flank).min(len);
+    (a, b) = clamp_mt_flanks_away_from_plastid(seq, lo, hi, a, b, pt_set, sample_pt_set);
+    if !allow_widen || pt_genes > 0 || len == 0 {
+        return (a, b);
+    }
+    let (total_km, distinct_km, pt_hits, sample_pt_hits) =
+        count_kmer_sets(seq, pt_set, sample_pt_set);
+    if pt_hits == 0
+        && sample_pt_hits == 0
+        && total_km > 0
+        && (distinct_km as f64 / total_km as f64) >= 0.80
+        && !has_nuclear_rdna_signature(seq)
+    {
+        let target_len = ((0.85 * len as f64).ceil() as usize).min(len);
+        if b.saturating_sub(a) < target_len {
+            let extra = target_len - (b - a);
+            let left_room = a;
+            let right_room = len - b;
+            let take_left = (extra / 2).min(left_room);
+            let take_right = (extra - take_left).min(right_room);
+            let take_left = take_left + (extra - take_left - take_right).min(left_room - take_left);
+            a -= take_left;
+            b += take_right;
+        }
+    }
+    (a, b)
+}
+
+/// Evaluate one read during Pass 3 for Pillar 2 conserved mitochondrial non-plastid 21-mer islands.
+fn collect_conserved_mt_candidate(
+    ordinal: u64,
+    median: f64,
+    rec: &Rec,
+    conserved_mt: &rustc_hash::FxHashSet<u64>,
+    pt_set: &rustc_hash::FxHashSet<u64>,
+) -> Option<ConservedMtCandidate> {
+    let mut total_km = 0usize;
+    let mut pt_hits = 0usize;
+    let mut mt_distinct = rustc_hash::FxHashSet::default();
+    let mut all_distinct = rustc_hash::FxHashSet::default();
+    let (mut lo_pos, mut hi_pos) = (usize::MAX, 0usize);
+    for (pos, km) in crate::kmer::CanonicalKmers::new(&rec.seq, 21) {
+        total_km += 1;
+        all_distinct.insert(km);
+        if pt_set.contains(&km) {
+            pt_hits += 1;
+        } else if conserved_mt.contains(&km) {
+            mt_distinct.insert(km);
+            lo_pos = lo_pos.min(pos);
+            hi_pos = hi_pos.max(pos + 21);
+        }
+    }
+    if total_km < 100
+        || (all_distinct.len() as f64 / total_km as f64) < 0.80
+        || (pt_hits as f64 / total_km as f64) >= 0.05
+        || mt_distinct.len() < P2_MIN_CONSERVED_HITS
+        || hi_pos <= lo_pos
+        || (hi_pos - lo_pos) < P2_MIN_HIT_SPAN
+        || has_nuclear_rdna_signature(&rec.seq)
+    {
+        return None;
+    }
+    let short_id = rec
+        .id
+        .split(|&b| b == b' ' || b == b'\t')
+        .next()
+        .unwrap_or(&rec.id)
+        .to_vec();
+    Some(ConservedMtCandidate {
+        rank: deterministic_rank(ordinal),
+        ordinal,
+        median_bits: median.to_bits(),
+        short_id,
+        lo_pos,
+        hi_pos,
+        seq: rec.seq.clone(),
+    })
+}
+
+/// Pillar 2 of 3-in-1 seeding: emit vetted conserved mitochondrial RNA/non-coding 21-mer crops from
+/// the Pass 3 reservoir inside `[0.45x, 2.5x]` of the mitochondrial anchor depth, vetoing any crop
+/// overlapping `sample_pt_set` (`>= 2%`) and stopping flanks before plastid k-mers.
+fn emit_conserved_mt_seeds_from_reservoir(
+    mut reservoir: ConservedMtReservoir,
+    already_seeded_ids: &rustc_hash::FxHashSet<Vec<u8>>,
+    mt_anchor_depth: f64,
+    flank: usize,
+    pt_set: &rustc_hash::FxHashSet<u64>,
+    sample_pt_set: &rustc_hash::FxHashSet<u64>,
+    mt_seed_path: &Path,
+) -> Result<(usize, u64)> {
+    let (lo_d, hi_d) = (0.45 * mt_anchor_depth, 2.50 * mt_anchor_depth);
+    let cands = reservoir.drain_band(lo_d, hi_d);
+    if cands.is_empty() {
+        return Ok((0, 0));
+    }
+    let vetted: Vec<(Vec<u8>, usize, usize, Vec<u8>)> = cands
+        .par_iter()
+        .filter_map(|cand| {
+            if already_seeded_ids.contains(&cand.short_id) {
+                return None;
+            }
+            if !sample_pt_set.is_empty() {
+                let (tot_r, _, _, s_pt_r) = count_kmer_sets(&cand.seq, pt_set, sample_pt_set);
+                if tot_r > 0 && (s_pt_r as f64 / tot_r as f64) >= 0.25 {
+                    return None;
+                }
+            }
+            let (a, b) = crop_mt_seed_read(
+                &cand.seq,
+                cand.lo_pos,
+                cand.hi_pos,
+                flank,
+                0,
+                pt_set,
+                sample_pt_set,
+                true,
+            );
+            if b <= a || (b - a) < P2_MIN_HIT_SPAN {
+                return None;
+            }
+            let crop_seq = &cand.seq[a..b];
+            if !sample_pt_set.is_empty() || !pt_set.is_empty() {
+                let (c_tot, _, c_pt, c_s_pt) = count_kmer_sets(crop_seq, pt_set, sample_pt_set);
+                if c_tot == 0
+                    || (c_s_pt as f64 / c_tot as f64) >= 0.02
+                    || (c_pt as f64 / c_tot as f64) >= 0.05
+                {
+                    return None;
+                }
+            }
+            Some((cand.short_id.clone(), a, b, crop_seq.to_vec()))
+        })
+        .collect();
+    let out_crops: Vec<_> = vetted.into_iter().take(MAX_RNA_SEED_READS).collect();
     if out_crops.is_empty() {
         return Ok((0, 0));
     }
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(mt_seed_path)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(mt_seed_path)?;
     let mut w = std::io::BufWriter::new(file);
     let mut added_bases = 0u64;
     for (id, a, b, crop_seq) in &out_crops {
@@ -1147,8 +1361,7 @@ fn supplement_conserved_mt_nucleotide_seeds(
         w.write_all(id)?;
         writeln!(w, " rna_conserved=true span={a}-{b}")?;
         w.write_all(crop_seq)?;
-        w.write_all(b"
-")?;
+        w.write_all(b"\n")?;
         added_bases += crop_seq.len() as u64;
     }
     w.flush()?;
@@ -1167,6 +1380,19 @@ pub fn run(
     out_dir: &Path,
     mode: SeedMode,
 ) -> Result<ProteinSeedReport> {
+    run_with_gate(inputs, panel, p, want, out_dir, mode).map(|(r, _)| r)
+}
+
+/// Run protein-seed discovery and also return the built `DepthGate` so downstream stages can
+/// clone it in O(1) without re-scanning the input FASTQ.
+pub fn run_with_gate(
+    inputs: &[PathBuf],
+    panel: &Panel,
+    p: &ProteinSeedParams,
+    want: &[&'static str],
+    out_dir: &Path,
+    mode: SeedMode,
+) -> Result<(ProteinSeedReport, DepthGate)> {
     let t0 = Instant::now();
     let audit_gene_sets = mode != SeedMode::Legacy;
     let paired_candidates = mode == SeedMode::PairedCandidates;
@@ -1204,25 +1430,49 @@ pub fn run(
     if let Some(f) = p.depth_fold {
         gate.set_depth_fold(f);
     }
-    // pass 3: organelle-like reads and their median depths
+    // pass 3: organelle-like reads, their median depths, and (for land plants) Pillar 2 conserved
+    // mitochondrial RNA/non-coding 21-mer reservoir in a single pass over the inputs.
+    let collect_p2 = panel.organelle_gene_count("plastid") > 0
+        && !paired_candidates
+        && want.contains(&"mitochondrion");
+    let (conserved_mt, pt_set) = if collect_p2 {
+        build_conserved_landplant_mt_kmers()
+    } else {
+        (rustc_hash::FxHashSet::default(), rustc_hash::FxHashSet::default())
+    };
     let (rx, reader) = read_batches(inputs);
     let mut liked: Vec<(u64, f64, u64)> = Vec::new();
+    let mut p2_reservoir = ConservedMtReservoir::default();
     let mut reads = 0u64;
     for batch in rx {
         let first = reads;
         reads += batch.len() as u64;
-        let found: Vec<(u64, f64, u64)> = batch
+        let found: Vec<((u64, f64, u64), Option<ConservedMtCandidate>)> = batch
             .par_iter()
             .enumerate()
             .filter_map(|(i, r)| {
                 let d = gate.profile(&r.seq)?;
-                d.organelle_like
-                    .then_some((first + i as u64, d.median, r.seq.len() as u64))
+                if !d.organelle_like {
+                    return None;
+                }
+                let ord = first + i as u64;
+                let p2 = if collect_p2 && !conserved_mt.is_empty() {
+                    collect_conserved_mt_candidate(ord, d.median, r, &conserved_mt, &pt_set)
+                } else {
+                    None
+                };
+                Some(((ord, d.median, r.seq.len() as u64), p2))
             })
             .collect();
-        liked.extend(found);
+        for (item, p2) in found {
+            if let Some(cand) = p2 {
+                p2_reservoir.offer(item.1, cand);
+            }
+            liked.push(item);
+        }
     }
     reader.join().expect("reader thread panicked")?;
+    drop(conserved_mt);
     let medians: Vec<f64> = liked.iter().map(|x| x.1).collect();
     let mut peaks = depth_peaks(&medians, p.min_cluster_reads);
     peaks.sort_by(|a, b| b.total_cmp(a)); // deepest first (usually the plastid)
@@ -1341,6 +1591,7 @@ pub fn run(
         .filter(|(_, j)| j.15)
         .map(|(&peak, _)| 2f64.powf(peak))
         .collect();
+    let mut pending_clusters = Vec::with_capacity(peaks.len());
     for (c, (&peak, j)) in peaks.iter().zip(judged).enumerate() {
         let (mine, classes, gene_evidence, gene_set_evidence, mitochondrion, plastid, md, pd, call,
              cm, cp, ccall, span, n, mut legacy_calls, spread) = j;
@@ -1354,44 +1605,113 @@ pub fn run(
         }
         let nominated = gene_set_evidence.as_deref().filter(|_| paired_candidates)
             .map(|rows| nominated_organelle_sets(rows, want, p.panel.min_genes));
-        let selected = nominated.as_ref().unwrap_or(&legacy_calls);
-        let mut given = 0;
+        let selected = nominated.clone().unwrap_or_else(|| legacy_calls.clone());
+        let mut non_mt_given = 0usize;
         for (s, class) in mine.iter().zip(&classes) {
             let Some(organelle) = *class else { continue };
-            if !selected.contains(&organelle) {
+            if organelle == "mitochondrion" || !selected.contains(&organelle) {
                 continue;
             }
-            {
-                let Some((id, seq)) = &s.read else { continue };
-                let Some((a, b)) = crop(seq.len(), &s.stretches, organelle, panel, p.flank)
-                else {
-                    continue;
+            let Some((id, seq)) = &s.read else { continue };
+            let Some((a, b)) = crop(seq.len(), &s.stretches, organelle, panel, p.flank)
+            else {
+                continue;
+            };
+            if !fasta.contains_key(organelle) {
+                let path = out_dir.join(format!("{file_prefix}.{organelle}.fasta"));
+                let file = if paired_candidates {
+                    std::fs::File::create_new(&path)?
+                } else {
+                    std::fs::File::create(&path)?
                 };
-                if !fasta.contains_key(organelle) {
-                    let path = out_dir.join(format!("{file_prefix}.{organelle}.fasta"));
+                fasta.insert(organelle, std::io::BufWriter::new(file));
+                seeds.insert(organelle, path);
+            }
+            let w = fasta.get_mut(organelle).expect("just inserted");
+            let short_id = id.split(|&b| b == b' ' || b == b'\t').next().unwrap_or(id);
+            w.write_all(b">")?;
+            w.write_all(short_id)?;
+            writeln!(w, " cluster={} span={}-{}", c + 1, a, b)?;
+            w.write_all(&seq[a..b])?;
+            w.write_all(b"\n")?;
+            non_mt_given += 1;
+            *seed_reads.entry(organelle).or_insert(0) += 1;
+            *seed_bases.entry(organelle).or_insert(0u64) += (b - a) as u64;
+        }
+        pending_clusters.push((
+            c, peak, mine, classes, gene_evidence, gene_set_evidence, mitochondrion, plastid, md,
+            pd, call, cm, cp, ccall, span, n, legacy_calls, nominated, selected, non_mt_given,
+        ));
+    }
+    for (org, mut w) in fasta.drain() {
+        let _ = org;
+        w.flush()?;
+    }
+    let sample_pt_set = if let Some(pt_path) = seeds.get("plastid") {
+        build_sample_pt_set(pt_path)?
+    } else {
+        rustc_hash::FxHashSet::default()
+    };
+    let mut mt_writer: Option<std::io::BufWriter<std::fs::File>> = None;
+    for (c, peak, mine, classes, gene_evidence, gene_set_evidence, mitochondrion, plastid, md, pd,
+         call, cm, cp, ccall, span, n, legacy_calls, nominated, selected, non_mt_given) in pending_clusters
+    {
+        let mut mt_given = 0usize;
+        if selected.contains(&"mitochondrion") {
+            for (s, class) in mine.iter().zip(&classes) {
+                if *class != Some("mitochondrion") {
+                    continue;
+                }
+                let Some((id, seq)) = &s.read else { continue };
+                let (a, b) = if paired_candidates {
+                    let Some(span_ab) = crop(seq.len(), &s.stretches, "mitochondrion", panel, p.flank) else {
+                        continue;
+                    };
+                    span_ab
+                } else {
+                    let Some((lo, hi)) = crop(seq.len(), &s.stretches, "mitochondrion", panel, 0) else {
+                        continue;
+                    };
+                    let pt_genes = s
+                        .stretches
+                        .iter()
+                        .filter(|&&(g, _, _)| panel.gene_organelle(g) == "plastid")
+                        .count();
+                    crop_mt_seed_read(
+                        seq,
+                        lo,
+                        hi,
+                        p.flank,
+                        pt_genes,
+                        &pt_set,
+                        &sample_pt_set,
+                        true,
+                    )
+                };
+                if mt_writer.is_none() {
+                    let path = out_dir.join(format!("{file_prefix}.mitochondrion.fasta"));
                     let file = if paired_candidates {
                         std::fs::File::create_new(&path)?
                     } else {
                         std::fs::File::create(&path)?
                     };
-                    fasta.insert(organelle, std::io::BufWriter::new(file));
-                    seeds.insert(organelle, path);
+                    mt_writer = Some(std::io::BufWriter::new(file));
+                    seeds.insert("mitochondrion", path);
                 }
-                let w = fasta.get_mut(organelle).expect("just inserted");
+                let w = mt_writer.as_mut().expect("just opened");
                 let short_id = id.split(|&b| b == b' ' || b == b'\t').next().unwrap_or(id);
-                if organelle == "mitochondrion" {
-                    already_seeded_mt_ids.insert(short_id.to_vec());
-                }
+                already_seeded_mt_ids.insert(short_id.to_vec());
                 w.write_all(b">")?;
                 w.write_all(short_id)?;
                 writeln!(w, " cluster={} span={}-{}", c + 1, a, b)?;
                 w.write_all(&seq[a..b])?;
                 w.write_all(b"\n")?;
-                given += 1;
-                *seed_reads.entry(organelle).or_insert(0) += 1;
-                *seed_bases.entry(organelle).or_insert(0u64) += (b - a) as u64;
+                mt_given += 1;
+                *seed_reads.entry("mitochondrion").or_insert(0) += 1;
+                *seed_bases.entry("mitochondrion").or_insert(0u64) += (b - a) as u64;
             }
         }
+        let given = non_mt_given + mt_given;
         let (seeded, paired_candidate_selection) = if let Some(organelles) = nominated {
             (Vec::new(), Some(PairedClusterSelection {
                 organelles,
@@ -1422,15 +1742,12 @@ pub fn run(
             seed_reads: if paired_candidates { 0 } else { given },
         });
     }
-    for (_, mut w) in fasta {
+    if let Some(mut w) = mt_writer {
         w.flush()?;
     }
     // Pillar 2 (tri-seed): when land-plant mitochondrion has a protein-seeded cluster anchor,
-    // supplement conserved mitochondrial RNA/non-coding 21-mer crops from `[0.45x, 2.5x]` reads.
-    if panel.organelle_gene_count("plastid") > 0
-        && !paired_candidates
-        && want.contains(&"mitochondrion")
-    {
+    // emit conserved mitochondrial RNA/non-coding 21-mer crops from Pass 3 reservoir.
+    if collect_p2 {
         if let Some(mt_path) = seeds.get("mitochondrion").cloned() {
             let mt_depths: Vec<f64> = clusters
                 .iter()
@@ -1438,12 +1755,13 @@ pub fn run(
                 .map(|c| c.depth)
                 .collect();
             if let Some(&anchor_d) = mt_depths.iter().min_by(|a, b| a.total_cmp(b)) {
-                let (extra_n, extra_b) = supplement_conserved_mt_nucleotide_seeds(
-                    inputs,
-                    &liked,
+                let (extra_n, extra_b) = emit_conserved_mt_seeds_from_reservoir(
+                    p2_reservoir,
                     &already_seeded_mt_ids,
                     anchor_d,
                     p.flank,
+                    &pt_set,
+                    &sample_pt_set,
                     &mt_path,
                 )?;
                 if extra_n > 0 {
@@ -1519,7 +1837,7 @@ pub fn run(
     } else {
         std::fs::write(report_path, text)?;
     }
-    Ok(report)
+    Ok((report, gate))
 }
 
 #[derive(Clone, Copy)]
@@ -2539,6 +2857,116 @@ mod tests {
         assert!(!seed_above_gate(&gate, &read, 3000, 6000), "a nuclear span is not");
         assert!(seed_at_gate_depth(&gate, &read, 0, 3000), "and at its depth by median");
         assert!(!seed_at_gate_depth(&gate, &read, 3000, 6000));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn crop_mt_seed_read_widens_clean_revio_and_stops_before_plastid_kmers() {
+        let mt_seq = pseudo_random(16_000, 101);
+        let empty = rustc_hash::FxHashSet::default();
+        // Clean single-gene Revio read (gene at 7000..8000): widens >= 85% of 16 kb = 13,600 bp
+        let (a, b) = crop_mt_seed_read(&mt_seq, 7000, 8000, 2000, 0, &empty, &empty, true);
+        assert!(b - a >= (0.85 * mt_seq.len() as f64).ceil() as usize, "got {}..{}", a, b);
+
+        // Plastid k-mer on right flank (10_500..12_000): keeps flank=2000 & stops before 10_500
+        let mut pt_sample = rustc_hash::FxHashSet::default();
+        for (_, km) in crate::kmer::CanonicalKmers::new(&mt_seq[9_200..12_000], 21) {
+            pt_sample.insert(km);
+        }
+        let (a2, b2) = crop_mt_seed_read(&mt_seq, 7000, 8000, 2000, 0, &empty, &pt_sample, true);
+        assert_eq!(a2, 5000);
+        assert!(b2 <= 9_200, "flank must stop before sample_pt_set at 9200, got {b2}");
+
+        // Plastid genes > 0: keeps flank = 2000 without widening
+        let (a3, b3) = crop_mt_seed_read(&mt_seq, 7000, 8000, 2000, 1, &empty, &empty, true);
+        assert_eq!((a3, b3), (5000, 10_000));
+    }
+
+    #[test]
+    fn conserved_mt_reservoir_caps_per_bin_and_vetoes_sample_plastid_crops() {
+        let mut res = ConservedMtReservoir::default();
+        let mt_seq = pseudo_random(4_000, 202);
+        let pt_seq = pseudo_random(4_000, 303);
+        for i in 0..700u64 {
+            res.offer(
+                40.0,
+                ConservedMtCandidate {
+                    rank: deterministic_rank(i),
+                    ordinal: i,
+                    median_bits: 40.0f64.to_bits(),
+                    short_id: format!("mt_{i}").into_bytes(),
+                    lo_pos: 1_000,
+                    hi_pos: 2_000,
+                    seq: mt_seq.clone(),
+                },
+            );
+        }
+        res.offer(
+            40.0,
+            ConservedMtCandidate {
+                rank: 0,
+                ordinal: 9999,
+                median_bits: 40.0f64.to_bits(),
+                short_id: b"pt_bleed".to_vec(),
+                lo_pos: 1_000,
+                hi_pos: 2_000,
+                seq: pt_seq.clone(),
+            },
+        );
+        // Same quarter-log2 bin (40x) is capped at 500
+        let drained = res.drain_band(18.0, 100.0);
+        assert_eq!(drained.len(), P2_PER_BIN_CAP);
+
+        // Build reservoir with 1 clean mt and 1 sample-plastid read, check veto in emit
+        let mut res2 = ConservedMtReservoir::default();
+        res2.offer(
+            40.0,
+            ConservedMtCandidate {
+                rank: 1,
+                ordinal: 1,
+                median_bits: 40.0f64.to_bits(),
+                short_id: b"clean_mt".to_vec(),
+                lo_pos: 1_000,
+                hi_pos: 2_000,
+                seq: mt_seq,
+            },
+        );
+        res2.offer(
+            40.0,
+            ConservedMtCandidate {
+                rank: 2,
+                ordinal: 2,
+                median_bits: 40.0f64.to_bits(),
+                short_id: b"carex_pt".to_vec(),
+                lo_pos: 1_000,
+                hi_pos: 2_000,
+                seq: pt_seq.clone(),
+            },
+        );
+        let mut sample_pt = rustc_hash::FxHashSet::default();
+        for (_, km) in crate::kmer::CanonicalKmers::new(&pt_seq, 21) {
+            sample_pt.insert(km);
+        }
+        let dir = std::env::temp_dir().join(format!("ovasm-p2-res-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mt_fa = dir.join("mt.fasta");
+        let empty_ids = rustc_hash::FxHashSet::default();
+        let empty_pt = rustc_hash::FxHashSet::default();
+        let (n, _) = emit_conserved_mt_seeds_from_reservoir(
+            res2,
+            &empty_ids,
+            40.0,
+            2000,
+            &empty_pt,
+            &sample_pt,
+            &mt_fa,
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+        let fa_txt = std::fs::read_to_string(&mt_fa).unwrap();
+        assert!(fa_txt.contains(">clean_mt"));
+        assert!(!fa_txt.contains(">carex_pt"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

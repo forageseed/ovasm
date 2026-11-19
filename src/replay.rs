@@ -51,6 +51,8 @@ pub struct Replay {
     /// Per read, an upper bound on its coverage by any target since it was last classified
     /// (`recruit::still_other`).
     pub cover_bounds: Vec<u16>,
+    /// Per-read trans-MTPT / unmasked exclusive-flank target mask updated whenever `classify_with` runs.
+    pub extra_partial: Vec<u8>,
     pub reclassified_reads: Vec<u64>,
 }
 
@@ -143,7 +145,7 @@ impl Replay {
         file.seek(SeekFrom::End(-8))?;
         ensure!(next_number(&mut file)? == 0, "audit cache has no terminal batch marker");
         Ok(Self { dir: dir.to_path_buf(), sequence: None, ready: true,
-            calls: Vec::new(), cover_bounds: Vec::new(), reclassified_reads: Vec::new() })
+            calls: Vec::new(), cover_bounds: Vec::new(), extra_partial: Vec::new(), reclassified_reads: Vec::new() })
     }
 
     pub fn new(dir: &Path) -> Result<Self> {
@@ -165,6 +167,7 @@ impl Replay {
             ready: false,
             calls: Vec::new(),
             cover_bounds: Vec::new(),
+            extra_partial: Vec::new(),
             reclassified_reads: Vec::new(),
         })
     }

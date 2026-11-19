@@ -191,6 +191,8 @@ pub struct RunConfig {
     pub methylation_bam: Vec<PathBuf>,
     /// Optional recruitment-time max per-read CG 5mC fraction for BAM inputs (`--max-read-methylation`).
     pub max_read_methylation: Option<f64>,
+    /// Optional shared HiFi depth gate built by `protein_seed` or `recruit` to avoid re-reading inputs.
+    pub shared_depth_gate: Option<std::sync::Arc<crate::seedfree::DepthGate>>,
 }
 
 fn log(message: &str) {
@@ -1137,6 +1139,7 @@ fn recruit_all(
     cfg: &RunConfig,
     organelles: &[&'static str],
     files: &mut BTreeMap<String, String>,
+    shared_gate: &mut Option<std::sync::Arc<crate::seedfree::DepthGate>>,
 ) -> Result<BTreeMap<&'static str, Result<Recruited>>> {
     let recruit_dir = cfg.out.join("recruit");
     let by_seeds = cfg.recruit != RecruitBy::Discover;
@@ -1247,7 +1250,10 @@ fn recruit_all(
         {
             argv = argv.opt("--iterations", n.to_string());
         }
-        argv.run()?;
+        let built_gate = crate::run_recruit_with_gate(&argv.0, shared_gate.as_deref().cloned())?;
+        if shared_gate.is_none() {
+            *shared_gate = built_gate.map(std::sync::Arc::new);
+        }
         files.insert(
             "recruitment".into(),
             path_str(&recruit_dir.join("recruit.json")),
@@ -1823,6 +1829,16 @@ const LOCAL_OPEN_CLOSE_DIR: &str = "open-circle-close";
 /// Walk up to `max_rounds` (default 2) from open ends of `gfa_text` (`TIP_WINDOW = 5000` 31-mers)
 /// across `pool_fq`, excluding k-mers present at organellar depth in `other_reads` and pruning
 /// frontier k-mers exceeding `3.0 * d_mt`, writing newly chased reads to `out_fq`.
+/// Result of bounded two-round open-end read chasing.
+struct ChaseResult {
+    reads: usize,
+    bases: u64,
+    aborted_repeat: bool,
+}
+
+/// Two-round bounded read chasing from the open ends of an extracted component GFA against
+/// `pool_fq`, excluding high-frequency k-mers from `other_reads` and stopping once frontier depth
+/// indicates a repeat explosion or caps (`MAX_CHASE_READS`, `max_bases`) are reached.
 fn chase_open_ends_two_rounds(
     gfa_text: &str,
     pool_fq: &Path,
@@ -1831,7 +1847,8 @@ fn chase_open_ends_two_rounds(
     d_nuc: f64,
     max_rounds: usize,
     out_fq: &Path,
-) -> Result<(usize, u64)> {
+) -> Result<ChaseResult> {
+    const MAX_CHASE_READS: usize = 300;
     let mut segs: Vec<(String, Vec<u8>)> = Vec::new();
     let mut used_end: FxHashSet<(String, bool)> = FxHashSet::default();
     for line in gfa_text.lines() {
@@ -1870,7 +1887,11 @@ fn chase_open_ends_two_rounds(
     }
     if n_open == 0 || frontier.is_empty() || !pool_fq.exists() || fs::metadata(pool_fq)?.len() == 0 {
         fs::File::create(out_fq)?;
-        return Ok((0, 0));
+        return Ok(ChaseResult {
+            reads: 0,
+            bases: 0,
+            aborted_repeat: false,
+        });
     }
 
     let mut other_counts: rustc_hash::FxHashMap<u64, u32> = rustc_hash::FxHashMap::default();
@@ -1894,26 +1915,35 @@ fn chase_open_ends_two_rounds(
     frontier.retain(|km| !other_kmers.contains(km));
     if frontier.is_empty() {
         fs::File::create(out_fq)?;
-        return Ok((0, 0));
+        return Ok(ChaseResult {
+            reads: 0,
+            bases: 0,
+            aborted_repeat: false,
+        });
     }
 
     let min_shared = 400usize;
     let min_support = 3u32.max((1.3 * d_nuc).ceil() as u32);
     let max_round_count = ((3.0 * d_mt).ceil() as u32).max(min_support + 4);
-    let max_bases = ((200_000.0 * d_mt.max(20.0)) as u64).min(25_000_000);
+    let max_bases = ((30_000.0 * d_mt.min(150.0)).round() as u64).clamp(1_000_000, 4_000_000);
 
     let mut taken_ids: FxHashSet<Vec<u8>> = FxHashSet::default();
     let mut taken_records: Vec<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
     let mut total_bases = 0u64;
+    let mut aborted_repeat = false;
 
     for _round in 0..max_rounds {
-        if frontier.is_empty() || total_bases >= max_bases {
+        if frontier.is_empty() || aborted_repeat {
             break;
         }
         let mut round_new_counts: rustc_hash::FxHashMap<u64, u32> = rustc_hash::FxHashMap::default();
         let mut added_this_round = 0usize;
         let mut parser = needletail::parse_fastx_file(pool_fq)?;
         while let Some(rec) = parser.next() {
+            if taken_records.len() >= MAX_CHASE_READS || total_bases >= max_bases {
+                aborted_repeat = true;
+                break;
+            }
             let rec = rec?;
             let id = rec.id().to_vec();
             if taken_ids.contains(&id) {
@@ -1943,11 +1973,12 @@ fn chase_open_ends_two_rounds(
             taken_ids.insert(id.clone());
             taken_records.push((id, seq_vec, qual_vec));
             added_this_round += 1;
-            if total_bases >= max_bases {
+            if taken_records.len() >= MAX_CHASE_READS || total_bases >= max_bases {
+                aborted_repeat = true;
                 break;
             }
         }
-        if added_this_round == 0 {
+        if added_this_round == 0 || aborted_repeat {
             break;
         }
         let next_frontier: FxHashSet<u64> = round_new_counts
@@ -1963,7 +1994,11 @@ fn chase_open_ends_two_rounds(
         replicate::write_fastq_record(&mut w, id, seq, qual.as_deref())?;
     }
     w.flush()?;
-    Ok((taken_records.len(), total_bases))
+    Ok(ChaseResult {
+        reads: taken_records.len(),
+        bases: total_bases,
+        aborted_repeat,
+    })
 }
 
 fn parse_fasta_records(path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
@@ -1990,11 +2025,7 @@ fn parse_fasta_records(path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     Ok(mols)
 }
 
-fn closed_component_kmers31(gfa_path: &Path) -> Result<FxHashSet<u64>> {
-    if !gfa_path.exists() {
-        return Ok(FxHashSet::default());
-    }
-    let g = parse_gfa(gfa_path)?;
+fn gfa_components_and_ends(g: &crate::evidence::Graph) -> (Vec<[bool; 2]>, Vec<Vec<usize>>) {
     let n_segs = g.seqs.len();
     let mut has_out = vec![[false; 2]; n_segs];
     let mut adj = vec![Vec::new(); n_segs];
@@ -2004,7 +2035,7 @@ fn closed_component_kmers31(gfa_path: &Path) -> Result<FxHashSet<u64>> {
         adj[from.0].push(to.0);
         adj[to.0].push(from.0);
     }
-    let mut closed_kmers = FxHashSet::default();
+    let mut comps = Vec::new();
     let mut vis = vec![false; n_segs];
     for s in 0..n_segs {
         if vis[s] {
@@ -2022,6 +2053,64 @@ fn closed_component_kmers31(gfa_path: &Path) -> Result<FxHashSet<u64>> {
                 }
             }
         }
+        comps.push(comp);
+    }
+    (has_out, comps)
+}
+
+/// Parse `dp:f:<depth>` tags from GFA `S` lines keyed by segment name.
+fn parse_gfa_dp_tags(gfa_text: &str) -> rustc_hash::FxHashMap<String, f64> {
+    let mut out = rustc_hash::FxHashMap::default();
+    for line in gfa_text.lines() {
+        if !line.starts_with("S\t") {
+            continue;
+        }
+        let mut fields = line.split('\t');
+        let _ = fields.next();
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        let _ = fields.next();
+        for tag in fields {
+            if let Some(val) = tag.strip_prefix("dp:f:") {
+                if let Ok(d) = val.parse::<f64>() {
+                    if d.is_finite() {
+                        out.insert(name.to_string(), d);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Length-weighted average GFA `dp:f:` depth across segments in `comp` that carry a depth tag.
+fn component_gfa_depth(
+    comp: &[usize],
+    names: &[String],
+    seqs: &[Vec<u8>],
+    dp_map: &rustc_hash::FxHashMap<String, f64>,
+) -> Option<f64> {
+    let mut weighted = 0.0f64;
+    let mut bp = 0usize;
+    for &u in comp {
+        if let Some(&d) = dp_map.get(&names[u]) {
+            let w = seqs[u].len().max(1);
+            weighted += d * w as f64;
+            bp += w;
+        }
+    }
+    (bp > 0).then(|| weighted / bp as f64)
+}
+
+fn closed_component_kmers31(gfa_path: &Path) -> Result<FxHashSet<u64>> {
+    if !gfa_path.exists() {
+        return Ok(FxHashSet::default());
+    }
+    let g = parse_gfa(gfa_path)?;
+    let (has_out, comps) = gfa_components_and_ends(&g);
+    let mut closed_kmers = FxHashSet::default();
+    for comp in comps {
         if comp.iter().all(|&u| has_out[u][0] && has_out[u][1]) {
             for u in comp {
                 for (_, km) in crate::kmer::CanonicalKmers::new(&g.seqs[u], 31) {
@@ -2033,49 +2122,43 @@ fn closed_component_kmers31(gfa_path: &Path) -> Result<FxHashSet<u64>> {
     Ok(closed_kmers)
 }
 
-fn extract_open_components_gfa(gfa_path: &Path) -> Result<Vec<(usize, u64, String, FxHashSet<u64>)>> {
+struct OpenComponent {
+    comp_id: usize,
+    bp: u64,
+    unitigs: usize,
+    gfa_text: String,
+    kmers: FxHashSet<u64>,
+    seqs: Vec<Vec<u8>>,
+    gfa_dp: Option<f64>,
+}
+
+fn extract_open_components_gfa(
+    gfa_path: &Path,
+    min_bp: u64,
+    max_bp: u64,
+) -> Result<Vec<OpenComponent>> {
     if !gfa_path.exists() {
         return Ok(Vec::new());
     }
+    let gfa_raw = fs::read_to_string(gfa_path)?;
+    let dp_map = parse_gfa_dp_tags(&gfa_raw);
     let g = parse_gfa(gfa_path)?;
-    let n_segs = g.seqs.len();
-    let mut has_out = vec![[false; 2]; n_segs];
-    let mut adj = vec![Vec::new(); n_segs];
-    for &(from, to) in &g.links {
-        has_out[from.0][usize::from(from.1)] = true;
-        has_out[to.0][usize::from(!to.1)] = true;
-        adj[from.0].push(to.0);
-        adj[to.0].push(from.0);
-    }
+    let (has_out, comps) = gfa_components_and_ends(&g);
     let mut out = Vec::new();
-    let mut vis = vec![false; n_segs];
-    for s in 0..n_segs {
-        if vis[s] {
-            continue;
-        }
-        let mut comp = Vec::new();
-        let mut stack = vec![s];
-        vis[s] = true;
-        while let Some(u) = stack.pop() {
-            comp.push(u);
-            for &v in &adj[u] {
-                if !vis[v] {
-                    vis[v] = true;
-                    stack.push(v);
-                }
-            }
-        }
+    for comp in comps {
         let closed = comp.iter().all(|&u| has_out[u][0] && has_out[u][1]);
         if closed {
             continue;
         }
         let bp: u64 = comp.iter().map(|&u| g.seqs[u].len() as u64).sum();
-        if !(10_000..=600_000).contains(&bp) {
+        if !(min_bp..=max_bp).contains(&bp) {
             continue;
         }
+        let s = comp[0];
         let in_comp: FxHashSet<usize> = comp.iter().copied().collect();
         let mut sub_gfa = String::from("H\tVN:Z:1.0\n");
         let mut kmers = FxHashSet::default();
+        let mut seqs = Vec::with_capacity(comp.len());
         for &u in &comp {
             sub_gfa.push_str(&format!(
                 "S\t{}\t{}\n",
@@ -2085,6 +2168,7 @@ fn extract_open_components_gfa(gfa_path: &Path) -> Result<Vec<(usize, u64, Strin
             for (_, km) in crate::kmer::CanonicalKmers::new(&g.seqs[u], 31) {
                 kmers.insert(km);
             }
+            seqs.push(g.seqs[u].clone());
         }
         for &(from, to) in &g.links {
             if in_comp.contains(&from.0) && in_comp.contains(&to.0) {
@@ -2097,9 +2181,365 @@ fn extract_open_components_gfa(gfa_path: &Path) -> Result<Vec<(usize, u64, Strin
                 ));
             }
         }
-        out.push((s, bp, sub_gfa, kmers));
+        let gfa_dp = component_gfa_depth(&comp, &g.names, &g.seqs, &dp_map);
+        out.push(OpenComponent {
+            comp_id: s,
+            bp,
+            unitigs: comp.len(),
+            gfa_text: sub_gfa,
+            kmers,
+            seqs,
+            gfa_dp,
+        });
     }
     Ok(out)
+}
+
+struct MtVetContext<'a> {
+    gate: &'a crate::seedfree::DepthGate,
+    other_bait: Option<&'a crate::bait::BaitSet>,
+    d_mt: f64,
+    d_nuc: f64,
+    mt_gc: Option<f64>,
+}
+
+fn gc_fraction(seqs: &[&[u8]]) -> Option<f64> {
+    let mut gc = 0usize;
+    let mut total = 0usize;
+    for &seq in seqs {
+        for &b in seq {
+            match b {
+                b'G' | b'C' | b'g' | b'c' => {
+                    gc += 1;
+                    total += 1;
+                }
+                b'A' | b'T' | b'a' | b't' => {
+                    total += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    (total > 0).then(|| gc as f64 / total as f64)
+}
+
+fn reference_mt_gc(mol_path: &Path) -> Result<Option<f64>> {
+    if !mol_path.exists() || fs::metadata(mol_path)?.len() == 0 {
+        return Ok(None);
+    }
+    let mols = parse_fasta_records(mol_path)?;
+    let panel = Panel::embedded(6, &[])?;
+    let panel_p = crate::panel::PanelParams {
+        min_gene_segments: 1,
+        ..crate::panel::PanelParams::default()
+    };
+    let mut coding: Vec<&[u8]> = Vec::new();
+    let mut coding_bp = 0usize;
+    let mut fallback: Vec<&[u8]> = Vec::new();
+    for (_, seq) in &mols {
+        let (mt_rep, pt_rep) = crate::panel::sequence_genes([seq.as_slice()], &panel, &panel_p);
+        if mt_rep.genes > 0 && pt_rep.genes < mt_rep.genes {
+            coding_bp += seq.len();
+            coding.push(seq.as_slice());
+        } else if seq.len() >= 10_000 && !is_other_organelle(mt_rep.genes, pt_rep.genes) {
+            fallback.push(seq.as_slice());
+        }
+    }
+    if coding_bp >= 10_000 {
+        Ok(gc_fraction(&coding))
+    } else {
+        Ok(gc_fraction(&fallback))
+    }
+}
+
+fn effective_mt_nuclear_depths(recruited: &Recruited) -> Option<(f64, f64)> {
+    let d_mt = recruited.recruitment["read_depth"].as_f64().filter(|&d| d > 0.0)?;
+    let d_nuc_raw = recruited.recruitment["depth_gate"]["nuclear_peak_depth"]
+        .as_f64()
+        .filter(|&d| d > 0.0)?;
+    let d_kmer = recruited.recruitment["depth_gate"]["kmer_peak_depth"]
+        .as_f64()
+        .unwrap_or(0.0);
+    let d_nuc = if d_kmer >= 10.0 && (1.7..=2.5).contains(&(d_nuc_raw / d_kmer)) {
+        d_kmer
+    } else {
+        d_nuc_raw
+    };
+    Some((d_mt, d_nuc))
+}
+
+fn build_other_organelle_bait(
+    cfg: &RunConfig,
+    other_reads: &[PathBuf],
+) -> Result<Option<crate::bait::BaitSet>> {
+    let mut bait = crate::bait::BaitSet::new(21);
+    let idx = bait.target("other")?;
+    if let Some(pt_seeds) = cfg.seeds.get("plastid") {
+        for p in pt_seeds {
+            if p.exists() && fs::metadata(p)?.len() > 0 {
+                bait.add_seed_file(idx, p)?;
+            }
+        }
+    }
+    for p in other_reads {
+        if p.exists() && fs::metadata(p)?.len() > 0 {
+            bait.add_seed_file(idx, p)?;
+        }
+    }
+    if bait.len() == 0 {
+        return Ok(None);
+    }
+    bait.prepare_lookup();
+    Ok(Some(bait))
+}
+
+fn bait_hit_fraction(bait: &crate::bait::BaitSet, seq: &[u8]) -> f64 {
+    let mut tot = 0usize;
+    let mut hit = 0usize;
+    bait.scan_masks(seq, |_, mask| {
+        tot += 1;
+        if mask != 0 {
+            hit += 1;
+        }
+    });
+    if tot == 0 {
+        0.0
+    } else {
+        hit as f64 / tot as f64
+    }
+}
+
+/// Gate determining whether autonomous closed-circle rescue needs to scan the whole input library.
+fn should_run_autonomous_circle_rescue(
+    open_ends: usize,
+    primary_components: usize,
+    primary_mt_genes: usize,
+    stop_reason: &str,
+) -> bool {
+    open_ends > 0
+        || primary_components >= 5
+        || primary_mt_genes < 30
+        || stop_reason == "iteration_limit"
+}
+
+/// Depth threshold evaluated for standalone component profiling (protects shallow sublimons >= 2.5x*d_nuc).
+fn standalone_component_min_depth(d_mt: f64, d_nuc: f64) -> f64 {
+    (0.40 * d_mt).max(2.0 * d_nuc).min(2.5 * d_nuc)
+}
+
+/// Depth threshold evaluated for candidate circles and `verified.fastq` reads using effective `d_nuc`.
+fn mt_circle_min_depth(d_mt: f64, d_nuc: f64) -> f64 {
+    (0.45 * d_mt).max(2.5 * d_nuc)
+}
+
+/// Vet a candidate rescued/closed mitochondrial circle before admitting it into `verified_bait`
+/// or `molecules.fasta`. Returns `Some(reason)` when the sequence fails biological/depth gates.
+fn vet_candidate_mt_circle(
+    seq: &[u8],
+    prof: Option<crate::seedfree::DetailedDepth>,
+    other_kmer_frac: f64,
+    d_mt: f64,
+    d_nuc: f64,
+    mt_genes: usize,
+    pt_genes: usize,
+    mt_gc: Option<f64>,
+    max_circle_len: usize,
+) -> Option<&'static str> {
+    if !(5_000..=max_circle_len).contains(&seq.len()) {
+        return Some("length_out_of_range");
+    }
+    if crate::protein_seed::has_nuclear_rdna_signature(seq) {
+        return Some("nuclear_rdna");
+    }
+    if pt_genes > 0 && pt_genes >= mt_genes {
+        return Some("plastid_genes");
+    }
+    if other_kmer_frac >= 0.25 {
+        return Some("plastid_kmer_overlap");
+    }
+    if mt_genes == 0 {
+        if let (Some(ref_gc), Some(seq_gc)) = (mt_gc, gc_fraction(&[seq])) {
+            if (seq_gc - ref_gc).abs() > 0.05 {
+                return Some("gc_out_of_mt_band");
+            }
+        }
+    }
+    let Some(p) = prof else {
+        return Some("missing_depth_profile");
+    };
+    if !p.organelle_like {
+        return Some("not_organelle_like");
+    }
+    if p.supported == 0 || p.q10 < 2.0 {
+        return Some("nuclear_flank_fragment");
+    }
+    let min_d = mt_circle_min_depth(d_mt, d_nuc);
+    let max_d = 2.50 * d_mt;
+    if p.median < min_d {
+        return Some("depth_below_mt_band");
+    }
+    if p.median > max_d {
+        return Some("depth_above_mt_band");
+    }
+    None
+}
+
+/// Classify a standalone connected component (or merged standalone molecule) in a mitochondrial
+/// assembly as non-mitochondrial contamination using all 9 generalizable biological/depth rules.
+fn classify_standalone_mt_component(
+    comp_bp: usize,
+    prof: Option<crate::seedfree::DetailedDepth>,
+    gfa_dp: Option<f64>,
+    other_kmer_frac: f64,
+    d_mt: f64,
+    d_nuc: f64,
+    mt_genes: usize,
+    pt_genes: usize,
+    has_nuclear_rdna: bool,
+    seq_gc: Option<f64>,
+    mt_gc: Option<f64>,
+) -> Option<&'static str> {
+    if other_kmer_frac >= 0.80 && (comp_bp <= 50_000 || mt_genes == 0) {
+        return Some("plastid_fragment");
+    }
+    if is_other_organelle(mt_genes, pt_genes) {
+        return Some("other_organelle_genes");
+    }
+    if mt_genes == 0 && has_nuclear_rdna {
+        return Some("nuclear_rdna");
+    }
+    if mt_genes == 0
+        && d_mt >= 3.0 * d_nuc
+        && prof.is_some_and(|p| p.supported == 0 || p.median < (0.35 * d_mt).min(2.5 * d_nuc))
+    {
+        return Some("nuclear_depth_fragment");
+    }
+    if mt_genes == 0 && prof.is_some_and(|p| p.median > 3.5 * d_mt) {
+        return Some("high_copy_repeat");
+    }
+    if mt_genes == 0 && prof.is_some_and(|p| p.distinct_frac < 0.75) {
+        return Some("low_kmer_diversity");
+    }
+    if mt_genes == 0 && prof.is_some_and(|p| p.spread > 2.5 && p.q3 > 4.0 * d_mt) {
+        return Some("extreme_depth_spread");
+    }
+    if mt_genes == 0 {
+        if let (Some(ref_gc), Some(gc)) = (mt_gc, seq_gc) {
+            if (gc - ref_gc).abs() > 0.05 {
+                return Some("gc_out_of_mt_band");
+            }
+        }
+    }
+    if mt_genes == 0 && d_mt >= 3.0 * d_nuc {
+        let flank_prof = prof.is_some_and(|p| {
+            p.q10 < 2.0
+                || p.q10 < d_nuc
+                || p.high_frac < 0.70
+                || gfa_dp.is_some_and(|dp| dp < 4.5 && !p.organelle_like)
+        });
+        let flank_gfa = prof.is_none() && gfa_dp.is_some_and(|dp| dp < 4.5 && dp < 0.25 * d_mt);
+        if flank_prof || flank_gfa {
+            return Some("nuclear_flank_fragment");
+        }
+    }
+    None
+}
+
+/// Strip removed segments and any GFA records referencing them while keeping all tags on surviving
+/// segments and links intact.
+fn filter_gfa_segments(text: &str, removed: &FxHashSet<String>) -> String {
+    if removed.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let f: Vec<&str> = line.trim_end_matches(['\n', '\r']).split('\t').collect();
+        let gone = |name: &str| removed.contains(name);
+        let drop = match f.first().copied() {
+            Some("S") => f.get(1).is_some_and(|n| gone(n)),
+            Some("L" | "C" | "J") => {
+                f.get(1).is_some_and(|n| gone(n)) || f.get(3).is_some_and(|n| gone(n))
+            }
+            Some("P") => f.get(2).is_some_and(|steps| {
+                steps
+                    .split([',', ';'])
+                    .any(|s| gone(s.trim_end_matches(['+', '-'])))
+            }),
+            _ => false,
+        };
+        if !drop {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Pre-vet an open component before expensive read chasing or local k stepdown.
+fn pre_vet_open_component(
+    comp: &OpenComponent,
+    panel: &Panel,
+    panel_p: &crate::panel::PanelParams,
+    vet: &MtVetContext<'_>,
+) -> Option<&'static str> {
+    if comp.unitigs > 25 {
+        return Some("too_many_unitigs");
+    }
+    let seg_slices: Vec<&[u8]> = comp.seqs.iter().map(Vec::as_slice).collect();
+    let (mt_rep, pt_rep) = crate::panel::sequence_genes(seg_slices.iter().copied(), panel, panel_p);
+    let other_frac = vet.other_bait.map_or(0.0, |b| {
+        let (mut tot, mut hit) = (0usize, 0usize);
+        for s in &comp.seqs {
+            b.scan_masks(s, |_, m| {
+                tot += 1;
+                if m != 0 {
+                    hit += 1;
+                }
+            });
+        }
+        if tot == 0 { 0.0 } else { hit as f64 / tot as f64 }
+    });
+    let has_rdna = comp
+        .seqs
+        .iter()
+        .any(|s| crate::protein_seed::has_nuclear_rdna_signature(s));
+    let prof = component_profile_detailed(
+        vet.gate,
+        &seg_slices,
+        standalone_component_min_depth(vet.d_mt, vet.d_nuc),
+    );
+    let seg_gc = if mt_rep.genes == 0 {
+        gc_fraction(&seg_slices)
+    } else {
+        None
+    };
+    if let Some(reason) = classify_standalone_mt_component(
+        comp.bp as usize,
+        prof,
+        comp.gfa_dp,
+        other_frac,
+        vet.d_mt,
+        vet.d_nuc,
+        mt_rep.genes,
+        pt_rep.genes,
+        has_rdna,
+        seg_gc,
+        vet.mt_gc,
+    ) {
+        return Some(reason);
+    }
+    if mt_rep.genes == 0 {
+        let min_d = (0.40 * vet.d_mt).max(2.0 * vet.d_nuc);
+        let max_d = 2.50 * vet.d_mt;
+        if let Some(p) = prof {
+            if p.median < min_d {
+                return Some("depth_below_mt_band");
+            }
+            if p.median > max_d {
+                return Some("depth_above_mt_band");
+            }
+        }
+    }
+    None
 }
 
 fn try_local_k_stepdown_close(
@@ -2107,6 +2547,9 @@ fn try_local_k_stepdown_close(
     work_dir: &Path,
     panel: &Panel,
     panel_p: &crate::panel::PanelParams,
+    vet: Option<&MtVetContext<'_>>,
+    max_circle_len: usize,
+    max_graph_bases: u64,
 ) -> Result<Vec<(usize, String, Vec<u8>)>> {
     fs::create_dir_all(work_dir)?;
     for &k_try in &[1001usize, 701, 501, 351, 201] {
@@ -2125,6 +2568,13 @@ fn try_local_k_stepdown_close(
         let Ok(o) = ga.attempt(Some(k_try)) else {
             continue;
         };
+        if o.unitigs > 150 || o.total_length > max_graph_bases {
+            log(&format!(
+                "tri-seed local close aborted at k={k_try}: {} unitigs, {} bp (cap 150 / {max_graph_bases})",
+                o.unitigs, o.total_length
+            ));
+            break;
+        }
         if o.molecules == 0 {
             continue;
         }
@@ -2137,7 +2587,7 @@ fn try_local_k_stepdown_close(
         let mols = parse_fasta_records(&mol_p)?;
         let mut closed_valid = Vec::new();
         for (hdr, seq) in mols {
-            if !hdr.contains("circular=true") || !(5_000..=500_000).contains(&seq.len()) {
+            if !hdr.contains("circular=true") || !(5_000..=max_circle_len).contains(&seq.len()) {
                 continue;
             }
             if crate::protein_seed::has_nuclear_rdna_signature(&seq) {
@@ -2163,6 +2613,32 @@ fn try_local_k_stepdown_close(
             if pt_rep.genes > 0 && pt_rep.genes >= mt_rep.genes {
                 continue;
             }
+            if let Some(v) = vet {
+                let other_frac = v
+                    .other_bait
+                    .map_or(0.0, |b| bait_hit_fraction(b, &seq));
+                let prof = v
+                    .gate
+                    .profile_detailed_at(&seq, mt_circle_min_depth(v.d_mt, v.d_nuc));
+                if let Some(reason) = vet_candidate_mt_circle(
+                    &seq,
+                    prof,
+                    other_frac,
+                    v.d_mt,
+                    v.d_nuc,
+                    mt_rep.genes,
+                    pt_rep.genes,
+                    v.mt_gc,
+                    max_circle_len,
+                ) {
+                    log(&format!(
+                        "tri-seed local close rejected candidate circle ({} bp, depth={}, other={other_frac:.3}): {reason}",
+                        seq.len(),
+                        prof.map_or_else(|| "?".into(), |p| format!("{:.1}x", p.median)),
+                    ));
+                    continue;
+                }
+            }
             closed_valid.push((k_try, hdr, seq));
         }
         if !closed_valid.is_empty() {
@@ -2176,22 +2652,12 @@ fn rescue_autonomous_closed_circles(
     cfg: &RunConfig,
     recruited: &Recruited,
     other_reads: &[PathBuf],
+    vet: &MtVetContext<'_>,
     primary_molecules: &Path,
     sub_dir: &Path,
 ) -> Result<Option<(PathBuf, usize, u64)>> {
     use rayon::prelude::*;
-    let Some(d_mt) = recruited.recruitment["read_depth"].as_f64().filter(|&d| d > 0.0) else {
-        return Ok(None);
-    };
-    let Some(d_nuc_raw) = recruited.recruitment["depth_gate"]["nuclear_peak_depth"].as_f64().filter(|&d| d > 0.0) else {
-        return Ok(None);
-    };
-    let d_kmer = recruited.recruitment["depth_gate"]["kmer_peak_depth"].as_f64().unwrap_or(0.0);
-    let d_nuc = if d_kmer >= 10.0 && (1.7..=2.5).contains(&(d_nuc_raw / d_kmer)) {
-        d_kmer
-    } else {
-        d_nuc_raw
-    };
+    let (d_mt, d_nuc) = (vet.d_mt, vet.d_nuc);
     if d_mt < 3.0 * d_nuc {
         return Ok(None);
     }
@@ -2216,13 +2682,9 @@ fn rescue_autonomous_closed_circles(
     }
     known_bait.prepare_lookup();
 
-    let mut gate = crate::seedfree::DepthGate::long_reads(&cfg.reads)?;
-    gate.set_nuclear_depth((d_nuc.round() as u32).max(1), "autonomous_rescue");
-    if let Some(f) = cfg.recruit_gate_fold {
-        gate.set_depth_fold(f);
-    }
-
     let (lo_d, hi_d) = (0.50 * d_mt, 2.00 * d_mt);
+    let eval_min_d = mt_circle_min_depth(d_mt, d_nuc);
+    let pool_lo = (0.48 * d_mt).max(1.35 * d_nuc);
     let keep_frac = (300.0 / d_mt).min(1.0);
     let cand_fq = sub_dir.join("candidates.fastq");
     let open_pool_fq = sub_dir.join("open_pool.fastq");
@@ -2263,11 +2725,16 @@ fn rescue_autonomous_closed_circles(
                 if comp_frac < 0.80 {
                     return None;
                 }
-                let prof = gate.profile(&r.seq)?;
-                let pool_lo = (0.48 * d_mt).max(1.35 * d_nuc);
-                if known_frac < 0.15 && comp_frac >= 0.82 && prof.organelle_like && (lo_d..=hi_d).contains(&prof.median) {
+                let prof = vet.gate.profile_detailed_at(&r.seq, eval_min_d)?;
+                if known_frac < 0.15
+                    && comp_frac >= 0.82
+                    && prof.organelle_like
+                    && (lo_d..=hi_d).contains(&prof.median)
+                {
                     Some((1u8, r))
-                } else if (pool_lo..=5.0 * d_mt).contains(&prof.median) {
+                } else if (pool_lo..=3.0 * d_mt).contains(&prof.median)
+                    && (prof.organelle_like || prof.median >= 0.55 * d_mt)
+                {
                     Some((2u8, r))
                 } else {
                     None
@@ -2319,6 +2786,7 @@ fn rescue_autonomous_closed_circles(
     let mol_path = asm_dir.join("molecules.fasta");
     let gfa_path = asm_dir.join("assembly.gfa");
     if sub_ladder.result().molecules == 0 || !mol_path.exists() || !gfa_path.exists() {
+        let _ = fs::remove_file(&open_pool_fq);
         return Ok(None);
     }
 
@@ -2328,10 +2796,22 @@ fn rescue_autonomous_closed_circles(
     let mut mols = parse_fasta_records(&mol_path)?;
     let mut extra_verified_pools: Vec<PathBuf> = vec![cand_fq.clone()];
 
-    let open_comps = extract_open_components_gfa(&gfa_path)?;
+    let open_comps: Vec<OpenComponent> = extract_open_components_gfa(&gfa_path, 10_000, 600_000)?
+        .into_iter()
+        .filter(|comp| match pre_vet_open_component(comp, &panel, &panel_p, vet) {
+            Some(reason) => {
+                log(&format!(
+                    "tri-seed autonomous open pre-vet skipped comp {} ({} bp, {} unitigs): {reason}",
+                    comp.comp_id, comp.bp, comp.unitigs
+                ));
+                false
+            }
+            None => true,
+        })
+        .collect();
     if open_comps.len() <= 8 {
-        for (idx, (comp_id, comp_bp, comp_gfa, comp_kmers)) in open_comps.into_iter().enumerate() {
-            let comp_dir = sub_dir.join(format!("open_comp_{idx}_{comp_id}"));
+        for (idx, comp) in open_comps.into_iter().enumerate() {
+            let comp_dir = sub_dir.join(format!("open_comp_{idx}_{}", comp.comp_id));
             fs::create_dir_all(&comp_dir)?;
             let base_fq = comp_dir.join("base.fastq");
             let mut bw = BufWriter::with_capacity(1 << 18, fs::File::create(&base_fq)?);
@@ -2341,7 +2821,7 @@ fn rescue_autonomous_closed_circles(
                 let rec = rec?;
                 let seq = rec.seq();
                 let shared = crate::kmer::CanonicalKmers::new(&seq, 31)
-                    .filter(|(_, km)| comp_kmers.contains(km))
+                    .filter(|(_, km)| comp.kmers.contains(km))
                     .count();
                 if shared >= 200 {
                     replicate::write_fastq_record(&mut bw, rec.id(), &seq, rec.qual())?;
@@ -2353,8 +2833,8 @@ fn rescue_autonomous_closed_circles(
                 continue;
             }
             let chased_fq = comp_dir.join("chased.fastq");
-            let (n_chased, bp_chased) = chase_open_ends_two_rounds(
-                &comp_gfa,
+            let chase = chase_open_ends_two_rounds(
+                &comp.gfa_text,
                 &open_pool_fq,
                 other_reads,
                 d_mt,
@@ -2362,23 +2842,38 @@ fn rescue_autonomous_closed_circles(
                 2,
                 &chased_fq,
             )?;
+            if chase.aborted_repeat {
+                log(&format!(
+                    "tri-seed autonomous open chase aborted on repeat expansion ({} reads, {} bp) for {} bp component",
+                    chase.reads, chase.bases, comp.bp
+                ));
+                continue;
+            }
             let mut inputs = vec![base_fq];
-            if n_chased > 0 {
+            if chase.reads > 0 {
                 inputs.push(chased_fq.clone());
             }
-            let closed_here = try_local_k_stepdown_close(&inputs, &comp_dir, &panel, &panel_p)?;
+            let closed_here = try_local_k_stepdown_close(
+                &inputs,
+                &comp_dir,
+                &panel,
+                &panel_p,
+                Some(vet),
+                500_000,
+                1_500_000,
+            )?;
             if !closed_here.is_empty() {
                 for &(k_used, ref hdr, ref seq) in &closed_here {
                     log(&format!(
-                        "tri-seed open-circle closure: closed {comp_bp} bp open component into {} bp circle at local k={k_used} (chased {n_chased} reads, {bp_chased} bp)",
-                        seq.len()
+                        "tri-seed open-circle closure: closed {} bp open component into {} bp circle at local k={k_used} (chased {} reads, {} bp)",
+                        comp.bp, seq.len(), chase.reads, chase.bases
                     ));
                     for (_, km) in crate::kmer::CanonicalKmers::new(seq, 31) {
                         closed_kmers.insert(km);
                     }
                     mols.push((hdr.clone(), seq.clone()));
                 }
-                if n_chased > 0 {
+                if chase.reads > 0 {
                     extra_verified_pools.push(chased_fq);
                 }
             }
@@ -2386,6 +2881,7 @@ fn rescue_autonomous_closed_circles(
     }
 
     if closed_kmers.is_empty() {
+        let _ = fs::remove_file(&open_pool_fq);
         return Ok(None);
     }
 
@@ -2410,11 +2906,33 @@ fn rescue_autonomous_closed_circles(
                 closed31 += 1;
             }
         }
-        if tot31 == 0 || (closed31 as f64 / tot31 as f64) < 0.95 || (dist31.len() as f64 / tot31 as f64) < 0.85 {
+        if tot31 == 0
+            || (closed31 as f64 / tot31 as f64) < 0.95
+            || (dist31.len() as f64 / tot31 as f64) < 0.85
+        {
             continue;
         }
         let (mt_rep, pt_rep) = crate::panel::sequence_genes([seq.as_slice()], &panel, &panel_p);
-        if pt_rep.genes > 0 && pt_rep.genes >= mt_rep.genes {
+        let other_frac = vet
+            .other_bait
+            .map_or(0.0, |b| bait_hit_fraction(b, seq));
+        let prof = vet.gate.profile_detailed_at(seq, eval_min_d);
+        if let Some(reason) = vet_candidate_mt_circle(
+            seq,
+            prof,
+            other_frac,
+            d_mt,
+            d_nuc,
+            mt_rep.genes,
+            pt_rep.genes,
+            vet.mt_gc,
+            500_000,
+        ) {
+            log(&format!(
+                "tri-seed autonomous rescue rejected candidate circle ({} bp, depth={}, other={other_frac:.3}): {reason}",
+                seq.len(),
+                prof.map_or_else(|| "?".into(), |p| format!("{:.1}x", p.median)),
+            ));
             continue;
         }
         verified_bait.add_sequence(v_idx, seq);
@@ -2422,6 +2940,7 @@ fn rescue_autonomous_closed_circles(
         accepted_bp += seq.len() as u64;
     }
     if accepted_circles == 0 {
+        let _ = fs::remove_file(&open_pool_fq);
         return Ok(None);
     }
     verified_bait.prepare_lookup();
@@ -2430,6 +2949,8 @@ fn rescue_autonomous_closed_circles(
     let mut vw = BufWriter::with_capacity(1 << 20, fs::File::create(&verified_fq)?);
     let mut seen_vid: FxHashSet<Vec<u8>> = FxHashSet::default();
     let mut kept_v = 0u64;
+    let min_v_depth = (0.40 * d_mt).max(2.0 * d_nuc);
+    let max_v_depth = 2.50 * d_mt;
     for pool_p in &extra_verified_pools {
         if !pool_p.exists() || fs::metadata(pool_p)?.len() == 0 {
             continue;
@@ -2450,18 +2971,271 @@ fn rescue_autonomous_closed_circles(
                     hit += 1;
                 }
             });
-            if tot > 0 && (hit as f64 / tot as f64) >= 0.75 {
-                replicate::write_fastq_record(&mut vw, rec.id(), &seq, rec.qual())?;
-                kept_v += 1;
+            if tot == 0 || (hit as f64 / tot as f64) < 0.75 {
+                continue;
             }
+            let Some(p) = vet.gate.profile_detailed_at(&seq, eval_min_d) else {
+                continue;
+            };
+            if p.sampled < 20
+                || p.supported == 0
+                || p.distinct_frac < 0.80
+                || p.spread > 1.5
+                || !(min_v_depth..=max_v_depth).contains(&p.median)
+            {
+                continue;
+            }
+            if vet
+                .other_bait
+                .is_some_and(|b| bait_hit_fraction(b, &seq) >= 0.50)
+            {
+                continue;
+            }
+            replicate::write_fastq_record(&mut vw, rec.id(), &seq, rec.qual())?;
+            kept_v += 1;
         }
     }
     vw.flush()?;
     let _ = fs::remove_file(&open_pool_fq);
+    let _ = recruited;
     if kept_v == 0 {
         return Ok(None);
     }
     Ok(Some((verified_fq, accepted_circles, accepted_bp)))
+}
+
+fn component_profile_detailed(
+    gate: &crate::seedfree::DepthGate,
+    seqs: &[&[u8]],
+    min_depth: f64,
+) -> Option<crate::seedfree::DetailedDepth> {
+    if let [single] = seqs {
+        return gate.profile_detailed_at(single, min_depth);
+    }
+    let sep = [b'N'; 31];
+    let total: usize = seqs.iter().map(|s| s.len()).sum::<usize>() + seqs.len() * sep.len();
+    let mut joined = Vec::with_capacity(total);
+    for (i, s) in seqs.iter().enumerate() {
+        if i > 0 {
+            joined.extend_from_slice(&sep);
+        }
+        joined.extend_from_slice(s);
+    }
+    gate.profile_detailed_at(&joined, min_depth)
+}
+
+fn prune_contaminant_mt_components(
+    cfg: &RunConfig,
+    reads_used: &[PathBuf],
+    dir: &Path,
+    has_filter: bool,
+    vet: &MtVetContext<'_>,
+    ladder: &mut Ladder,
+) -> Result<bool> {
+    let graph_path = if has_filter && dir.join("assembly.filtered.gfa").exists() {
+        dir.join("assembly.filtered.gfa")
+    } else {
+        dir.join("assembly.gfa")
+    };
+    if !graph_path.exists() {
+        return Ok(false);
+    }
+    let text = fs::read_to_string(&graph_path)?;
+    let dp_map = parse_gfa_dp_tags(&text);
+    let g = parse_gfa(&graph_path)?;
+    let (_, comps) = gfa_components_and_ends(&g);
+    if comps.len() <= 1 {
+        return Ok(false);
+    }
+    let panel = Panel::embedded(6, &[])?;
+    let panel_p = crate::panel::PanelParams {
+        min_gene_segments: 1,
+        ..crate::panel::PanelParams::default()
+    };
+    let eval_min_d = standalone_component_min_depth(vet.d_mt, vet.d_nuc);
+
+    let mut removed_names: FxHashSet<String> = FxHashSet::default();
+    let mut kept_comps = 0usize;
+    let mut pending_logs: Vec<String> = Vec::new();
+    for comp in &comps {
+        let comp_bp: usize = comp.iter().map(|&u| g.seqs[u].len()).sum();
+        let seg_slices: Vec<&[u8]> = comp.iter().map(|&u| g.seqs[u].as_slice()).collect();
+        let (mt_rep, pt_rep) = crate::panel::sequence_genes(seg_slices.iter().copied(), &panel, &panel_p);
+        let other_frac = match vet.other_bait {
+            Some(b) => {
+                let mut tot = 0usize;
+                let mut hit = 0usize;
+                for &u in comp {
+                    b.scan_masks(&g.seqs[u], |_, m| {
+                        tot += 1;
+                        if m != 0 {
+                            hit += 1;
+                        }
+                    });
+                }
+                if tot == 0 {
+                    0.0
+                } else {
+                    hit as f64 / tot as f64
+                }
+            }
+            None => 0.0,
+        };
+        let has_rdna = comp
+            .iter()
+            .any(|&u| crate::protein_seed::has_nuclear_rdna_signature(&g.seqs[u]));
+        let gfa_dp = component_gfa_depth(comp, &g.names, &g.seqs, &dp_map);
+        let prof = if mt_rep.genes == 0 {
+            component_profile_detailed(vet.gate, &seg_slices, eval_min_d)
+        } else {
+            None
+        };
+        let seg_gc = if mt_rep.genes == 0 {
+            gc_fraction(&seg_slices)
+        } else {
+            None
+        };
+        if let Some(reason) = classify_standalone_mt_component(
+            comp_bp,
+            prof,
+            gfa_dp,
+            other_frac,
+            vet.d_mt,
+            vet.d_nuc,
+            mt_rep.genes,
+            pt_rep.genes,
+            has_rdna,
+            seg_gc,
+            vet.mt_gc,
+        ) {
+            pending_logs.push(format!(
+                "tri-seed component prune: removed {} segment(s) ({comp_bp} bp, depth={}, gfa_dp={}, other={other_frac:.3}): {reason}",
+                comp.len(),
+                prof.map_or_else(|| "?".into(), |p| format!("{:.1}x", p.median)),
+                gfa_dp.map_or_else(|| "?".into(), |d| format!("{d:.1}x")),
+            ));
+            for &u in comp {
+                removed_names.insert(g.names[u].clone());
+            }
+        } else {
+            kept_comps += 1;
+        }
+    }
+    if removed_names.is_empty() || kept_comps == 0 {
+        return Ok(false);
+    }
+    for msg in pending_logs {
+        log(&msg);
+    }
+    let filtered = filter_gfa_segments(&text, &removed_names);
+    fs::write(&graph_path, filtered)?;
+
+    let mol_fasta = dir.join("molecules.fasta");
+    let config_fasta = dir.join("molecules.configurations.fasta");
+    for stale in [&mol_fasta, &config_fasta] {
+        if stale.exists() {
+            fs::remove_file(stale)?;
+        }
+    }
+    evidence_argv(&graph_path, reads_used, &dir.join("evidence.json"), cfg.read_type).run()?;
+    Argv::new("solve linearize")
+        .opt("--gfa", &graph_path)
+        .opt("--evidence", dir.join("evidence.json"))
+        .opt("--out-fasta", &mol_fasta)
+        .opt("--out-json", dir.join("linearization.json"))
+        .opt("--min-reads", "2")
+        .run()?;
+
+    let linearization = read_json(&dir.join("linearization.json"))?;
+    let molecules = molecules_of(&linearization);
+    let g_pruned = parse_gfa(&graph_path)?;
+    let chosen = ladder.chosen;
+    let cur = &mut ladder.tried[chosen];
+    cur.molecules = molecules.len();
+    cur.molecule_bases = molecules.iter().filter_map(|m| m["length"].as_u64()).sum();
+    cur.pieces = molecules
+        .iter()
+        .filter(|m| m["length"].as_u64().unwrap_or(0) >= MIN_PIECE)
+        .count();
+    cur.total_length = g_pruned.seqs.iter().map(|s| s.len() as u64).sum();
+    cur.unitigs = g_pruned.seqs.len();
+    cur.open_ends = crate::assemble::open_ends(&graph_path);
+    ladder.accepted = cur.accepted();
+    Ok(true)
+}
+
+/// Synchronize `linearization.json` when local k-stepdown replaces a linear molecule (at flat index
+/// `replaced_flat_idx`) and drops extra merged fragments (`drop_flat_indices`) in `molecules.fasta`.
+/// Note: `circular` in `linearization.json` stays aligned with `assembly.gfa` links so `assemble unify`
+/// does not look for missing primary-graph edges; length and flat indexing remain 1:1 with `molecules.fasta`.
+fn sync_linearization_with_closed_molecules(
+    linear: &mut Value,
+    updates: &[(usize, usize, usize)],
+    drop_flat_indices: &[usize],
+) {
+    let drop_set: FxHashSet<usize> = drop_flat_indices.iter().copied().collect();
+    let update_map: rustc_hash::FxHashMap<usize, (usize, usize)> = updates
+        .iter()
+        .map(|&(idx, len, k_used)| (idx, (len, k_used)))
+        .collect();
+    let mut flat_idx = 0usize;
+    let mut total_kept = 0usize;
+    if let Some(comps) = linear.get_mut("components").and_then(|v| v.as_array_mut()) {
+        for c in comps.iter_mut() {
+            let mut comp_count = None;
+            if let Some(mols) = c
+                .get_mut("best")
+                .and_then(|b| b.get_mut("molecules"))
+                .and_then(|m| m.as_array_mut())
+            {
+                let mut kept = Vec::with_capacity(mols.len());
+                for mut m in mols.drain(..) {
+                    let cur_idx = flat_idx;
+                    flat_idx += 1;
+                    if drop_set.contains(&cur_idx) {
+                        continue;
+                    }
+                    if let Some(&(new_len, k_used)) = update_map.get(&cur_idx) {
+                        m["length"] = json!(new_len);
+                        m["local_closed_circular"] = json!(true);
+                        m["local_k"] = json!(k_used);
+                    }
+                    kept.push(m);
+                }
+                comp_count = Some(kept.len());
+                total_kept += kept.len();
+                *mols = kept;
+            }
+            if let Some(n) = comp_count {
+                c["molecules"] = json!(n);
+            }
+        }
+    }
+    if let Some(best_mols) = linear
+        .get_mut("best")
+        .and_then(|b| b.get_mut("molecules"))
+        .and_then(|m| m.as_array_mut())
+    {
+        let mut flat_b = 0usize;
+        let mut kept_b = Vec::with_capacity(best_mols.len());
+        for mut m in best_mols.drain(..) {
+            let cur_idx = flat_b;
+            flat_b += 1;
+            if drop_set.contains(&cur_idx) {
+                continue;
+            }
+            if let Some(&(new_len, k_used)) = update_map.get(&cur_idx) {
+                m["length"] = json!(new_len);
+                m["local_closed_circular"] = json!(true);
+                m["local_k"] = json!(k_used);
+            }
+            kept_b.push(m);
+        }
+        *best_mols = kept_b;
+    }
+    if linear.get("molecules").and_then(|v| v.as_u64()).is_some() && flat_idx > 0 {
+        linear["molecules"] = json!(total_kept);
+    }
 }
 
 fn close_remaining_open_mt_components(
@@ -2471,15 +3245,41 @@ fn close_remaining_open_mt_components(
     reads_used: &[PathBuf],
     dir: &Path,
     has_filter: bool,
+    vet: Option<&MtVetContext<'_>>,
 ) -> Result<Option<PathBuf>> {
-    let d_mt = recruited.recruitment["read_depth"].as_f64().unwrap_or(20.0).max(5.0);
-    let d_nuc = recruited.recruitment["depth_gate"]["nuclear_peak_depth"].as_f64().unwrap_or(5.0).max(1.0);
+    let (d_mt, d_nuc) = if let Some(v) = vet {
+        (v.d_mt, v.d_nuc)
+    } else if let Some((dm, dn)) = effective_mt_nuclear_depths(recruited) {
+        (dm, dn)
+    } else {
+        (
+            recruited.recruitment["read_depth"].as_f64().unwrap_or(20.0).max(5.0),
+            recruited.recruitment["depth_gate"]["nuclear_peak_depth"].as_f64().unwrap_or(5.0).max(1.0),
+        )
+    };
     let gfa_path = if has_filter && dir.join("assembly.filtered.gfa").exists() {
         dir.join("assembly.filtered.gfa")
     } else {
         dir.join("assembly.gfa")
     };
-    let open_comps = extract_open_components_gfa(&gfa_path)?;
+    let panel = Panel::embedded(6, &[])?;
+    let panel_p = crate::panel::PanelParams::default();
+    let open_comps: Vec<OpenComponent> = extract_open_components_gfa(&gfa_path, 5_000, 5_000_000)?
+        .into_iter()
+        .filter(|comp| match vet {
+            Some(v) => match pre_vet_open_component(comp, &panel, &panel_p, v) {
+                Some(reason) => {
+                    log(&format!(
+                        "tri-seed local close pre-vet skipped comp {} ({} bp, {} unitigs): {reason}",
+                        comp.comp_id, comp.bp, comp.unitigs
+                    ));
+                    false
+                }
+                None => true,
+            },
+            None => comp.unitigs <= 25,
+        })
+        .collect();
     if open_comps.is_empty() || open_comps.len() > 8 {
         return Ok(None);
     }
@@ -2490,14 +3290,20 @@ fn close_remaining_open_mt_components(
         Some(p) => p,
         None => return Ok(None),
     };
-    let panel = Panel::embedded(6, &[])?;
-    let panel_p = crate::panel::PanelParams::default();
     let mut any_local_closed = 0usize;
     let mol_path = dir.join("molecules.fasta");
     let mut all_mols = parse_fasta_records(&mol_path)?;
+    // Track original flat indices alongside all_mols so linearization.json updates stay exact across drops
+    let mut indexed_mols: Vec<(usize, String, Vec<u8>)> = all_mols
+        .drain(..)
+        .enumerate()
+        .map(|(i, (h, s))| (i, h, s))
+        .collect();
+    let mut lin_updates: Vec<(usize, usize, usize)> = Vec::new();
+    let mut lin_drops: Vec<usize> = Vec::new();
 
-    for (idx, (comp_id, comp_bp, comp_gfa, comp_kmers)) in open_comps.iter().enumerate() {
-        let cdir = work.join(format!("comp_{idx}_{comp_id}"));
+    for (idx, comp) in open_comps.iter().enumerate() {
+        let cdir = work.join(format!("comp_{idx}_{}", comp.comp_id));
         fs::create_dir_all(&cdir)?;
         let base_fq = cdir.join("base.fastq");
         let mut bw = BufWriter::with_capacity(1 << 18, fs::File::create(&base_fq)?);
@@ -2516,7 +3322,7 @@ fn close_remaining_open_mt_components(
                 }
                 let seq = rec.seq();
                 let shared = crate::kmer::CanonicalKmers::new(&seq, 31)
-                    .filter(|(_, km)| comp_kmers.contains(km))
+                    .filter(|(_, km)| comp.kmers.contains(km))
                     .count();
                 if shared >= 200 {
                     replicate::write_fastq_record(&mut bw, rec.id(), &seq, rec.qual())?;
@@ -2529,8 +3335,8 @@ fn close_remaining_open_mt_components(
             continue;
         }
         let c_chased = cdir.join("chased.fastq");
-        let (nc, bpc) = chase_open_ends_two_rounds(
-            comp_gfa,
+        let chase = chase_open_ends_two_rounds(
+            &comp.gfa_text,
             &pool_fq,
             other_reads,
             d_mt,
@@ -2538,19 +3344,36 @@ fn close_remaining_open_mt_components(
             2,
             &c_chased,
         )?;
+        if chase.aborted_repeat {
+            log(&format!(
+                "local open-circle closure skipped repeat explosion ({} reads, {} bp) on {} bp component",
+                chase.reads, chase.bases, comp.bp
+            ));
+            continue;
+        }
         let mut inputs = vec![base_fq];
-        if nc > 0 {
+        if chase.reads > 0 {
             inputs.push(c_chased);
         }
-        let closed_here = try_local_k_stepdown_close(&inputs, &cdir, &panel, &panel_p)?;
+        let max_graph_bases = 1_500_000u64.max(comp.bp.saturating_mul(2));
+        let closed_here = try_local_k_stepdown_close(
+            &inputs,
+            &cdir,
+            &panel,
+            &panel_p,
+            vet,
+            5_000_000,
+            max_graph_bases,
+        )?;
         if closed_here.len() == 1 {
             let (k_used, _hdr, seq) = &closed_here[0];
             let closed_set: FxHashSet<u64> = crate::kmer::CanonicalKmers::new(seq, 31).map(|(_, km)| km).collect();
-            let cov_comp = comp_kmers.iter().filter(|km| closed_set.contains(km)).count() as f64
-                / (comp_kmers.len().max(1) as f64);
+            let cov_comp = comp.kmers.iter().filter(|km| closed_set.contains(km)).count() as f64
+                / (comp.kmers.len().max(1) as f64);
             if cov_comp >= 0.95 {
                 let mut replaced = 0usize;
-                for (mh, ms) in &mut all_mols {
+                let mut drop_pos: Vec<usize> = Vec::new();
+                for (pos, (orig_idx, mh, ms)) in indexed_mols.iter_mut().enumerate() {
                     if mh.contains("circular=true") {
                         continue;
                     }
@@ -2558,21 +3381,30 @@ fn close_remaining_open_mt_components(
                     let mut mhit = 0usize;
                     for (_, km) in crate::kmer::CanonicalKmers::new(ms, 31) {
                         mtot += 1;
-                        if comp_kmers.contains(&km) {
+                        if comp.kmers.contains(&km) {
                             mhit += 1;
                         }
                     }
-                    if mtot > 0 && (mhit as f64 / mtot as f64) >= 0.80 && replaced == 0 {
-                        let name_tok = mh.split_whitespace().next().unwrap_or("linear.closed").to_string();
-                        *mh = format!("{name_tok} circular=true length={} local_k={k_used}", seq.len());
-                        *ms = seq.clone();
-                        replaced += 1;
+                    if mtot > 0 && (mhit as f64 / mtot as f64) >= 0.80 {
+                        if replaced == 0 {
+                            let name_tok = mh.split_whitespace().next().unwrap_or("linear.closed").to_string();
+                            *mh = format!("{name_tok} circular=true length={} local_k={k_used}", seq.len());
+                            *ms = seq.clone();
+                            lin_updates.push((*orig_idx, seq.len(), *k_used));
+                            replaced += 1;
+                        } else {
+                            lin_drops.push(*orig_idx);
+                            drop_pos.push(pos);
+                        }
                     }
+                }
+                for pos in drop_pos.into_iter().rev() {
+                    indexed_mols.remove(pos);
                 }
                 if replaced > 0 {
                     log(&format!(
-                        "local open-circle closure: closed {comp_bp} bp open mitochondrial component -> {} bp circular=true at local k={k_used} (chased {nc} reads, {bpc} bp)",
-                        seq.len()
+                        "local open-circle closure: closed {} bp open mitochondrial component -> {} bp circular=true at local k={k_used} (chased {} reads, {} bp)",
+                        comp.bp, seq.len(), chase.reads, chase.bases
                     ));
                     any_local_closed += 1;
                 }
@@ -2582,7 +3414,7 @@ fn close_remaining_open_mt_components(
 
     if any_local_closed > 0 {
         let mut mw = BufWriter::new(fs::File::create(&mol_path)?);
-        for (mh, ms) in &all_mols {
+        for (_, mh, ms) in &indexed_mols {
             writeln!(mw, ">{mh}")?;
             for chunk in ms.chunks(80) {
                 mw.write_all(chunk)?;
@@ -2590,6 +3422,12 @@ fn close_remaining_open_mt_components(
             }
         }
         mw.flush()?;
+        let lin_path = dir.join("linearization.json");
+        if lin_path.exists() {
+            let mut linear = read_json(&lin_path)?;
+            sync_linearization_with_closed_molecules(&mut linear, &lin_updates, &lin_drops);
+            write_json(&lin_path, &linear)?;
+        }
     }
 
     let _ = cfg;
@@ -2605,6 +3443,7 @@ fn assemble_organelle(
     sr_min_graph_bases: Option<u64>,
     experimental_deep_bubble_fraction: Option<f64>,
     other_reads: &[PathBuf],
+    shared_gate: Option<&crate::seedfree::DepthGate>,
 ) -> Result<Value> {
     let t0 = Instant::now();
     fs::create_dir_all(dir)?;
@@ -2723,24 +3562,91 @@ fn assemble_organelle(
             }
         }
     }
-    // Pillar 3 (tri-seed): autonomous closed-circle topological rescue for non-coding minicircles.
-    if cfg.read_type == ReadType::Hifi
+    let is_mt_hifi_landplant = cfg.read_type == ReadType::Hifi
         && organelle == "mitochondrion"
         && cfg.seed_lineage == crate::seeddb::Lineage::Landplants
         && cfg.gated_recruit
-        && ladder.accepted
-    {
+        && ladder.accepted;
+    let primary_gfa_path = if filter.is_some() && dir.join("assembly.filtered.gfa").exists() {
+        dir.join("assembly.filtered.gfa")
+    } else {
+        dir.join("assembly.gfa")
+    };
+    let (primary_components, primary_mt_genes) = if is_mt_hifi_landplant {
+        let comps = parse_gfa(&primary_gfa_path).map_or(1, |g| gfa_components_and_ends(&g).1.len());
+        let mols = parse_fasta_records(&dir.join("molecules.fasta")).unwrap_or_default();
+        let mt_genes = if mols.is_empty() {
+            0
+        } else {
+            let panel = Panel::embedded(6, &[])?;
+            let panel_p = crate::panel::PanelParams {
+                min_gene_segments: 1,
+                ..crate::panel::PanelParams::default()
+            };
+            let slices: Vec<&[u8]> = mols.iter().map(|(_, s)| s.as_slice()).collect();
+            crate::panel::sequence_genes(slices, &panel, &panel_p).0.genes
+        };
+        (comps, mt_genes)
+    } else {
+        (0, 0)
+    };
+    let stop_reason = recruited.recruitment["stop_reason"].as_str().unwrap_or("");
+    let run_auto_rescue = is_mt_hifi_landplant
+        && should_run_autonomous_circle_rescue(
+            ladder.result().open_ends,
+            primary_components,
+            primary_mt_genes,
+            stop_reason,
+        );
+
+    let mut mt_vet_storage: Option<(crate::seedfree::DepthGate, Option<crate::bait::BaitSet>, f64, f64, Option<f64>)> = None;
+    if is_mt_hifi_landplant && (run_auto_rescue || primary_components > 1 || ladder.result().open_ends > 0) {
+        if let Some((d_mt, d_nuc)) = effective_mt_nuclear_depths(recruited) {
+            if d_mt >= 3.0 * d_nuc {
+                let mut gate = match shared_gate {
+                    Some(g) => g.clone(),
+                    None => crate::seedfree::DepthGate::long_reads(&cfg.reads)?,
+                };
+                gate.set_nuclear_depth((d_nuc.round() as u32).max(1), "autonomous_rescue");
+                if let Some(f) = cfg.recruit_gate_fold {
+                    gate.set_depth_fold(f);
+                }
+                let other_bait = build_other_organelle_bait(cfg, other_reads)?;
+                let mt_gc = reference_mt_gc(&dir.join("molecules.fasta"))?;
+                mt_vet_storage = Some((gate, other_bait, d_mt, d_nuc, mt_gc));
+            }
+        }
+    }
+
+    // Pillar 3 (tri-seed): autonomous closed-circle topological rescue for non-coding minicircles.
+    if let Some((ref gate, ref other_bait, d_mt, d_nuc, mt_gc)) = mt_vet_storage {
+        let vet = MtVetContext {
+            gate,
+            other_bait: other_bait.as_ref(),
+            d_mt,
+            d_nuc,
+            mt_gc,
+        };
+        if run_auto_rescue {
         let sub_auto = dir.join(AUTONOMOUS_CIRCLE_RESCUE_DIR);
         if let Some((verified_fq, n_circ, bp_circ)) = rescue_autonomous_closed_circles(
             cfg,
             recruited,
             other_reads,
+            &vet,
             &dir.join("molecules.fasta"),
             &sub_auto,
         )? {
             log(&format!(
                 "tri-seed autonomous rescue: found {n_circ} closed non-coding mitochondrial circle(s) ({bp_circ} bp); merging into assembly"
             ));
+            let pre_mols = parse_fasta_records(&dir.join("molecules.fasta"))?;
+            let mut pre_kmers: FxHashSet<u64> = FxHashSet::default();
+            for (_, seq) in &pre_mols {
+                for (_, km) in crate::kmer::CanonicalKmers::new(seq, 31) {
+                    pre_kmers.insert(km);
+                }
+            }
             let merged_dir = sub_auto.join("merged");
             fs::create_dir_all(&merged_dir)?;
             let mut with = reads_used.clone();
@@ -2752,25 +3658,101 @@ fn assemble_organelle(
             };
             let l = k_ladder(&mut again, true, start)?;
             if l.accepted && l.result().molecule_bases > ladder.result().molecule_bases {
-                for f in ATTEMPT_FILES {
-                    let (from, to) = (merged_dir.join(f), dir.join(f));
-                    if to.exists() {
-                        fs::remove_file(&to)?;
+                let merged_mols = parse_fasta_records(&merged_dir.join("molecules.fasta"))?;
+                let panel = Panel::embedded(6, &[])?;
+                let panel_p = crate::panel::PanelParams {
+                    min_gene_segments: 1,
+                    ..crate::panel::PanelParams::default()
+                };
+                let (mut vetted_new_bp, mut flagged_new_bp) = (0u64, 0u64);
+                for (_, seq) in &merged_mols {
+                    let mut tot = 0usize;
+                    let mut hit = 0usize;
+                    for (_, km) in crate::kmer::CanonicalKmers::new(seq, 31) {
+                        tot += 1;
+                        if pre_kmers.contains(&km) {
+                            hit += 1;
+                        }
                     }
-                    if from.exists() {
-                        fs::rename(&from, &to)?;
+                    let shared_pre = if tot == 0 { 0.0 } else { hit as f64 / tot as f64 };
+                    if shared_pre < 0.50 {
+                        let (mt_rep, pt_rep) =
+                            crate::panel::sequence_genes([seq.as_slice()], &panel, &panel_p);
+                        let other_frac = vet
+                            .other_bait
+                            .map_or(0.0, |b| bait_hit_fraction(b, seq));
+                        let has_rdna = crate::protein_seed::has_nuclear_rdna_signature(seq);
+                        let prof = vet.gate.profile_detailed_at(
+                            seq,
+                            standalone_component_min_depth(vet.d_mt, vet.d_nuc),
+                        );
+                        if let Some(reason) = classify_standalone_mt_component(
+                            seq.len(),
+                            prof,
+                            None,
+                            other_frac,
+                            vet.d_mt,
+                            vet.d_nuc,
+                            mt_rep.genes,
+                            pt_rep.genes,
+                            has_rdna,
+                            gc_fraction(&[seq.as_slice()]),
+                            vet.mt_gc,
+                        ) {
+                            flagged_new_bp += seq.len() as u64;
+                            log(&format!(
+                                "tri-seed autonomous merge flagged newly added molecule ({} bp, depth={}, other={other_frac:.3}): {reason}",
+                                seq.len(),
+                                prof.map_or_else(|| "?".into(), |p| format!("{:.1}x", p.median)),
+                            ));
+                        } else {
+                            vetted_new_bp += seq.len() as u64;
+                        }
                     }
                 }
-                ladder = l;
-                reads_used = with;
+                if vetted_new_bp > 0 && flagged_new_bp < vetted_new_bp {
+                    for f in ATTEMPT_FILES {
+                        let (from, to) = (merged_dir.join(f), dir.join(f));
+                        if to.exists() {
+                            fs::remove_file(&to)?;
+                        }
+                        if from.exists() {
+                            fs::rename(&from, &to)?;
+                        }
+                    }
+                    ladder = l;
+                    reads_used = with;
+                } else {
+                    log(&format!(
+                        "tri-seed autonomous merge skipped: vetted_new={vetted_new_bp} bp, flagged_new={flagged_new_bp} bp"
+                    ));
+                }
             }
         }
+        }
+        let _ = prune_contaminant_mt_components(
+            cfg,
+            &reads_used,
+            dir,
+            filter.is_some(),
+            &vet,
+            &mut ladder,
+        )?;
     }
     if cfg.read_type == ReadType::Hifi
         && organelle == "mitochondrion"
         && ladder.accepted
         && ladder.result().open_ends > 0
     {
+        let vet_ref = mt_vet_storage.as_ref().map(|(gate, other_bait, d_mt, d_nuc, mt_gc)| {
+            MtVetContext {
+                gate,
+                other_bait: other_bait.as_ref(),
+                d_mt: *d_mt,
+                d_nuc: *d_nuc,
+                mt_gc: *mt_gc,
+            }
+        });
         let _ = close_remaining_open_mt_components(
             cfg,
             recruited,
@@ -2778,8 +3760,10 @@ fn assemble_organelle(
             &reads_used,
             dir,
             filter.is_some(),
+            vet_ref.as_ref(),
         )?;
     }
+    drop(mt_vet_storage);
     if let Some(floor) = sr_min_graph_bases {
         write_json(&dir.join("pan_retry_floor.json"), &json!({
             "floor_bases": floor, "chosen": ladder.chosen, "accepted": ladder.accepted,
@@ -3277,6 +4261,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
         OrganelleChoice::Both => &["mitochondrion", "plastid"],
     };
     let mut files = BTreeMap::new();
+    let mut shared_gate = cfg.shared_depth_gate.clone();
     let mut recruited: BTreeMap<&'static str, Result<Recruited>> = match cfg.read_set {
         ReadSet::Target => {
             log("using the supplied target reads; whole-genome recruitment was not run");
@@ -3303,14 +4288,14 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
             if cfg.recruit == RecruitBy::Discover && !cfg.seeds.is_empty() {
                 log("note: --seeds are not used with --recruit discover");
             }
-            recruit_all(cfg, organelles, &mut files)?
+            recruit_all(cfg, organelles, &mut files, &mut shared_gate)?
         }
     };
     if let [organelle] = organelles {
         let r = recruited
             .remove(organelle)
             .expect("one entry per organelle")?;
-        return assemble_organelle(cfg, organelle, &r, &cfg.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, &[]);
+        return assemble_organelle(cfg, organelle, &r, &cfg.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, &[], shared_gate.as_deref());
     }
     let mut results = Map::new();
     let mut failed = Vec::new();
@@ -3328,7 +4313,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
             .remove(organelle)
             .expect("one entry per organelle")
             .and_then(|r| {
-                assemble_organelle(cfg, organelle, &r, &cfg.out.join(organelle), files.clone(), sr_min_graph_bases, experimental_deep_bubble_fraction, &other_reads)
+                assemble_organelle(cfg, organelle, &r, &cfg.out.join(organelle), files.clone(), sr_min_graph_bases, experimental_deep_bubble_fraction, &other_reads, shared_gate.as_deref())
             });
         match result {
             Ok(report) => {
@@ -3898,6 +4883,7 @@ mod tests {
             methylation: false,
             methylation_bam: Vec::new(),
             max_read_methylation: None,
+            shared_depth_gate: None,
         }
     }
 
@@ -4253,7 +5239,7 @@ mod tests {
             discovered: true,
             recruitment: Value::Null,
         };
-        let s = assemble_organelle(&cfg, "mitochondrion", &recruited, &cfg.out, BTreeMap::new(), None, None, &[])
+        let s = assemble_organelle(&cfg, "mitochondrion", &recruited, &cfg.out, BTreeMap::new(), None, None, &[], None)
             .unwrap();
         let filter = &s["component_filter"];
         assert_eq!(filter["kept_components"], json!(1), "{filter}");
@@ -4319,5 +5305,210 @@ mod tests {
         let e = run(&cfg).unwrap_err().to_string();
         assert!(e.contains("reads of one organelle"), "{e}");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    fn detailed_prof(
+        median: f64,
+        organelle_like: bool,
+        distinct_frac: f64,
+        q10: f64,
+        high_frac: f64,
+        spread: f64,
+        q3: f64,
+        supported: usize,
+    ) -> crate::seedfree::DetailedDepth {
+        crate::seedfree::DetailedDepth {
+            sampled: 200,
+            supported,
+            distinct_frac,
+            high_frac,
+            spread,
+            q10,
+            q1: q10.max(median * 0.8),
+            median,
+            q3,
+            organelle_like,
+        }
+    }
+
+    #[test]
+    fn vet_candidate_mt_circle_accepts_mt_and_rejects_contaminants() {
+        let s_80k = seq(80_000, 1);
+        let bal_gc = gc_fraction(&[&s_80k]);
+        let mt_prof = Some(detailed_prof(32.0, true, 0.95, 22.0, 0.96, 1.15, 36.0, 200));
+        assert_eq!(vet_candidate_mt_circle(&s_80k, mt_prof, 0.0, 38.0, 7.0, 0, 0, bal_gc, 500_000), None);
+
+        let repeat_18k = seq(17_930, 2);
+        let high_prof = Some(detailed_prof(180.0, true, 0.95, 140.0, 0.98, 1.2, 210.0, 200));
+        assert_eq!(
+            vet_candidate_mt_circle(&repeat_18k, high_prof, 0.0, 38.0, 7.0, 0, 0, bal_gc, 500_000),
+            Some("depth_above_mt_band")
+        );
+
+        let at_rich_18k = b"AATATTTAGCAT".repeat(1500);
+        assert_eq!(
+            vet_candidate_mt_circle(&at_rich_18k, mt_prof, 0.0, 38.0, 7.0, 0, 0, Some(0.41), 500_000),
+            Some("gc_out_of_mt_band")
+        );
+        assert_eq!(
+            vet_candidate_mt_circle(&at_rich_18k, mt_prof, 0.0, 38.0, 7.0, 1, 0, Some(0.41), 500_000),
+            None
+        );
+
+        let nuc_prof = Some(detailed_prof(11.0, true, 0.95, 8.0, 0.90, 1.2, 13.0, 200));
+        assert_eq!(
+            vet_candidate_mt_circle(&s_80k, nuc_prof, 0.0, 38.0, 7.0, 0, 0, bal_gc, 500_000),
+            Some("depth_below_mt_band")
+        );
+
+        let not_like = Some(detailed_prof(35.0, false, 0.95, 8.0, 0.60, 1.3, 40.0, 200));
+        assert_eq!(
+            vet_candidate_mt_circle(&s_80k, not_like, 0.0, 38.0, 7.0, 0, 0, bal_gc, 500_000),
+            Some("not_organelle_like")
+        );
+
+        let low_q10_flank = Some(detailed_prof(35.0, true, 0.95, 1.0, 0.85, 1.3, 40.0, 180));
+        assert_eq!(
+            vet_candidate_mt_circle(&s_80k, low_q10_flank, 0.0, 38.0, 7.0, 0, 0, bal_gc, 500_000),
+            Some("nuclear_flank_fragment")
+        );
+
+        assert_eq!(
+            vet_candidate_mt_circle(&s_80k, mt_prof, 0.95, 38.0, 7.0, 0, 0, bal_gc, 500_000),
+            Some("plastid_kmer_overlap")
+        );
+        assert_eq!(
+            vet_candidate_mt_circle(&s_80k, mt_prof, 0.0, 38.0, 7.0, 0, 3, bal_gc, 500_000),
+            Some("plastid_genes")
+        );
+        let rdna_seq = b"ACGTACCTGGTTGATCCTGCCAGTAGTCATATGCTTGTCTCAAAGATTAAGCCATGCATGT".repeat(200);
+        assert_eq!(
+            vet_candidate_mt_circle(&rdna_seq, mt_prof, 0.0, 38.0, 7.0, 0, 0, None, 500_000),
+            Some("nuclear_rdna")
+        );
+        // Existing large open mt component closure supports up to 5 Mb when max_circle_len allows it
+        assert_eq!(
+            vet_candidate_mt_circle(&vec![b'A'; 600_000], mt_prof, 0.0, 38.0, 7.0, 1, 0, None, 5_000_000),
+            None
+        );
+    }
+
+    #[test]
+    fn classify_standalone_mt_component_covers_all_nine_rules() {
+        let pt_prof = Some(detailed_prof(3972.0, true, 0.98, 3500.0, 1.0, 1.1, 4200.0, 200));
+        assert_eq!(
+            classify_standalone_mt_component(6_361, pt_prof, Some(3972.0), 0.99, 38.0, 7.0, 4, 2, false, Some(0.30), Some(0.41)),
+            Some("plastid_fragment")
+        );
+        let nuc_prof = Some(detailed_prof(11.0, false, 0.95, 7.0, 0.20, 1.3, 13.0, 200));
+        assert_eq!(
+            classify_standalone_mt_component(1_772, nuc_prof, Some(11.0), 0.0, 38.0, 7.0, 0, 0, false, Some(0.41), Some(0.41)),
+            Some("nuclear_depth_fragment")
+        );
+        // Rule 4 catches 0-1x nuclear singletons where supported == 0
+        let zero_one_x = Some(detailed_prof(0.0, false, 0.95, 0.0, 0.0, f64::INFINITY, 0.0, 0));
+        assert_eq!(
+            classify_standalone_mt_component(42_000, zero_one_x, Some(1.0), 0.0, 38.0, 7.0, 0, 0, false, Some(0.41), Some(0.41)),
+            Some("nuclear_depth_fragment")
+        );
+        let hi_prof = Some(detailed_prof(333.0, true, 0.95, 250.0, 0.99, 1.2, 390.0, 200));
+        assert_eq!(
+            classify_standalone_mt_component(22_311, hi_prof, None, 0.0, 83.0, 14.0, 0, 0, false, Some(0.41), Some(0.42)),
+            Some("high_copy_repeat")
+        );
+        // Rule 3: nuclear rDNA
+        let mt_prof = Some(detailed_prof(32.0, true, 0.95, 25.0, 0.95, 1.15, 36.0, 200));
+        assert_eq!(
+            classify_standalone_mt_component(12_000, mt_prof, None, 0.0, 38.0, 7.0, 0, 0, true, Some(0.41), Some(0.41)),
+            Some("nuclear_rdna")
+        );
+        // Rule 6: low k-mer diversity
+        let tandem = Some(detailed_prof(45.0, true, 0.45, 35.0, 0.95, 1.2, 55.0, 200));
+        assert_eq!(
+            classify_standalone_mt_component(15_000, tandem, None, 0.0, 38.0, 7.0, 0, 0, false, Some(0.41), Some(0.41)),
+            Some("low_kmer_diversity")
+        );
+        // Rule 7: extreme depth spread with high q3 spike
+        let spike = Some(detailed_prof(45.0, true, 0.90, 25.0, 0.95, 3.2, 220.0, 200));
+        assert_eq!(
+            classify_standalone_mt_component(25_000, spike, None, 0.0, 38.0, 7.0, 0, 0, false, Some(0.41), Some(0.41)),
+            Some("extreme_depth_spread")
+        );
+        // Rule 8: GC out of band WITHOUT <30 kb cap
+        assert_eq!(
+            classify_standalone_mt_component(45_000, mt_prof, None, 0.0, 38.0, 7.0, 0, 0, false, Some(0.335), Some(0.408)),
+            Some("gc_out_of_mt_band")
+        );
+        // Rule 9: nuclear flank chimeric tail (low q10) or low GFA dp:f:
+        let flank = Some(detailed_prof(32.0, false, 0.95, 1.0, 0.65, 1.3, 36.0, 150));
+        assert_eq!(
+            classify_standalone_mt_component(28_000, flank, Some(3.0), 0.0, 38.0, 7.0, 0, 0, false, Some(0.41), Some(0.41)),
+            Some("nuclear_flank_fragment")
+        );
+        // Real shallow sublimon >= 2.5*d_nuc stays accepted; real MTPT/circle stays accepted
+        let sublimon = Some(detailed_prof(18.0, true, 0.95, 12.0, 0.85, 1.2, 21.0, 200));
+        assert_eq!(
+            classify_standalone_mt_component(40_000, sublimon, Some(18.0), 0.0, 38.0, 7.0, 0, 0, false, Some(0.41), Some(0.41)),
+            None
+        );
+        let mtpt_prof = Some(detailed_prof(47.0, true, 0.95, 35.0, 0.95, 1.15, 52.0, 200));
+        assert_eq!(
+            classify_standalone_mt_component(128_787, mtpt_prof, Some(47.0), 0.01, 38.0, 7.0, 0, 0, false, Some(0.40), Some(0.41)),
+            None
+        );
+    }
+
+    #[test]
+    fn autonomous_rescue_gate_and_linearization_sync_work() {
+        assert!(!should_run_autonomous_circle_rescue(0, 1, 35, "saturated"));
+        assert!(!should_run_autonomous_circle_rescue(0, 4, 30, "bait_complete"));
+        assert!(should_run_autonomous_circle_rescue(1, 1, 35, "saturated"));
+        assert!(should_run_autonomous_circle_rescue(0, 5, 35, "saturated"));
+        assert!(should_run_autonomous_circle_rescue(0, 1, 29, "saturated"));
+        assert!(should_run_autonomous_circle_rescue(0, 1, 35, "iteration_limit"));
+
+        let gfa = "S\tu1\tACGT\tdp:f:12.500\nS\tu2\tTTTTGGGG\tdp:f:2.500\n";
+        let dp = parse_gfa_dp_tags(gfa);
+        assert_eq!(
+            component_gfa_depth(&[0, 1], &["u1".into(), "u2".into()], &[b"ACGT".to_vec(), b"TTTTGGGG".to_vec()], &dp),
+            Some((12.5 * 4.0 + 2.5 * 8.0) / 12.0)
+        );
+
+        let mut lin = json!({
+            "molecules": 3,
+            "best": {
+                "molecules": [
+                    {"path": "u1+", "length": 1000, "circular": false},
+                    {"path": "u2+", "length": 500, "circular": false},
+                    {"path": "u3+", "length": 2000, "circular": true}
+                ]
+            },
+            "components": [
+                {
+                    "molecules": 2,
+                    "best": {
+                        "molecules": [
+                            {"path": "u1+", "length": 1000, "circular": false},
+                            {"path": "u2+", "length": 500, "circular": false}
+                        ]
+                    }
+                },
+                {
+                    "molecules": 1,
+                    "best": {
+                        "molecules": [
+                            {"path": "u3+", "length": 2000, "circular": true}
+                        ]
+                    }
+                }
+            ]
+        });
+        sync_linearization_with_closed_molecules(&mut lin, &[(0, 1600, 501)], &[1]);
+        assert_eq!(lin["molecules"], json!(2));
+        assert_eq!(lin["components"][0]["molecules"], json!(1));
+        assert_eq!(lin["components"][0]["best"]["molecules"].as_array().unwrap().len(), 1);
+        assert_eq!(lin["components"][0]["best"]["molecules"][0]["length"], json!(1600));
+        assert_eq!(lin["components"][0]["best"]["molecules"][0]["circular"], json!(false));
+        assert_eq!(lin["components"][0]["best"]["molecules"][0]["local_k"], json!(501));
     }
 }

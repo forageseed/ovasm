@@ -302,6 +302,12 @@ impl BaitSet {
             .collect()
     }
 
+    /// Number of k-mers currently assigned to `target`, without allocating.
+    pub fn target_kmer_count(&self, target: usize) -> usize {
+        let bit = 1u8 << target;
+        self.map.values().filter(|&&m| m & bit != 0).count()
+    }
+
     /// Add k-mers to a target; returns how many were new to it.
     pub fn add_kmers(&mut self, target: usize, kmers: &[u64]) -> usize {
         self.lookup = None;

@@ -4,6 +4,7 @@ use crate::evidence::{parse_gfa, revcomp, Graph};
 use crate::kmer::CanonicalKmers;
 use crate::recruit::{classify, for_each_rec, write_rec, Call, ClassifyParams, Rec};
 use anyhow::Result;
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -259,17 +260,30 @@ pub(crate) fn recruitment(
     if let Some(audit) = frontier.as_deref_mut() {
         audit.prepare_pool_membership();
     }
+    const BATCH: usize = 512;
     let mut failure = Ok(());
-    for_each_rec(pool, |rec| {
-        if failure.is_err() {
-            return;
+    let mut batch: Vec<Rec> = Vec::with_capacity(BATCH);
+    let flush_pool_batch = |batch: &mut Vec<Rec>,
+                            frontier: &mut Option<&mut FrontierAudit>,
+                            writers: &mut [BufWriter<File>],
+                            counts: &mut [u64],
+                            rows: &mut BufWriter<File>|
+     -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
         }
-        failure = (|| -> Result<()> {
+        let scored: Vec<_> = batch
+            .par_iter()
+            .map(|rec| {
+                let (call, score) = classify(&rec.seq, bait, params);
+                let compatible = blocks(&rec.seq, bait, params.block_gap);
+                (call, score, compatible)
+            })
+            .collect();
+        for (rec, (call, score, compatible)) in batch.drain(..).zip(scored) {
             if let Some(audit) = frontier.as_deref_mut() {
                 audit.match_pool_record(&rec);
             }
-            let (call, score) = classify(&rec.seq, bait, params);
-            let compatible = blocks(&rec.seq, bait, params.block_gap);
             let mut targets = Vec::new();
             for (t, intervals) in compatible.into_iter().enumerate() {
                 let longest = intervals.iter().map(|&(a, b)| b - a).max().unwrap_or(0);
@@ -293,11 +307,22 @@ pub(crate) fn recruitment(
                 "best_bait_target": best, "cover_fraction": score.cover_frac, "hit_fraction": score.hit_frac,
                 "targets": targets, "nuclear_origin_certified": false, "flank_origin": "unknown"})
             )?;
-            Ok(())
-        })();
+        }
+        Ok(())
+    };
+    for_each_rec(pool, |rec| {
+        if failure.is_err() {
+            return;
+        }
+        batch.push(rec);
+        if batch.len() >= BATCH {
+            failure = flush_pool_batch(&mut batch, &mut frontier, &mut writers, &mut counts, &mut rows);
+        }
     })?;
+    if failure.is_ok() {
+        failure = flush_pool_batch(&mut batch, &mut frontier, &mut writers, &mut counts, &mut rows);
+    }
     failure?;
-    let mut failure = Ok(());
     for writer in &mut writers {
         writer.flush()?;
     }
@@ -308,19 +333,47 @@ pub(crate) fn recruitment(
     let pt = bait.targets.iter().position(|t| t.name == "plastid");
     let mut shared_count = 0u64;
     if let (Some(mt), Some(pt)) = (mt, pt) {
-        for_each_rec(&out.join(".pass.mitochondrion.fastq"), |rec| {
-            if failure.is_err() {
-                return;
+        let mut sbatch: Vec<Rec> = Vec::with_capacity(BATCH);
+        let mut s_fail = Ok(());
+        let flush_shared_batch = |sbatch: &mut Vec<Rec>,
+                                  shared: &mut BufWriter<File>,
+                                  shared_count: &mut u64|
+         -> Result<()> {
+            if sbatch.is_empty() {
+                return Ok(());
             }
-            if let Call::Organelle(mask) = classify(&rec.seq, bait, params).0 {
-                let allowed = mask & !exclusions.map_or(0, |plan| plan.mask(&rec.id));
-                if allowed & (1 << mt) != 0 && allowed & (1 << pt) != 0 {
-                    failure = write_rec(&mut shared, &rec);
-                    shared_count += 1;
+            let ties: Vec<bool> = sbatch
+                .par_iter()
+                .map(|rec| {
+                    if let Call::Organelle(mask) = classify(&rec.seq, bait, params).0 {
+                        let allowed = mask & !exclusions.map_or(0, |plan| plan.mask(&rec.id));
+                        allowed & (1 << mt) != 0 && allowed & (1 << pt) != 0
+                    } else {
+                        false
+                    }
+                })
+                .collect();
+            for (rec, is_tie) in sbatch.drain(..).zip(ties) {
+                if is_tie {
+                    write_rec(shared, &rec)?;
+                    *shared_count += 1;
                 }
             }
+            Ok(())
+        };
+        for_each_rec(&out.join(".pass.mitochondrion.fastq"), |rec| {
+            if s_fail.is_err() {
+                return;
+            }
+            sbatch.push(rec);
+            if sbatch.len() >= BATCH {
+                s_fail = flush_shared_batch(&mut sbatch, &mut shared, &mut shared_count);
+            }
         })?;
-        failure?;
+        if s_fail.is_ok() {
+            s_fail = flush_shared_batch(&mut sbatch, &mut shared, &mut shared_count);
+        }
+        s_fail?;
     }
     shared.flush()?;
     let mut report = json!({"scope": "partial bait matches and competing-target ties; no nuclear-reference or insertion-junction certification",

@@ -8,6 +8,7 @@
 //! depth clusters (plastid and mitochondrion form separate peaks).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{bail, Result};
@@ -335,8 +336,9 @@ pub(crate) fn depth_peaks(medians: &[f64], min_reads: usize) -> Vec<f64> {
 }
 
 /// The organelle-like read test of `find discover`, as a gate for reads found another way.
+#[derive(Clone)]
 pub struct DepthGate {
-    sketch: Sketch,
+    sketch: Arc<Sketch>,
     params: DiscoverParams,
     threshold: u64,
     pub nuclear_peak_depth: u32,
@@ -559,6 +561,86 @@ pub struct ReadDepth {
     pub sampled: usize,
 }
 
+/// Detailed sampled k-mer depth profile of a read or assembled contig.
+#[derive(Debug, Clone, Copy)]
+pub struct DetailedDepth {
+    pub sampled: usize,
+    pub supported: usize,
+    pub distinct_frac: f64,
+    pub high_frac: f64,
+    pub spread: f64,
+    pub q10: f64,
+    #[allow(dead_code)]
+    pub q1: f64,
+    pub median: f64,
+    pub q3: f64,
+    pub organelle_like: bool,
+}
+
+fn detailed_features(
+    seq: &[u8],
+    sketch: &Sketch,
+    p: &DiscoverParams,
+    threshold: u64,
+    min_depth: f64,
+) -> Option<DetailedDepth> {
+    let kmers: Vec<u64> = sampled(seq, p.k, threshold).collect();
+    if kmers.is_empty() {
+        return None;
+    }
+    let sampled_n = kmers.len();
+    let distinct: rustc_hash::FxHashSet<u64> = kmers.iter().copied().collect();
+    let distinct_frac = distinct.len() as f64 / sampled_n as f64;
+    let mut all_depths: Vec<u32> = kmers
+        .iter()
+        .map(|km| sketch.counts.get(km).copied().unwrap_or(0))
+        .collect();
+    let mut depths: Vec<u32> = all_depths.iter().copied().filter(|&d| d >= 2).collect();
+    if depths.is_empty() {
+        return (sampled_n >= 10).then_some(DetailedDepth {
+            sampled: sampled_n,
+            supported: 0,
+            distinct_frac,
+            high_frac: 0.0,
+            spread: f64::INFINITY,
+            q10: 0.0,
+            q1: 0.0,
+            median: 0.0,
+            q3: 0.0,
+            organelle_like: false,
+        });
+    }
+    all_depths.sort_unstable();
+    let q10 = all_depths[((all_depths.len() - 1) as f64 * 0.10).round() as usize] as f64;
+    depths.sort_unstable();
+    let q = |f: f64| depths[((depths.len() - 1) as f64 * f).round() as usize] as f64;
+    let (q1, median, q3) = (q(0.25), q(0.5), q(0.75));
+    let high = depths.iter().filter(|&&d| (d as f64) >= min_depth).count();
+    let high_frac = high as f64 / depths.len() as f64;
+    let spread = if median > 0.0 {
+        (q3 - q1) / median
+    } else {
+        f64::INFINITY
+    };
+    let organelle_like = sampled_n >= p.min_sampled
+        && distinct_frac >= p.min_distinct
+        && high_frac >= p.min_high_frac
+        && median > 0.0
+        && spread <= p.max_spread;
+    Some(DetailedDepth {
+        sampled: sampled_n,
+        supported: depths.len(),
+        distinct_frac,
+        high_frac,
+        spread,
+        q10,
+        q1,
+        median,
+        q3,
+        organelle_like,
+    })
+}
+
 impl DepthGate {
     /// Sketch the inputs with `find discover`'s long-read defaults (scale 64, the whole input).
     pub fn long_reads(inputs: &[PathBuf]) -> Result<Self> {
@@ -664,7 +746,7 @@ impl DepthGate {
             seconds: start.elapsed().as_secs_f64(),
         };
         Ok(Self {
-            sketch,
+            sketch: Arc::new(sketch),
             threshold,
             nuclear_peak_depth: nuclear,
             organelle_min_depth: organelle_min,
@@ -704,6 +786,17 @@ impl DepthGate {
         self.report.nuclear_source = source;
         self.report.nuclear_peak_shape_supported = None;
         self.report.nuclear_depth_warning = None;
+    }
+
+    /// Full sampled k-mer depth profile using this gate's `organelle_min_depth`.
+    #[allow(dead_code)]
+    pub fn profile_detailed(&self, seq: &[u8]) -> Option<DetailedDepth> {
+        self.profile_detailed_at(seq, self.organelle_min_depth)
+    }
+
+    /// Full sampled k-mer depth profile with `high_frac` and `organelle_like` evaluated at `min_depth`.
+    pub fn profile_detailed_at(&self, seq: &[u8], min_depth: f64) -> Option<DetailedDepth> {
+        detailed_features(seq, &self.sketch, &self.params, self.threshold, min_depth)
     }
 
     /// Both of the above from one look at the read's sampled k-mers.
@@ -1353,6 +1446,73 @@ mod tests {
         let hist = FxHashMap::from_iter([(3, 100), (7, 100), (30, 20)]);
         assert_eq!(histogram_peak(&hist), 3);
         assert_eq!(histogram_peak(&FxHashMap::default()), 1);
+    }
+
+    #[test]
+    fn depth_gate_clone_shares_sketch_and_adjusts_thresholds_independently() {
+        let seq: Vec<u8> = (0..10_000usize)
+            .map(|i| b"ACGT"[(i.wrapping_mul(1103515245).wrapping_add(12345) >> 16) % 4])
+            .collect();
+        let dir = std::env::temp_dir().join(format!("ovasm-gate-clone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("reads.fa");
+        let mut body = String::new();
+        for i in 0..20 {
+            body.push_str(&format!(">r{i}\n{}\n", std::str::from_utf8(&seq).unwrap()));
+        }
+        std::fs::write(&fa, body).unwrap();
+        let g1 = DepthGate::long_reads(&[fa]).unwrap();
+        let mut g2 = g1.clone();
+        assert!(Arc::ptr_eq(&g1.sketch, &g2.sketch));
+        let orig_min = g1.organelle_min_depth;
+        g2.set_nuclear_depth(10, "cloned_override");
+        g2.set_depth_fold(2.5);
+        assert_eq!(g1.organelle_min_depth, orig_min);
+        assert_eq!(g2.organelle_min_depth, 25.0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn profile_detailed_handles_zero_one_x_and_mixed_flanks() {
+        let mut x = 77u64;
+        let mut rnd = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    b"ACGT"[(x >> 33) as usize % 4]
+                })
+                .collect()
+        };
+        let high_seq = rnd(8_000);
+        let zero_seq = rnd(8_000);
+        let dir = std::env::temp_dir().join(format!("ovasm-gate-det-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("reads.fa");
+        let mut body = String::new();
+        for i in 0..40 {
+            body.push_str(&format!(">h{i}\n{}\n", std::str::from_utf8(&high_seq).unwrap()));
+        }
+        body.push_str(&format!(">z0\n{}\n", std::str::from_utf8(&zero_seq).unwrap()));
+        std::fs::write(&fa, body).unwrap();
+        let gate = DepthGate::long_reads(&[fa]).unwrap();
+        // Pure 1x read returns None in profile(), Some(DetailedDepth { supported: 0, ... }) in profile_detailed()
+        assert!(gate.profile(&zero_seq).is_none());
+        let z = gate.profile_detailed(&zero_seq).expect("0-1x must return DetailedDepth");
+        assert!(z.sampled >= 10);
+        assert_eq!(z.supported, 0);
+        assert_eq!(z.median, 0.0);
+        assert_eq!(z.q10, 0.0);
+        assert!(!z.organelle_like);
+        // Mixed 75% 40x + 25% 1x contig: q10 <= 1.0 across all sampled positions, median reflects 40x
+        let mixed: Vec<u8> = [&high_seq[..6_000], &zero_seq[..2_000]].concat();
+        let m = gate.profile_detailed_at(&mixed, 30.0).unwrap();
+        assert!(m.q10 <= 1.0, "expected q10 <= 1.0 on mixed 1x flank, got {}", m.q10);
+        assert!(m.median >= 30.0, "expected median >= 30x, got {}", m.median);
+        assert!(gate.profile_detailed_at(&high_seq, 30.0).unwrap().organelle_like);
+        assert!(!gate.profile_detailed_at(&high_seq, 50.0).unwrap().organelle_like);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

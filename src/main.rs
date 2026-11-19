@@ -1155,6 +1155,7 @@ fn run(mut args: RunArgs) -> Result<()> {
     // per organelle: the seeds of its protein-seed cluster with the most genes, whose node depth
     // is the organelle's in assembly (`assemble graph --depth-reference`)
     let mut depth_reference: std::collections::BTreeMap<String, PathBuf> = Default::default();
+    let mut shared_depth_gate: Option<std::sync::Arc<crate::seedfree::DepthGate>> = None;
     if args.read_set == pipeline::ReadSet::WholeGenome
         && args.recruit != pipeline::RecruitBy::Discover
     {
@@ -1178,7 +1179,7 @@ fn run(mut args: RunArgs) -> Result<()> {
             let searched: Vec<_> = wanted.iter().copied()
                 .filter(|name| !seed_source_audits.contains_key(*name))
                 .collect();
-            let report = protein_seed::run(
+            let (report, built_gate) = protein_seed::run_with_gate(
                 &args.reads,
                 &panel,
                 &p,
@@ -1190,6 +1191,9 @@ fn run(mut args: RunArgs) -> Result<()> {
                     protein_seed::SeedMode::Legacy
                 },
             )?;
+            if args.read_type == pipeline::ReadType::Hifi {
+                shared_depth_gate = Some(std::sync::Arc::new(built_gate));
+            }
             eprintln!("{}", report.summary());
             for &o in &searched {
                 // the complete organelle holds its whole gene set; a repeat or an insert array
@@ -1323,6 +1327,7 @@ fn run(mut args: RunArgs) -> Result<()> {
         methylation: args.methylation,
         methylation_bam: args.methylation_bam,
         max_read_methylation: args.max_read_methylation,
+        shared_depth_gate,
     });
     let result = result::write(&out, &report, run_started.elapsed().as_secs_f64())?;
     if json_out {
@@ -2805,7 +2810,36 @@ impl Preset {
     }
 }
 
+/// Parse and run `ovasm find recruit` with an optional precomputed HiFi depth gate,
+/// returning the gate built during recruitment (if any) for downstream stages.
+pub(crate) fn run_recruit_with_gate(
+    argv: &[std::ffi::OsString],
+    precomputed_gate: Option<crate::seedfree::DepthGate>,
+) -> Result<Option<crate::seedfree::DepthGate>> {
+    let name = argv[1..3]
+        .iter()
+        .map(|a| a.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cli = Cli::try_parse_from(argv)
+        .map_err(|e| anyhow::anyhow!("internal: bad arguments for `ovasm {name}`: {e}"))?;
+    match cli.command {
+        Command::Find(FindCommand::Recruit(args)) => recruit_with_gate(args, precomputed_gate)
+            .with_context(|| format!("`ovasm {name}` failed")),
+        other => dispatch(other)
+            .with_context(|| format!("`ovasm {name}` failed"))
+            .map(|()| None),
+    }
+}
+
 fn recruit(args: RecruitArgs) -> Result<()> {
+    recruit_with_gate(args, None).map(|_| ())
+}
+
+fn recruit_with_gate(
+    args: RecruitArgs,
+    precomputed_gate: Option<crate::seedfree::DepthGate>,
+) -> Result<Option<crate::seedfree::DepthGate>> {
     if let Some(m) = args.max_read_methylation {
         anyhow::ensure!((0.0..=1.0).contains(&m), "--max-read-methylation must be in [0, 1]");
     }
@@ -2882,7 +2916,7 @@ fn recruit(args: RecruitArgs) -> Result<()> {
         bait.k,
         bait.targets.iter().map(|t| &t.name).collect::<Vec<_>>()
     );
-    let report = recruit::run_with_options(
+    let (report, built_gate) = recruit::run_with_options_and_gate(
         bait,
         recruit::RecruitConfig {
             bait_growth_guard: false,
@@ -2919,6 +2953,7 @@ fn recruit(args: RecruitArgs) -> Result<()> {
             nuclear_depth: args.nuclear_depth,
             genome_size: args.genome_size,
             growth_bound: None,
+            precomputed_gate,
         },
         args.frontier_audit,
         args.read_admission_manifest.as_deref(),
@@ -2947,7 +2982,7 @@ fn recruit(args: RecruitArgs) -> Result<()> {
     if filt_r > 0 {
         eprintln!("[ovasm] recruit: filtered {filt_r} hypermethylated BAM reads ({filt_b} bp)");
     }
-    Ok(())
+    Ok(built_gate)
 }
 
 /// Run one subcommand; `pipeline` runs its stages through this too.
