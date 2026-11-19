@@ -2418,6 +2418,21 @@ fn reads_gain(added: usize, walked: usize, new: usize) -> usize {
     added.saturating_sub(walked).saturating_add(new)
 }
 
+/// What read pairs may add to a target in a pass whatever its own extension added: a few gaps'
+/// worth of k-mers. Bounded by the pass's own extension alone, mates closed nothing once the
+/// frontier walk had closed most gaps in a pass of its own: ZM4's mitochondrion (`run short`),
+/// its walk bridging 4,408 of 5,762 ends at pass 1, extended its bait by 1,332 k-mers at pass 2,
+/// and its mates' first step, 1,454 k-mers in pieces that closed ends (1,603 to 1,565), was
+/// refused; the 466 and 400 bp gaps on either side of its 28 kb u5 stayed open and the
+/// molecule broke there (3 pieces, coverage 0.765, against 1 piece, 0.999, on main). From
+/// agent/sr-win-agy 99c0d82 (its `mate_cap` floor).
+const MATE_MIN_ALLOWANCE: usize = 2_500;
+
+/// The k-mers read pairs may add to a target in a pass whose own extension added `own`.
+fn mate_cap(own: usize) -> usize {
+    own.max(MATE_MIN_ALLOWANCE)
+}
+
 /// The gain a pass's bait gain is weighed against (`runaway_bait_gain`): the last pass's (`last`),
 /// or in the first pass, which has none, the k-mers the bait held at the target's depth when the
 /// k-mer gate's table was counted (`present`). What the individual holds that its bait lacks is
@@ -3023,6 +3038,7 @@ pub(crate) fn run_with_options(
                 // pass 3, and it grew from 17 to 24 million reads.
                 if mate_reach && !saturated[t] && !mates_stopped[t] && !walk_stopped[t] && added[t] > 0 {
                     let own = added[t];
+                    let cap = mate_cap(own);
                     let mut from_mates = 0usize;
                     let bit = 1u8 << t;
                     let ends_band = kmer_table.as_ref().zip(kmer_target_depth[t]).map(|(table, d)| (table, d, walk_params(d, kmer_floor[t], usize::MAX)));
@@ -3069,7 +3085,7 @@ pub(crate) fn run_with_options(
                             warnings.push(w);
                             break;
                         }
-                        if from_mates + new.len() > own {
+                        if from_mates + new.len() > cap {
                             mates_stopped[t] = true;
                             let w = format!(
                                 "{}: extension from read pairs stopped at pass {}: they would add {} k-mers to the {} of the pass's own extension; extension from reads goes on",
@@ -4213,6 +4229,16 @@ mod tests {
         assert!(runaway_growth(Some(7_156), 22_084, false));
         assert!(!runaway_growth(Some(7_156), 22_084, true));
         assert!(!runaway_growth(Some(20_000), 15_001, false));
+    }
+
+    #[test]
+    fn mates_may_close_a_few_gaps_whatever_the_pass_added() {
+        // ZM4's mitochondrion, pass 2: 1,454 k-mers from mates against its own 1,332
+        assert!(1_454 <= mate_cap(1_332));
+        // above the allowance, the pass's own extension bounds them as before
+        assert_eq!(mate_cap(10_000), 10_000);
+        // JN-L's plastid at pass 3: 2,820 against its own 86 stays refused
+        assert!(2_820 > mate_cap(86));
     }
 
     #[test]
