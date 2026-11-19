@@ -1817,6 +1817,10 @@ fn assessment_summary(a: &Value) -> Value {
 }
 
 /// Assemble one organelle's reads into `dir` and write its `summary.json`.
+/// Fewest reads of a homopolymer run for the shallow uncorrected HiFi polish to judge it (the
+/// noisy-read default, `hp_polish::MIN_OBSERVATIONS`, is 10: more than such a run's reads).
+const SHALLOW_POLISH_MIN_OBS: u32 = 3;
+
 /// The depth gate's organelle threshold for `shallow_gate_retry`, in multiples of the nuclear
 /// peak: half the default 3, still above the nucleus.
 const SHALLOW_GATE_FOLD: f64 = 1.5;
@@ -2093,6 +2097,36 @@ fn assemble_organelle(
         .run()?;
     // chromosomes and their conformations among the molecules (`ovasm solve chromosomes`); the
     // depth is that of the kept reads, so a shallow component is only to be checked
+    // HiFi reads too shallow to self-correct were assembled as they are: at about 5x the k-mers
+    // of a homopolymer run's two lengths are each held by a few reads, and the graph's way
+    // through it need not be the reads' majority. Sterechinus neumayeri (PMAT2 panel, v3 draw):
+    // 9 mitochondrial reads, depth ~4, k 201; five runs came out one base long (G x5 at 7,083:
+    // reads 4 x 4, 2 x 5), each read with HiFi accuracy. The molecules' runs are set from the
+    // recruited reads (`hp_polish`, its error model learned from them) where a run is read
+    // `SHALLOW_POLISH_MIN_OBS` times: four of the five came back to the reads' majority; the
+    // A x10 at 342, read 16 x 9 and 11 x 10, stays 10. Deep HiFi runs, which correct, are not polished.
+    let homopolymer_polish = if cfg.read_type == ReadType::Hifi
+        && assembly["uncorrected_shallow"].as_bool() == Some(true)
+        && dir.join("molecules.fasta").exists()
+    {
+        let molecules_fa = dir.join("molecules.fasta");
+        let unpolished = dir.join("molecules.unpolished.fasta");
+        log(&format!("polishing the homopolymer runs of the {organelle} molecules with the recruited reads (assembled uncorrected at low depth)"));
+        fs::rename(&molecules_fa, &unpolished)?;
+        let rep = crate::hp_polish::polish(&unpolished, &reads_used, &molecules_fa, SHALLOW_POLISH_MIN_OBS)?;
+        let (added, removed) = rep.molecules.iter().fold((0, 0), |a, m| (a.0 + m.bases_added, a.1 + m.bases_removed));
+        log(&format!(
+            "{} runs judged from {} reads; {} bases added, {} removed",
+            rep.molecules.iter().map(|m| m.runs_judged).sum::<usize>(),
+            rep.reads_placed,
+            added,
+            removed
+        ));
+        files.insert("unpolished_molecules".into(), path_str(&unpolished));
+        Some(serde_json::to_value(&rep)?)
+    } else {
+        None
+    };
     log("calling chromosomes and conformations");
     // a short-read run does not deliver free fragments without seed sequence
     // (`chromosomes::WITHHOLD_READS` read lengths)
@@ -2300,6 +2334,17 @@ fn assemble_organelle(
     });
     if let Some(pl) = plastid_layout_summary {
         report["plastid_layout"] = pl;
+    }
+    if let Some(h) = homopolymer_polish {
+        report["homopolymer_polish"] = h;
+        // the polished molecules' lengths, in the same order
+        let polished: Vec<usize> = crate::reconstruct::read_fasta(&dir.join("molecules.fasta"))?
+            .into_iter()
+            .map(|(_, s)| s.len())
+            .collect();
+        if polished.len() == molecules.len() {
+            report["lengths"] = json!(polished);
+        }
     }
     if let Some(m) = methylation_summary {
         report["methylation"] = m;
