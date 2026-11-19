@@ -1597,6 +1597,42 @@ fn kmer_frontier(
     (ext, added)
 }
 
+/// The share of a target's depth `shallow_bridges` walks down to, and the most new k-mers it
+/// walks from one end: a gap of the target's own sequence read thin is a few hundred bases.
+const BRIDGE_FLOOR: f64 = 0.15;
+const BRIDGE_MAX_PER_END: usize = 2_000;
+
+/// One target alone (an animal's or a fungus's mitochondrion): the ends the k-mer frontier walk
+/// left are walked once more down to `BRIDGE_FLOOR` of its depth, keeping only the paths that
+/// rejoin the target's own k-mers (`frontier::extend_from_kmers`, bridges only), each end at most
+/// `BRIDGE_MAX_PER_END` new k-mers. Short reads leave some stretches of an organelle read far
+/// below its depth, and the gate's floor stops the walk on both sides of them: Lepiota venenata
+/// (DNBSEQ 2x150, NCBI PP933241.1, 51,173 bp): two stretches of G+C 0.15-0.16, 101 and 123 bp,
+/// read 82-90x against 353x, below the floor (k-mer depth 125 of 293), and the molecule came out
+/// in two pieces. A walk that leaves the organelle's sequence and comes back to it on both sides
+/// within a few hundred bases holds the organelle's sequence between; the nucleus, read at its
+/// own depth far below the floor, gives no such path back.
+fn shallow_bridges(
+    table: &crate::frontier::KmerCounts,
+    bait: &mut BaitSet,
+    t: usize,
+    depth: f64,
+    max_ends: usize,
+) -> (crate::frontier::Extension, usize) {
+    let known = bait.target_kmers(t);
+    let budget = size_cap(&bait.targets[t].name).unwrap_or(KMER_FRONTIER_BUDGET) as usize;
+    let p = crate::frontier::Params {
+        floor: BRIDGE_FLOOR,
+        max_per_end: BRIDGE_MAX_PER_END,
+        max_ends,
+        ..crate::frontier::Params::default()
+    };
+    let ext = crate::frontier::extend_from_kmers(table, &known, depth, budget, &p);
+    drop(known);
+    let added = ext.sequences.iter().map(|s| bait.add_sequence_counted(t, s)).sum();
+    (ext, added)
+}
+
 /// The frontier walk's band at a target's `depth`: the walk's own share of the depth, or the
 /// gate's `floor` when that is higher.
 fn walk_params(depth: f64, floor: Option<f64>, max_ends: usize) -> crate::frontier::Params {
@@ -2673,6 +2709,23 @@ pub(crate) fn run_with_options(
                 } else if ext.skipped.is_none() {
                     closing[t] = walk_ends[t].is_some_and(|e| ext.ends < e);
                     walk_ends[t] = Some(ext.ends);
+                    if n_targets == 1 && ext.ends > 0 {
+                        let (bridge, n) = shallow_bridges(table, &mut bait, t, d, max_ends);
+                        if n > 0 {
+                            walked[t] += n;
+                            eprintln!(
+                                "[ovasm] k-mer frontier {} pass {}: shallow bridges (floor {:.0}): {} ends, {} rejoined, {} new {}-mers ({} bp)",
+                                bait.targets[t].name,
+                                it + 1,
+                                bridge.floor,
+                                bridge.ends,
+                                bridge.joins,
+                                bridge.new_kmers,
+                                bait.k,
+                                bridge.unitig_bases
+                            );
+                        }
+                    }
                 }
                 eprintln!(
                     "[ovasm] k-mer frontier {} pass {}: depth {d:.0}, {} ends, {} extended, {} new {}-mers in {} pieces ({} bp){}{}",
