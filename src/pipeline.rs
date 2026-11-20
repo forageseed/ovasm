@@ -2335,12 +2335,13 @@ fn component_filter_summary(report: &Value) -> Value {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|c| c["reason"] == "gene_free")
-        .map(|c| json!({"segments": c["segments"], "length": c["length"], "depth": c["depth"]}))
+        .filter(|c| c["reason"] == "gene_free" || c["reason"] == "gene_free_shallow")
+        .map(|c| json!({"segments": c["segments"], "length": c["length"], "depth": c["depth"], "shallow": c["reason"] == "gene_free_shallow"}))
         .collect();
     json!({
         "reference_depth": report["reference_depth"],
         "gene_free": gene_free,
+        "excluded_gfa": report["excluded_gfa"],
         "kept_components": report["kept_components"],
         "kept_length": report["kept_length"],
         "removed_components": report["removed_components"],

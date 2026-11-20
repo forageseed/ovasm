@@ -63,8 +63,12 @@ pub struct ComponentParams {
     /// a component that is mostly nuclear rDNA (`is_rdna_array`) goes, whatever its genes; one
     /// with a target gene stays otherwise; one without stays, reason "gene_free", unless it is a
     /// copy of the other organelle (`min_other_genes` of its genes), holds nuclear-type rRNA
-    /// (`NUCLEAR_RDNA_MIN_BP`) or its depth is outside `depth_factor` of the reference's either
-    /// way (when `judge_depth`). Gene-free chromosomes are real parts of
+    /// (`NUCLEAR_RDNA_MIN_BP`) or its depth is above `depth_factor` times the reference's (when
+    /// `judge_depth`). A gene-free component below the reference's depth stays too, reason
+    /// "gene_free_shallow": the net judges what the graph shows, and shallow real chromosome
+    /// pieces (Carex depauperata mt, three pieces at 0.24-0.25 of the depth, 97-99.9% of them in
+    /// the DToL MITO) would otherwise leave the graph users read. What the net removes is written
+    /// to `components.excluded.gfa` beside the report. Gene-free chromosomes are real parts of
     /// mitochondria (Silene noctiflora, Larix: several of 9-20 chromosomes without a protein
     /// gene), so having no gene is no reason to go. Ulmus glabra (HiFi, before the seed copy
     /// rule): the nuclear 45S rDNA array, 10.4 kb at 86-106x, entered the plastid output as a
@@ -273,8 +277,8 @@ fn safety_net_call(s: &Stat, ref_depth: Option<f64>, p: &ComponentParams) -> (bo
         return (false, "nuclear_rrna");
     }
     match (s.depth, ref_depth) {
-        (Some(d), Some(r)) if p.judge_depth && d * p.depth_factor < r => (false, "depth_below_reference"),
         (Some(d), Some(r)) if p.judge_depth && d > r * p.depth_factor => (false, "depth_above_reference"),
+        (Some(d), Some(r)) if p.judge_depth && d * p.depth_factor < r => (true, "gene_free_shallow"),
         _ => (true, "gene_free"),
     }
 }
@@ -377,7 +381,7 @@ pub struct ComponentReport {
     pub other_genes: Vec<(String, u64)>,
     pub kept: bool,
     /// "reference", "target_genes", "depth_like_reference", "no_reference", "no_depth",
-    /// "gene_free" (kept); "other_organelle", "target_genes_but_depth_far_below_reference",
+    /// "gene_free", "gene_free_shallow" (kept); "other_organelle", "target_genes_but_depth_far_below_reference",
     /// "depth_below_reference", "depth_above_reference", "no_genes_beside_closed_reference",
     /// "genes_on_closed_reference", "other_organelle_copy", "nuclear_rrna" (removed).
     pub reason: &'static str,
@@ -392,7 +396,11 @@ pub struct ComponentReport {
     pub target_assignment: &'static str,
 }
 
+/// File name, beside the report, of the components the safety net removed
+/// (`ComponentParams::gene_free_safety_net`).
+pub const EXCLUDED_GFA: &str = "components.excluded.gfa";
 #[derive(Serialize)]
+
 pub struct ComponentsReport {
     pub tool: &'static str,
     pub version: &'static str,
@@ -414,6 +422,9 @@ pub struct ComponentsReport {
     pub removed_length: usize,
     /// GFA lines other than S left out because they name a removed segment.
     pub removed_lines: usize,
+    /// `EXCLUDED_GFA` when the safety net removed a component.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excluded_gfa: Option<String>,
     pub components: Vec<ComponentReport>,
 }
 
@@ -709,6 +720,19 @@ pub fn run(
     let (filtered, removed_lines) = filter_gfa(&text, &removed);
     fs::create_dir_all(out_gfa.parent().unwrap_or(Path::new(".")))?;
     fs::write(out_gfa, filtered)?;
+    // the safety net's removed components, kept apart for whoever wants to look at them
+    let excluded_gfa = if p.gene_free_safety_net && !removed.is_empty() {
+        let kept_segments: FxHashSet<&str> = components
+            .iter()
+            .filter(|c| c.kept)
+            .flat_map(|c| c.segments.iter().map(String::as_str))
+            .collect();
+        let path = out_json.with_file_name(EXCLUDED_GFA);
+        fs::write(&path, filter_gfa(&text, &kept_segments).0)?;
+        Some(EXCLUDED_GFA.to_string())
+    } else {
+        None
+    };
     let sum = |kept: bool, f: &dyn Fn(&ComponentReport) -> usize| -> usize {
         components.iter().filter(|c| c.kept == kept).map(f).sum()
     };
@@ -731,6 +755,7 @@ pub fn run(
         removed_segments: sum(false, &|c| c.segments.len()),
         removed_length: sum(false, &|c| c.length),
         removed_lines,
+        excluded_gfa,
         components,
     };
     fs::write(out_json, serde_json::to_string_pretty(&report)?)?;
@@ -908,11 +933,13 @@ mod tests {
                 "other_organelle_copy",
                 "nuclear_rrna",
                 "target_genes",
-                "depth_below_reference",
+                "gene_free_shallow",
                 "depth_above_reference",
                 "target_genes",
             ]
         );
+        let kept: Vec<bool> = decide(&[stat(159_282, 120.0, 70, 2), stat(20_000, 30.0, 0, 0)], &p).1.into_iter().map(|c| c.0).collect();
+        assert_eq!(kept, [true, true], "a shallow gene-free component stays");
         // depth not judged (shallow seeds): only the copy and the rRNA go
         let q = ComponentParams { judge_depth: false, ..p.clone() };
         let (_, why) = reasons_with(&[stat(150_000, 100.0, 60, 0), stat(20_000, 30.0, 0, 0), Stat { nuclear_rdna_bp: 1_000, ..stat(10_000, 100.0, 0, 0) }], &q);
