@@ -21,6 +21,7 @@ mod junctions;
 mod kmer;
 mod label;
 mod linearize;
+mod low_copy;
 mod longread;
 mod methylation;
 mod pan;

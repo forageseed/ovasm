@@ -2024,6 +2024,26 @@ fn assemble_organelle(
         .flatten()
         .filter_map(|w| w["molecule"].as_u64())
         .collect();
+    // low-copy components beside the organelle: where their reads go past their ends
+    // (`low_copy::judge`); a NUMT-like one without genes leaves molecules.fasta
+    let low_copy = if cfg.read_type == ReadType::Hifi {
+        let t = Instant::now();
+        let judged = crate::low_copy::judge(dir, &graph, &reads_used, &recruited.recruitment)?;
+        if let Some(j) = &judged {
+            log(&format!(
+                "low-copy components: {} judged, {} low confidence ({} bp, {}), {} reads scanned in {:.1}s",
+                j.summary["components"].as_array().map_or(0, Vec::len),
+                j.summary["low_confidence"]["count"],
+                j.summary["low_confidence"]["length"],
+                crate::low_copy::LOW_CONFIDENCE_FASTA,
+                j.summary["reads_scanned"],
+                t.elapsed().as_secs_f64()
+            ));
+        }
+        judged
+    } else {
+        None
+    };
     // what the run's own files say about the result, no other tool (`ovasm check assess`)
     log("assessing the assembly from its own evidence");
     Argv::new("check assess")
@@ -2097,6 +2117,7 @@ fn assemble_organelle(
         .enumerate()
         .filter(|(i, _)| !withheld.contains(&(*i as u64 + 1)))
         .map(|(_, m)| m)
+        .filter(|m| !low_copy.as_ref().is_some_and(|j| j.moved_paths.contains(m["path"].as_str().unwrap_or_default())))
         .collect();
     let n_links = evidence["links"].as_array().map_or(0, Vec::len);
     for (key, name) in [
@@ -2136,6 +2157,9 @@ fn assemble_organelle(
     }
     if let Some(f) = linear["configurations_fasta"].as_str() {
         files.insert("configurations_fasta".into(), f.to_string());
+    }
+    if low_copy.as_ref().is_some_and(|j| j.summary["low_confidence"]["count"].as_u64() > Some(0)) {
+        files.insert("low_confidence_fasta".into(), path_str(&dir.join(crate::low_copy::LOW_CONFIDENCE_FASTA)));
     }
     let mut report = json!({
         "backend": "ovasm",
@@ -2191,6 +2215,8 @@ fn assemble_organelle(
         // how many chromosomes the molecules are (a range when the reads cannot tell), each with
         // its conformations and their shares, and the evidence (`ovasm solve chromosomes`)
         "chromosomes": chromosomes,
+        // low-copy components and where their reads go past their ends (`low_copy::judge`)
+        "low_copy": low_copy.as_ref().map(|j| j.summary.clone()),
         // copy number, junction reads, complexity, genes, plastid structure (assessment.json)
         "assessment": assessment,
         "scope": SCOPE,
