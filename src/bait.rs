@@ -484,11 +484,26 @@ where
     I: IntoIterator<Item = &'a [u8]>,
 {
     let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
-    for seq in reads {
-        let mut seen: FxHashSet<u64> = FxHashSet::default();
-        for (_, kmer) in CanonicalKmers::new(seq, k) {
-            if seen.insert(kmer) {
-                *counts.entry(kmer).or_insert(0) += 1;
+    if min_count >= 2 {
+        let mut bloom = crate::correct::Bloom::new(30);
+        for seq in reads {
+            let mut seen: FxHashSet<u64> = FxHashSet::default();
+            for (_, kmer) in CanonicalKmers::new(seq, k) {
+                if seen.insert(kmer) {
+                    if !bloom.insert(kmer) {
+                        continue;
+                    }
+                    *counts.entry(kmer).or_insert(1) += 1;
+                }
+            }
+        }
+    } else {
+        for seq in reads {
+            let mut seen: FxHashSet<u64> = FxHashSet::default();
+            for (_, kmer) in CanonicalKmers::new(seq, k) {
+                if seen.insert(kmer) {
+                    *counts.entry(kmer).or_insert(0) += 1;
+                }
             }
         }
     }
@@ -714,5 +729,33 @@ mod tests {
         let size = bait.targets[t].seed_length as f64;
         assert!((size - 30_000.0).abs() < 100.0, "genome size {size}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn solid_kmers_bloom_prefilter_matches_exact_counts_for_min_count_ge_3() {
+        let seq_a = genome(2500, 101);
+        let seq_b = genome(2500, 202);
+        let err1 = genome(400, 303);
+        let err2 = genome(400, 404);
+        let reads: Vec<&[u8]> = vec![
+            seq_a.as_slice(),
+            seq_a.as_slice(),
+            seq_a.as_slice(),
+            seq_b.as_slice(),
+            seq_b.as_slice(),
+            seq_b.as_slice(),
+            seq_b.as_slice(),
+            err1.as_slice(),
+            err2.as_slice(),
+            err2.as_slice(),
+        ];
+        let got = solid_kmers(21, reads.iter().copied(), 3, 0.1);
+        let mut expected: Vec<u64> = CanonicalKmers::new(&seq_a, 21)
+            .chain(CanonicalKmers::new(&seq_b, 21))
+            .map(|(_, km)| km)
+            .collect();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(got, expected);
     }
 }

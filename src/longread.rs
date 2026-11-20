@@ -77,12 +77,36 @@ const HIGH_ERROR_SAMPLE: usize = 2000;
 pub const HIGH_ERROR_MIN_COVER: f64 = 0.5;
 pub const HIGH_ERROR_BLOCK_GAP: usize = 400;
 pub const HIGH_ERROR_MIN_HIT_FRAC: f64 = 0.01;
+pub const HIGH_ERROR_PARTIAL_MIN_BLOCK: usize = 800;
+pub const HIGH_ERROR_MAX_RECRUIT_ROUNDS: usize = 5;
 
 /// Self-correction k of high-error reads (`assemble correct --k`, in order). At k 17 a read of 13%
 /// error keeps 9% of its k-mers error-free, and on those 13,818 reads (~90x) the first round's
 /// solid count settled on a high-copy peak (71) and kept 5 Mb of 34; from k 15 it kept 30 Mb at
 /// 96.8% identity to the gold (13 kept more but at 92.2%).
 pub const HIGH_ERROR_CORRECT_K: [usize; 2] = [15, 25];
+/// Switch large high-error self-correction inputs (`>= 150 Mb` after depth capping) from `k = 15`
+/// to `k = 17` to avoid 15-mer saturation while keeping `k = 15` below 150 Mb.
+pub const HIGH_ERROR_LARGE_CORRECT_BASES: u64 = 150_000_000;
+pub const HIGH_ERROR_LARGE_CORRECT_K: [usize; 2] = [17, 25];
+/// Stricter partial-read depth floor and per-round partial cap relative to recruited bases on
+/// `high_error` round >= 2 so large nuclear/repeat partial pools cannot dilute clean recruited reads.
+pub const HIGH_ERROR_R2_PARTIAL_DEPTH_SHARE: f64 = 0.50;
+pub const HIGH_ERROR_R2_PARTIAL_MAX_SHARE: f64 = 0.25;
+/// Upper `p95` k-mer count ceiling (multiples of target `p95`) for `high_error` partial reads so
+/// high-copy nuclear repeats cannot enter bait sets, plus min recruited count for own `p95` trust.
+pub const HIGH_ERROR_R1_PARTIAL_MAX_P95_FOLD: f64 = 2.5;
+pub const HIGH_ERROR_R2_PARTIAL_MAX_P95_FOLD: f64 = 3.5;
+pub const HIGH_ERROR_OWN_P95_MIN_READS: usize = 500;
+/// Multi-read high-copy repeat bait filter & correction/recruitment defaults for high-error CLR.
+const HIGH_ERROR_BAIT_MAX_COPY_FOLD: f64 = 3.5;
+const HIGH_ERROR_BAIT_MIN_HIGH_COPY: f64 = 200.0;
+const HIGH_ERROR_BAIT_PEAK_FRACTION: f64 = 0.15;
+pub const HIGH_ERROR_RECRUIT_MAX_BASES: u64 = 800_000_000;
+/// Bimodal high-copy repeat outlier thresholds for `high_error` `cap_depth`.
+const HIGH_ERROR_BIMODAL_P95_RATIO: f64 = 4.5;
+const HIGH_ERROR_BIMODAL_DROP_P95_FOLD: f64 = 4.5;
+const HIGH_ERROR_UNIMODAL_DROP_P95_FOLD: f64 = 6.0;
 
 /// Why `long` reads are high-error (`HIGH_ERROR_MAX_Q`), if they are: PacBio subread names in at
 /// least half of the reads looked at, qualities that are Phred 0 at every base, or a mean error of
@@ -206,16 +230,17 @@ pub struct LongOptions {
     /// Recruitment rounds over the long reads: 1 recruits with the seeds only; each further
     /// round adds the previous round's corrected reads to the bait (each round reads the whole
     /// input again). Rounds stop early once one adds less than a twentieth of the bases.
-    #[arg(long, default_value_t = 2)]
-    recruit_rounds: usize,
+    /// Defaults to 2 (5 for high-error PacBio CLR reads).
+    #[arg(long)]
+    recruit_rounds: Option<usize>,
     /// k of long-read recruitment (`find recruit --k`); see `longread::RECRUIT_K`.
     #[arg(long, default_value_t = RECRUIT_K)]
     recruit_k: usize,
     /// Keep at most about this many recruited long-read bases per organelle, which bounds the
-    /// time and memory of correction (it holds the reads in memory); 0 for no cap. 400 Mb is a
-    /// 300 kb mitochondrion at 1,300x.
-    #[arg(long, default_value_t = 400_000_000)]
-    recruit_max_bases: u64,
+    /// time and memory of correction (it holds the reads in memory); 0 for no cap. Defaults to
+    /// 400 Mb (800 Mb for high-error PacBio CLR reads).
+    #[arg(long)]
+    recruit_max_bases: Option<u64>,
     /// k the graph of the corrected reads starts at (odd, one of 1001, 701, 501, 351, 251, 201,
     /// 151, 101); it steps down as `run hifi` does when the molecules explain under half of the
     /// graph. Default: 201, or 101 when the graph at 101 holds a tenth more sequence than at 201
@@ -249,6 +274,18 @@ pub struct LongOptions {
     /// R10 FASTQ, `Legacy` otherwise); `run hybrid` always uses `Legacy`.
     #[arg(skip = crate::r10_correct::OntChemistry::Auto)]
     chemistry: crate::r10_correct::OntChemistry,
+}
+
+impl LongOptions {
+    fn recruit_rounds(&self, high_error: bool) -> usize {
+        self.recruit_rounds
+            .unwrap_or(if high_error { HIGH_ERROR_MAX_RECRUIT_ROUNDS } else { 2 })
+    }
+
+    fn effective_recruit_max_bases(&self, high_error: bool) -> u64 {
+        self.recruit_max_bases
+            .unwrap_or(if high_error { HIGH_ERROR_RECRUIT_MAX_BASES } else { 400_000_000 })
+    }
 }
 
 #[derive(clap::Args)]
@@ -352,7 +389,7 @@ fn validate(long: &[PathBuf], short: Option<&Short>, o: &LongOptions) -> Result<
             bail!("reads not found: {} (a FASTQ/FASTA file, optionally .gz)", r.display());
         }
     }
-    if o.recruit_rounds == 0 {
+    if o.recruit_rounds == Some(0) {
         bail!("--recruit-rounds must be at least 1");
     }
     if !(13..=crate::kmer::MAX_K).contains(&o.recruit_k) {
@@ -392,6 +429,9 @@ pub const SELF_DEPTH_QUANTILE: f64 = 0.9;
 /// solid peak of 17 at k 25 against 1,074 at 1,000x, took 2.4 hours to correct, and as bait
 /// held 370,000 k-mers for a 125 kb genome.
 pub const CORRECT_MAX_DEPTH: f64 = 300.0;
+
+/// Target depth cap before self-correction for high-error (PacBio CLR) reads.
+pub const HIGH_ERROR_CORRECT_MAX_DEPTH: f64 = 280.0;
 
 fn read_seqs(path: &Path) -> Result<Vec<Vec<u8>>> {
     let mut out = Vec::new();
@@ -435,12 +475,39 @@ fn read_depths(seqs: &[&[u8]]) -> Vec<Option<u32>> {
         .collect()
 }
 
-/// Per read, its depth for high-error reads: the median count of its `depth_kmers` that occur at
-/// least twice (error-free ones), divided by their share of its `depth_kmers`. The plain median of
-/// `read_depths` is an error k-mer's count of 1 once fewer than half of a read's k-mers are free of
-/// errors: at 13% error `0.87^17` = 9% are, and Nipponbare CLR's plastid reads (330 Mb, about
-/// 2,600x) measured under `CORRECT_MAX_DEPTH`, went into correction whole and took 2.5 hours.
-fn read_depths_noisy(seqs: &[&[u8]]) -> Vec<Option<u32>> {
+/// Noise floor `thr` for high-error `depth_kmers` counts: `round(0.25 * q25(p95 >= 3)).max(3)`
+/// so pure-noise reads (`p95 < 3`) and a high-copy majority repeat cannot blind 1x organelle reads.
+fn noisy_kmer_threshold(seqs: &[&[u8]], counts: &rustc_hash::FxHashMap<u64, u32>) -> u32 {
+    use rayon::prelude::*;
+    let mut p95s: Vec<u32> = seqs
+        .par_iter()
+        .filter_map(|seq| {
+            let mut all: Vec<u32> = depth_kmers(seq)
+                .filter_map(|kmer| counts.get(&kmer).copied())
+                .collect();
+            if all.is_empty() {
+                return None;
+            }
+            let idx = all.len() * 95 / 100;
+            let p95 = *all.select_nth_unstable(idx).1;
+            (p95 >= 3).then_some(p95)
+        })
+        .collect();
+    if p95s.is_empty() {
+        return 3;
+    }
+    let i = ((p95s.len() - 1) as f64 * 0.25) as usize;
+    let q25 = *p95s.select_nth_unstable(i).1 as f64;
+    ((0.25 * q25).round() as u32).max(3)
+}
+
+/// Minimum dataset-level solid k-mer survival share used by `read_depths_noisy` (`cap_depth`)
+/// so noisy or chimeric tails cannot inflate `1 / global_share`.
+const MIN_GLOBAL_SOLID_SHARE: f64 = 0.10;
+
+/// Per read, the raw median count of its `depth_kmers` above `noisy_kmer_threshold`, its fraction
+/// of solid `depth_kmers` (`solid.len() / all.len()`), and its 95th-percentile raw count (`p95`).
+fn read_depths_noisy_stats(seqs: &[&[u8]]) -> (Vec<Option<u32>>, Vec<f64>, Vec<Option<u32>>) {
     use rayon::prelude::*;
     let mut counts: rustc_hash::FxHashMap<u64, u32> = Default::default();
     for seq in seqs {
@@ -448,19 +515,73 @@ fn read_depths_noisy(seqs: &[&[u8]]) -> Vec<Option<u32>> {
             *counts.entry(kmer).or_insert(0) += 1;
         }
     }
-    seqs.par_iter()
+    let thr = noisy_kmer_threshold(seqs, &counts);
+    let stats: Vec<(Option<u32>, f64, Option<u32>)> = seqs
+        .par_iter()
         .map(|seq| {
-            let all: Vec<u32> = depth_kmers(seq).map(|kmer| counts[&kmer]).collect();
-            let mut solid: Vec<u32> = all.iter().copied().filter(|&c| c >= 2).collect();
-            if solid.is_empty() {
-                return None;
+            let mut all: Vec<u32> = depth_kmers(seq).map(|kmer| counts[&kmer]).collect();
+            if all.is_empty() {
+                return (None, 0.0, None);
+            }
+            let mut solid: Vec<u32> = all.iter().copied().filter(|&c| c >= thr).collect();
+            if solid.is_empty() && thr == 3 {
+                solid = all.iter().copied().filter(|&c| c >= 2).collect();
+            }
+            let p95_idx = all.len() * 95 / 100;
+            let p95 = *all.select_nth_unstable(p95_idx).1;
+            let min_solid = if all.len() >= 16 { 2 } else { 1 };
+            if solid.len() < min_solid {
+                return (None, 0.0, Some(p95));
             }
             let mid = solid.len() / 2;
-            let median = *solid.select_nth_unstable(mid).1 as f64;
+            let median = *solid.select_nth_unstable(mid).1;
             let share = solid.len() as f64 / all.len() as f64;
-            Some((median / share).round().min(u32::MAX as f64) as u32)
+            (Some(median), share, Some(p95))
         })
+        .collect();
+    let mut medians = Vec::with_capacity(stats.len());
+    let mut shares = Vec::with_capacity(stats.len());
+    let mut p95s = Vec::with_capacity(stats.len());
+    for (m, sh, p95) in stats {
+        medians.push(m);
+        shares.push(sh);
+        p95s.push(p95);
+    }
+    (medians, shares, p95s)
+}
+
+/// Dataset-level quantile of valid solid shares (from reads with `med.is_some()`).
+fn share_quantile(meds: &[Option<u32>], shares: &[f64], quantile: f64) -> Option<f64> {
+    let mut valid: Vec<f64> = meds
+        .iter()
+        .zip(shares.iter())
+        .filter_map(|(m, &sh)| m.is_some().then_some(sh))
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let i = ((valid.len() - 1) as f64 * quantile) as usize;
+    valid.select_nth_unstable_by(i, f64::total_cmp);
+    Some(valid[i])
+}
+
+fn scale_noisy_depths(raw_medians: &[Option<u32>], shares: &[f64]) -> Vec<Option<u32>> {
+    let global_share = share_quantile(raw_medians, shares, 0.75)
+        .unwrap_or(MIN_GLOBAL_SOLID_SHARE)
+        .max(MIN_GLOBAL_SOLID_SHARE);
+    raw_medians
+        .iter()
+        .map(|m| m.map(|v| (v as f64 / global_share).round().min(u32::MAX as f64) as u32))
         .collect()
+}
+
+/// Per read, its depth for high-error reads (`cap_depth`): each read's raw `median(solid)`
+/// divided by a single dataset-level `global_share` (p75 of solid k-mer shares, clamped `>= 0.10`),
+/// preventing per-read `1 / share` blowup on partial or chimeric reads.
+#[cfg(test)]
+fn read_depths_noisy(seqs: &[&[u8]]) -> Vec<Option<u32>> {
+    let (raw_medians, shares, _) = read_depths_noisy_stats(seqs);
+    scale_noisy_depths(&raw_medians, &shares)
 }
 
 /// The `quantile` (0 to 1) of the known depths.
@@ -478,18 +599,100 @@ fn depth_quantile(depths: &[Option<u32>], quantile: f64) -> Option<f64> {
 /// `PARTIAL_DEPTH_SHARE` of the recruited reads' median depth. Nothing recruited (a seed that
 /// covers no read by 80%): of the `SELF_DEPTH_QUANTILE` of the partly covered reads' own depths.
 pub fn at_target_depth(recruited: &[Vec<u8>], partial: &[&[u8]]) -> Vec<bool> {
+    at_target_depth_with(recruited, partial, false)
+}
+
+/// Depth filter with optional high-error (`read_depths_noisy_stats`) estimation.
+pub fn at_target_depth_with(recruited: &[Vec<u8>], partial: &[&[u8]], high_error: bool) -> Vec<bool> {
+    at_target_depth_keep(
+        recruited,
+        partial,
+        high_error,
+        PARTIAL_DEPTH_SHARE,
+        high_error.then_some(HIGH_ERROR_R1_PARTIAL_MAX_P95_FOLD),
+    )
+    .0
+}
+
+#[cfg(test)]
+fn at_target_depth_share(
+    recruited: &[Vec<u8>],
+    partial: &[&[u8]],
+    high_error: bool,
+    min_share: f64,
+    max_p95_fold: Option<f64>,
+) -> Vec<bool> {
+    at_target_depth_keep(recruited, partial, high_error, min_share, max_p95_fold).0
+}
+
+/// Returns `(keep, dropped_low_depth, dropped_high_p95)`.
+fn at_target_depth_keep(
+    recruited: &[Vec<u8>],
+    partial: &[&[u8]],
+    high_error: bool,
+    min_share: f64,
+    max_p95_fold: Option<f64>,
+) -> (Vec<bool>, usize, usize) {
     let all: Vec<&[u8]> =
         recruited.iter().map(Vec::as_slice).chain(partial.iter().copied()).collect();
+    if high_error {
+        // Compare raw `median(solid)` directly (library error survival cancels), require at
+        // least `PARTIAL_DEPTH_SHARE` of the reference solid fraction to reject chimeras, and cap
+        // high-copy outlier `p95` repeats when `target_p95 >= 5`.
+        let (meds, shares, p95s) = read_depths_noisy_stats(&all);
+        let (own_m, their_m) = meds.split_at(recruited.len());
+        let (own_s, their_s) = shares.split_at(recruited.len());
+        let (own_p95, their_p95) = p95s.split_at(recruited.len());
+        let (target, ref_share) = match depth_quantile(own_m, 0.5) {
+            Some(t) => (t, share_quantile(own_m, own_s, 0.5)),
+            None => match depth_quantile(their_m, SELF_DEPTH_QUANTILE) {
+                Some(t) => (t, share_quantile(their_m, their_s, SELF_DEPTH_QUANTILE)),
+                None => return (vec![true; partial.len()], 0, 0),
+            },
+        };
+        let own_valid = own_p95.iter().flatten().count();
+        let target_p95 = (own_valid >= HIGH_ERROR_OWN_P95_MIN_READS)
+            .then(|| depth_quantile(own_p95, 0.5))
+            .flatten();
+        let (mut dropped_low, mut dropped_high) = (0usize, 0usize);
+        let keep = their_m
+            .iter()
+            .zip(their_s.iter())
+            .zip(their_p95.iter())
+            .map(|((d, &sh), &p95)| {
+                let low_ok = d.is_some_and(|d| d as f64 >= min_share * target)
+                    && ref_share.is_none_or(|rs| sh >= PARTIAL_DEPTH_SHARE * rs);
+                let high_ok = !target_p95.zip(max_p95_fold).is_some_and(|(tp, fold)| {
+                    tp >= 5.0 && p95.is_some_and(|p| p as f64 > fold * tp)
+                });
+                if !low_ok {
+                    dropped_low += 1;
+                } else if !high_ok {
+                    dropped_high += 1;
+                }
+                low_ok && high_ok
+            })
+            .collect();
+        return (keep, dropped_low, dropped_high);
+    }
     let depths = read_depths(&all);
     let (own, theirs) = depths.split_at(recruited.len());
     let target = depth_quantile(own, 0.5).or_else(|| depth_quantile(theirs, SELF_DEPTH_QUANTILE));
     let Some(target) = target else {
-        return vec![true; partial.len()];
+        return (vec![true; partial.len()], 0, 0);
     };
-    theirs
+    let mut dropped_low = 0usize;
+    let keep = theirs
         .iter()
-        .map(|d| d.is_some_and(|d| d as f64 >= PARTIAL_DEPTH_SHARE * target))
-        .collect()
+        .map(|d| {
+            let ok = d.is_some_and(|d| d as f64 >= min_share * target);
+            if !ok {
+                dropped_low += 1;
+            }
+            ok
+        })
+        .collect();
+    (keep, dropped_low, 0)
 }
 
 /// Filter partly covered reads assigned to target `t` against competing organelles that are >2x
@@ -515,6 +718,17 @@ pub fn filter_cross_organelle_partials(
     partial: &[(&[u8], usize)],
     min_own_block: usize,
 ) -> Vec<bool> {
+    filter_cross_organelle_partials_with(recruited, sampling_fractions, partial, min_own_block, false)
+}
+
+/// Cross-organelle partial filter with optional high-error noise thresholding (`noisy_kmer_threshold`).
+pub fn filter_cross_organelle_partials_with(
+    recruited: &[Vec<Vec<u8>>],
+    sampling_fractions: &[f64],
+    partial: &[(&[u8], usize)],
+    min_own_block: usize,
+    high_error: bool,
+) -> Vec<bool> {
     use rayon::prelude::*;
     let n = recruited.len();
     if n <= 1 || partial.is_empty() {
@@ -528,6 +742,7 @@ pub fn filter_cross_organelle_partials(
         .collect();
     let mut counts: Vec<rustc_hash::FxHashMap<u64, u32>> = vec![Default::default(); n];
     let mut ref_depth: Vec<Option<f64>> = vec![None; n];
+    let mut thrs: Vec<u32> = vec![2; n];
 
     // 1. Build clean count maps from recruited reads for every target that recruited reads.
     for t in 0..n {
@@ -539,12 +754,24 @@ pub fn filter_cross_organelle_partials(
                 *counts[t].entry(km).or_insert(0) += 1;
             }
         }
+        let thr = if high_error {
+            let refs: Vec<&[u8]> = recruited[t].iter().map(Vec::as_slice).collect();
+            noisy_kmer_threshold(&refs, &counts[t])
+        } else {
+            2
+        };
+        thrs[t] = thr;
         let own_meds: Vec<Option<u32>> = recruited[t]
             .par_iter()
             .map(|seq| {
                 let mut c: Vec<u32> = depth_kmers(seq)
-                    .filter_map(|km| counts[t].get(&km).copied().filter(|&v| v >= 2))
+                    .filter_map(|km| counts[t].get(&km).copied().filter(|&v| v >= thr))
                     .collect();
+                if c.is_empty() && high_error && thr == 3 {
+                    c = depth_kmers(seq)
+                        .filter_map(|km| counts[t].get(&km).copied().filter(|&v| v >= 2))
+                        .collect();
+                }
                 if c.is_empty() {
                     return None;
                 }
@@ -573,19 +800,30 @@ pub fn filter_cross_organelle_partials(
                 let in_other = (0..n).any(|u| {
                     u != t
                         && !recruited[u].is_empty()
-                        && counts[u].get(&km).copied().unwrap_or(0) > 1
+                        && counts[u].get(&km).copied().unwrap_or(0) >= thrs[u]
                 });
                 if !in_other {
                     *counts[t].entry(km).or_insert(0) += 1;
                 }
             }
         }
+        let thr = if high_error {
+            noisy_kmer_threshold(&mine, &counts[t])
+        } else {
+            2
+        };
+        thrs[t] = thr;
         let meds: Vec<Option<u32>> = mine
             .par_iter()
             .map(|seq| {
                 let mut c: Vec<u32> = depth_kmers(seq)
-                    .filter_map(|km| counts[t].get(&km).copied().filter(|&v| v >= 2))
+                    .filter_map(|km| counts[t].get(&km).copied().filter(|&v| v >= thr))
                     .collect();
+                if c.is_empty() && high_error && thr == 3 {
+                    c = depth_kmers(seq)
+                        .filter_map(|km| counts[t].get(&km).copied().filter(|&v| v >= 2))
+                        .collect();
+                }
                 if c.is_empty() {
                     return None;
                 }
@@ -606,13 +844,10 @@ pub fn filter_cross_organelle_partials(
             let Some(rt) = ref_depth[t].filter(|&d| d > 0.0) else {
                 return true;
             };
-            // Measure copy depth over matched solid k-mers (`v >= 2`) rather than 0-count error
-            // k-mers: once ONT read error exceeds ~4.1%, `(1 - e)^17 < 0.5` collapses an
-            // unfiltered whole-read median to 0, whereas the median over matched solid k-mers
-            // stays invariant to sequencing error rate and chimeric nuclear tails.
             let solid_med = |u: usize, min_hits: usize| -> Option<f64> {
+                let thr_u = thrs[u];
                 let mut c: Vec<u32> = depth_kmers(seq)
-                    .filter_map(|km| counts[u].get(&km).copied().filter(|&v| v >= 2))
+                    .filter_map(|km| counts[u].get(&km).copied().filter(|&v| v >= thr_u))
                     .collect();
                 if c.len() < min_hits {
                     return None;
@@ -630,6 +865,7 @@ pub fn filter_cross_organelle_partials(
                 return true;
             }
             // Rescue genuine crossing reads that carry a >= min_own_block target-unique flank.
+            let thr_t = thrs[t];
             let (mut start, mut last_end, mut hits) = (0usize, 0usize, 0usize);
             for (pos, km) in CanonicalKmers::new(seq, DEPTH_K) {
                 if km.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61 != 0 {
@@ -651,7 +887,7 @@ pub fn filter_cross_organelle_partials(
                     hits = 0;
                     continue;
                 }
-                let own_only = raw_t >= 2
+                let own_only = raw_t >= thr_t
                     && nt >= PARTIAL_DEPTH_SHARE * rt
                     && (0..n).all(|u| {
                         if u == t || !ref_depth[u].is_some_and(|ru| ru > 2.0 * rt) {
@@ -692,14 +928,15 @@ const TANDEM_MAX_PERIOD: usize = 6;
 
 /// Where `seq` repeats itself at a period of 1 to `TANDEM_MAX_PERIOD` for `TANDEM_MIN_RUN` bases or
 /// more, as N.
-pub fn mask_tandem(seq: &mut [u8]) -> usize {
+fn mask_tandem_with_period(seq: &mut [u8], max_period: usize) -> usize {
     let mut mask = vec![false; seq.len()];
-    for p in 1..=TANDEM_MAX_PERIOD {
+    for p in 1..=max_period {
         let mut start = 0;
         for i in 0..=seq.len().saturating_sub(p) {
             let same = i + p < seq.len()
                 && seq[i].eq_ignore_ascii_case(&seq[i + p])
-                && seq[i] != b'N';
+                && seq[i] != b'N'
+                && seq[i] != b'n';
             if !same {
                 // seq[start..i + p] repeats at period p
                 if i + p - start >= TANDEM_MIN_RUN && i > start {
@@ -711,12 +948,93 @@ pub fn mask_tandem(seq: &mut [u8]) -> usize {
     }
     let mut n = 0;
     for (b, m) in seq.iter_mut().zip(mask) {
-        if m {
+        if m && *b != b'N' && *b != b'n' {
             *b = b'N';
             n += 1;
         }
     }
     n
+}
+
+/// Where `seq` repeats itself at a period of 1 to `TANDEM_MAX_PERIOD` for `TANDEM_MIN_RUN` bases or
+/// more, as N.
+pub fn mask_tandem(seq: &mut [u8]) -> usize {
+    mask_tandem_with_period(seq, TANDEM_MAX_PERIOD)
+}
+
+/// Mask short tandem repeats (`1..=12` bp, e.g. 7 bp plant telomeres), imperfect homopolymer
+/// windows (`>= 80%` single base across 40 bp windows, step 10), and intra-read `21-mer` repeats
+/// occurring `>= 3` times within the read. Returns `(masked_bases, keep_record)`.
+fn mask_tandem_high_error(seq: &mut [u8]) -> (usize, bool) {
+    let mut masked = mask_tandem_with_period(seq, 12);
+    if seq.len() >= 20 {
+        let mut mask = vec![false; seq.len()];
+        let mut pos = 0usize;
+        loop {
+            let end = (pos + 40).min(seq.len());
+            let mut counts = [0usize; 4];
+            let mut valid = 0usize;
+            for &b in &seq[pos..end] {
+                match b {
+                    b'A' | b'a' => { counts[0] += 1; valid += 1; }
+                    b'C' | b'c' => { counts[1] += 1; valid += 1; }
+                    b'G' | b'g' => { counts[2] += 1; valid += 1; }
+                    b'T' | b't' => { counts[3] += 1; valid += 1; }
+                    _ => {}
+                }
+            }
+            let max_base = counts.into_iter().max().unwrap_or(0);
+            if valid >= 20 && max_base * 100 >= 80 * valid {
+                mask[pos..end].fill(true);
+            }
+            if end == seq.len() {
+                break;
+            }
+            pos += 10;
+        }
+        for (b, m) in seq.iter_mut().zip(mask) {
+            if m && *b != b'N' && *b != b'n' {
+                *b = b'N';
+                masked += 1;
+            }
+        }
+    }
+    let mut kcounts: rustc_hash::FxHashMap<u64, u32> = Default::default();
+    for (_, km) in CanonicalKmers::new(seq, RECRUIT_K) {
+        *kcounts.entry(km).or_insert(0) += 1;
+    }
+    let mut diff = vec![0i32; seq.len() + 1];
+    for (pos, km) in CanonicalKmers::new(seq, RECRUIT_K) {
+        if kcounts.get(&km).copied().unwrap_or(0) >= 3 {
+            diff[pos] += 1;
+            diff[pos + RECRUIT_K] -= 1;
+        }
+    }
+    let mut cov = 0i32;
+    for i in 0..seq.len() {
+        cov += diff[i];
+        if cov > 0 && seq[i] != b'N' && seq[i] != b'n' {
+            seq[i] = b'N';
+            masked += 1;
+        }
+    }
+    let (unmasked_bases, longest_unmasked) = unmasked_stats(seq);
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut total_valid = 0usize;
+    for (_, km) in CanonicalKmers::new(seq, RECRUIT_K) {
+        total_valid += 1;
+        seen.insert(km);
+    }
+    let distinctness = if total_valid == 0 {
+        0.0
+    } else {
+        seen.len() as f64 / total_valid as f64
+    };
+    let keep = longest_unmasked >= 300 && unmasked_bases >= 300 && total_valid > 0 && distinctness >= 0.50;
+    if !keep {
+        masked += unmasked_bases;
+    }
+    (masked, keep)
 }
 
 /// `src` (FASTA or FASTQ) to the FASTA `dst` with its short tandem repeats masked
@@ -733,13 +1051,157 @@ fn mask_tandem_fasta(src: &Path, dst: &Path) -> Result<u64> {
             masked += mask_tandem(&mut seq) as u64;
             w.write_all(b">")?;
             w.write_all(record.id())?;
-            w.write_all(b"\n")?;
+            w.write_all(b"
+")?;
             w.write_all(&seq)?;
-            w.write_all(b"\n")?;
+            w.write_all(b"
+")?;
         }
     }
     w.flush()?;
     Ok(masked)
+}
+
+fn unmasked_stats(seq: &[u8]) -> (usize, usize) {
+    let mut unmasked_bases = 0usize;
+    let mut longest_unmasked = 0usize;
+    let mut cur_run = 0usize;
+    for &b in seq.iter() {
+        if matches!(b, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't') {
+            unmasked_bases += 1;
+            cur_run += 1;
+            longest_unmasked = longest_unmasked.max(cur_run);
+        } else {
+            cur_run = 0;
+        }
+    }
+    (unmasked_bases, longest_unmasked)
+}
+
+/// High-error variant of `mask_tandem_fasta`: Pass 1 masks per-read nuclear satellites, telomeres,
+/// low-complexity homopolymers, and >=3x intra-read repeats (`mask_tandem_high_error`); Pass 2 counts
+/// canonical 21-mers across surviving reads via a Bloom pre-filter and masks inter-read high-copy
+/// nuclear repeats (> max(3.5 * ref_depth, 200)) when safe guards hold. Returns `(masked_bases, any_kept)`.
+fn mask_tandem_high_error_fasta(src: &Path, dst: &Path) -> Result<(u64, bool)> {
+    let mut w = BufWriter::new(fs::File::create(dst)?);
+    let mut masked = 0u64;
+    let mut surviving: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut pass1_dropped = 0usize;
+    if src.is_file() && fs::metadata(src)?.len() > 0 {
+        let mut reader = needletail::parse_fastx_file(src)
+            .with_context(|| format!("cannot read {}", src.display()))?;
+        while let Some(record) = reader.next() {
+            let record = record.with_context(|| format!("malformed record in {}", src.display()))?;
+            let mut seq = record.seq().into_owned();
+            let (m, keep) = mask_tandem_high_error(&mut seq);
+            masked += m as u64;
+            if keep {
+                surviving.push((record.id().to_vec(), seq));
+            } else {
+                pass1_dropped += 1;
+            }
+        }
+    }
+    if surviving.is_empty() {
+        w.flush()?;
+        return Ok((masked, false));
+    }
+    let mut bloom = crate::correct::Bloom::new(29);
+    let mut counts: rustc_hash::FxHashMap<u64, u32> = Default::default();
+    for (_, seq) in &surviving {
+        for (_, km) in CanonicalKmers::new(seq, RECRUIT_K) {
+            if bloom.insert(km) {
+                counts.entry(km).or_insert(0);
+            }
+        }
+    }
+    drop(bloom);
+    for (_, seq) in &surviving {
+        for (_, km) in CanonicalKmers::new(seq, RECRUIT_K) {
+            if let Some(c) = counts.get_mut(&km) {
+                *c = c.saturating_add(1);
+            }
+        }
+    }
+    let mut hist = vec![0u64; 4098];
+    for &c in counts.values() {
+        hist[(c as usize).min(4097)] += 1;
+    }
+    let valley = crate::correct::valley_and_peak_hist(&hist).0;
+    let min_solid = valley.max(10);
+    let mut solid_counts: Vec<u32> = counts.values().copied().filter(|&c| c >= min_solid).collect();
+    let pass2 = if solid_counts.len() >= 10_000 {
+        let mid = solid_counts.len() / 2;
+        let ref_depth = *solid_counts.select_nth_unstable(mid).1 as f64;
+        let ceil = (ref_depth * HIGH_ERROR_BAIT_MAX_COPY_FOLD).max(HIGH_ERROR_BAIT_MIN_HIGH_COPY);
+        let under_ceil = solid_counts.iter().filter(|&&c| (c as f64) <= ceil).count();
+        if under_ceil * 2 >= solid_counts.len() {
+            let high_copy_kmers = counts.values().filter(|&&c| (c as f64) > ceil).count();
+            Some((ref_depth, ceil, high_copy_kmers))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut kept = 0u64;
+    let mut pass2_masked_reads = 0usize;
+    let mut pass2_masked_bases = 0u64;
+    let mut pass2_dropped_reads = 0usize;
+    for (id, mut seq) in surviving {
+        let mut keep = true;
+        if let Some((_, ceil, high_copy_kmers)) = pass2 {
+            if high_copy_kmers > 0 {
+                let mut diff = vec![0i32; seq.len() + 1];
+                for (pos, km) in CanonicalKmers::new(&seq, RECRUIT_K) {
+                    if counts.get(&km).is_some_and(|&c| (c as f64) > ceil) {
+                        diff[pos] += 1;
+                        diff[pos + RECRUIT_K] -= 1;
+                    }
+                }
+                let mut cov = 0i32;
+                let mut read_masked = 0usize;
+                for i in 0..seq.len() {
+                    cov += diff[i];
+                    if cov > 0 && seq[i] != b'N' && seq[i] != b'n' {
+                        seq[i] = b'N';
+                        read_masked += 1;
+                    }
+                }
+                if read_masked > 0 {
+                    pass2_masked_reads += 1;
+                    pass2_masked_bases += read_masked as u64;
+                    masked += read_masked as u64;
+                }
+                let (unmasked_bases, longest_unmasked) = unmasked_stats(&seq);
+                if longest_unmasked < 300 || unmasked_bases < 300 {
+                    masked += unmasked_bases as u64;
+                    pass2_dropped_reads += 1;
+                    keep = false;
+                }
+            }
+        }
+        if keep {
+            w.write_all(b">")?;
+            w.write_all(&id)?;
+            w.write_all(b"
+")?;
+            w.write_all(&seq)?;
+            w.write_all(b"
+")?;
+            kept += 1;
+        }
+    }
+    w.flush()?;
+    if let Some((ref_depth, ceil, high_copy_kmers)) = pass2 {
+        log(&format!(
+            "high-copy bait mask ({}): valley={valley}, solid_21mers={}, ref_depth={ref_depth:.1},              ceil={ceil:.1}, high_copy_21mers={high_copy_kmers}, masked {pass2_masked_bases} bases across              {pass2_masked_reads} reads, dropped {pass2_dropped_reads} short remnants (pass1_dropped={pass1_dropped})",
+            src.display(),
+            solid_counts.len()
+        ));
+    }
+    Ok((masked, kept > 0))
 }
 
 /// A number in [0, 1) for a read name and a salt, uniform over the names of real runs: FNV-1a over
@@ -798,12 +1260,20 @@ fn cap_depth(reads: &[PathBuf], out: &Path, salt: u64, high_error: bool) -> Resu
         })?;
     }
     let seqs = records.iter().map(|r| r.1.as_slice()).collect::<Vec<_>>();
-    let depths = if high_error { read_depths_noisy(&seqs) } else { read_depths(&seqs) };
+    if high_error {
+        return cap_depth_high_error(reads, &records, &seqs, out, salt);
+    }
+    let depths = read_depths(&seqs);
+    let cap = CORRECT_MAX_DEPTH;
     let depth = depth_quantile(&depths, 0.5);
-    let Some(d) = depth.filter(|&d| d > CORRECT_MAX_DEPTH) else {
-        return Ok((reads.to_vec(), json!({"depth": depth, "kept_fraction": 1.0})));
+    let Some(d) = depth.filter(|&d| d > cap) else {
+        let total_bases: u64 = seqs.iter().map(|s| s.len() as u64).sum();
+        return Ok((
+            reads.to_vec(),
+            json!({"depth": depth, "kept_fraction": 1.0, "bases": total_bases}),
+        ));
     };
-    let fraction = CORRECT_MAX_DEPTH / d;
+    let fraction = cap / d;
     // `run ont --read-set target` caps before anything else has made the correction folder
     if let Some(dir) = out.parent() {
         fs::create_dir_all(dir)?;
@@ -817,8 +1287,7 @@ fn cap_depth(reads: &[PathBuf], out: &Path, salt: u64, high_error: bool) -> Resu
     }
     w.flush()?;
     log(&format!(
-        "reads for {} at depth {d:.0}: correcting {n} of {} ({:.1} Mb), down to depth \
-         {CORRECT_MAX_DEPTH:.0}",
+        "reads for {} at depth {d:.0}: correcting {n} of {} ({:.1} Mb), down to depth {cap:.0}",
         out.display(),
         records.len(),
         b as f64 / 1e6
@@ -827,6 +1296,122 @@ fn cap_depth(reads: &[PathBuf], out: &Path, salt: u64, high_error: bool) -> Resu
         vec![out.to_path_buf()],
         json!({"depth": d, "kept_fraction": fraction, "kept_reads": n, "kept_bases": b,
                "reads": path_str(out)}),
+    ))
+}
+
+/// Bimodal-safe depth capping for high-error reads: drops extreme high-copy `p95` repeat
+/// outliers first, then applies one uniform `cap / depth` fraction across surviving reads so
+/// `1x:2x` plastid IR copy ratios stay intact.
+fn cap_depth_high_error(
+    reads: &[PathBuf],
+    records: &[(Vec<u8>, Vec<u8>, Option<Vec<u8>>)],
+    seqs: &[&[u8]],
+    out: &Path,
+    salt: u64,
+) -> Result<(Vec<PathBuf>, Value)> {
+    let (raw_medians, shares, p95s) = read_depths_noisy_stats(seqs);
+    let depths = scale_noisy_depths(&raw_medians, &shares);
+    let p95_q25 = depth_quantile(&p95s, 0.25);
+    let p95_q50 = depth_quantile(&p95s, 0.50);
+    let p95_q75 = depth_quantile(&p95s, 0.75);
+    let p95_bimodal = p95_q25
+        .zip(p95_q75)
+        .is_some_and(|(lo, hi)| lo >= 5.0 && hi > lo * HIGH_ERROR_BIMODAL_P95_RATIO);
+    let drop_p95_ceiling = if p95_bimodal {
+        let q25 = p95_q25.expect("checked in p95_bimodal");
+        let low_p95: Vec<Option<u32>> = p95s
+            .iter()
+            .map(|&p| p.filter(|&v| (v as f64) <= 2.0 * q25))
+            .collect();
+        let low_p95_med = depth_quantile(&low_p95, 0.50).unwrap_or(q25);
+        Some(low_p95_med * HIGH_ERROR_BIMODAL_DROP_P95_FOLD)
+    } else if let Some(med) = p95_q50.filter(|&m| m >= 5.0) {
+        Some(med * HIGH_ERROR_UNIMODAL_DROP_P95_FOLD)
+    } else {
+        None
+    };
+    let mut keep_mask: Vec<bool> = p95s
+        .iter()
+        .map(|&p| drop_p95_ceiling.is_none_or(|ceil| p.is_none_or(|v| (v as f64) <= ceil)))
+        .collect();
+    let kept_count = keep_mask.iter().filter(|&&k| k).count();
+    let mut dropped_high_copy = seqs.len().saturating_sub(kept_count);
+    if kept_count * 10 < seqs.len() {
+        keep_mask.fill(true);
+        dropped_high_copy = 0;
+    }
+    let surviving_depths: Vec<Option<u32>> = depths
+        .iter()
+        .zip(keep_mask.iter())
+        .filter_map(|(&d, &keep)| keep.then_some(d))
+        .collect();
+    let cap = HIGH_ERROR_CORRECT_MAX_DEPTH;
+    let depth = depth_quantile(&surviving_depths, 0.5);
+    if dropped_high_copy == 0 && depth.is_none_or(|d| d <= cap) {
+        let total_bases: u64 = seqs.iter().map(|s| s.len() as u64).sum();
+        return Ok((
+            reads.to_vec(),
+            json!({
+                "depth": depth,
+                "kept_fraction": 1.0,
+                "bases": total_bases,
+                "dropped_high_copy": 0,
+            }),
+        ));
+    }
+    let fraction = depth.map_or(1.0, |d| if d > cap { cap / d } else { 1.0 });
+    if let Some(dir) = out.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut w = BufWriter::new(fs::File::create(out)?);
+    let (mut n, mut b) = (0u64, 0u64);
+    for ((id, seq, qual), &keep) in records.iter().zip(keep_mask.iter()) {
+        if !keep {
+            continue;
+        }
+        if fraction < 1.0 && read_share(id, salt) >= fraction {
+            continue;
+        }
+        write_fastx_record(&mut w, id, seq, qual.as_deref())?;
+        n += 1;
+        b += seq.len() as u64;
+    }
+    w.flush()?;
+    if dropped_high_copy > 0 {
+        log(&format!(
+            "reads for {}: dropped {dropped_high_copy} of {} high-copy outlier reads (p95 ceiling {:.1}, {})",
+            out.display(),
+            records.len(),
+            drop_p95_ceiling.unwrap_or(0.0),
+            if p95_bimodal { "bimodal" } else { "unimodal" }
+        ));
+    }
+    if let Some(d) = depth.filter(|&d| d > cap) {
+        log(&format!(
+            "reads for {} at depth {d:.0}: correcting {n} of {} ({:.1} Mb), down to depth {cap:.0}",
+            out.display(),
+            records.len(),
+            b as f64 / 1e6
+        ));
+    } else {
+        log(&format!(
+            "reads for {} at depth {:.0}: correcting {n} of {} ({:.1} Mb) after high-copy filtering",
+            out.display(),
+            depth.unwrap_or(0.0),
+            records.len(),
+            b as f64 / 1e6
+        ));
+    }
+    Ok((
+        vec![out.to_path_buf()],
+        json!({
+            "depth": depth,
+            "kept_fraction": fraction,
+            "kept_reads": n,
+            "kept_bases": b,
+            "reads": path_str(out),
+            "dropped_high_copy": dropped_high_copy,
+        }),
     ))
 }
 
@@ -842,6 +1427,16 @@ fn ont_params() -> ClassifyParams {
     }
 }
 
+fn high_error_params() -> ClassifyParams {
+    ClassifyParams {
+        min_cover: HIGH_ERROR_MIN_COVER,
+        min_hit_frac: HIGH_ERROR_MIN_HIT_FRAC,
+        numt_min_block: HIGH_ERROR_PARTIAL_MIN_BLOCK,
+        block_gap: HIGH_ERROR_BLOCK_GAP,
+        min_distinct: 0.0,
+    }
+}
+
 /// The partly covered reads of a recruitment pass (`numt_candidates.fastq`) by the target whose
 /// bait they fit best, the bait rebuilt as the pass had it; at most about `max_bases` (0: all)
 /// per target. A read that reaches past its target's bait is recruited only when the bait covers
@@ -849,6 +1444,21 @@ fn ont_params() -> ClassifyParams {
 /// solid count of correction and of `--seed-reads`; with the partly covered ones the depth
 /// stays for kilobases. NUMT reads are among them, at nuclear depth, so their flanks stay out of
 /// the solid k-mers. Per target: (FASTA, reads, bases).
+fn effective_partial_max_bases(
+    max_bases: u64,
+    recruited_bases: u64,
+    high_error_later_round: bool,
+) -> u64 {
+    if !(high_error_later_round && recruited_bases > 0) {
+        return max_bases;
+    }
+    let cap = (recruited_bases as f64 * HIGH_ERROR_R2_PARTIAL_MAX_SHARE)
+        .round()
+        .max(1.0) as u64;
+    if max_bases > 0 { max_bases.min(cap) } else { cap }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn split_partial(
     dir: &Path,
     k: usize,
@@ -856,6 +1466,8 @@ fn split_partial(
     seed_reads: &[(String, PathBuf)],
     max_bases: u64,
     salt: u64,
+    high_error: bool,
+    round: usize,
 ) -> Result<BTreeMap<String, (PathBuf, u64, u64)>> {
     let mut bait = BaitSet::new(k);
     for (name, paths) in seeds {
@@ -869,7 +1481,7 @@ fn split_partial(
         bait.add_seed_reads(t, p, 3)?;
     }
     bait.prepare_lookup();
-    let params = ont_params();
+    let params = if high_error { high_error_params() } else { ont_params() };
     let path = dir.join("numt_candidates.fastq");
     let mut calls: Vec<(Vec<u8>, Vec<u8>, Option<Vec<u8>>, usize)> = Vec::new();
     let mut bases = vec![0u64; bait.targets.len()];
@@ -893,21 +1505,47 @@ fn split_partial(
         }
     }
     // only reads at the depth of what their target recruited (see `at_target_depth`)
+    let high_error_later_round = high_error && round >= 2;
     let mut recruited_all: Vec<Vec<Vec<u8>>> = Vec::with_capacity(bait.targets.len());
+    let mut recruited_bases: Vec<u64> = Vec::with_capacity(bait.targets.len());
     for (t, target) in bait.targets.iter().enumerate() {
         let recruited = read_seqs(&dir.join(format!("{}.fastq", target.name)))?;
+        let rb: u64 = recruited.iter().map(|s| s.len() as u64).sum();
+        recruited_bases.push(rb);
         let idx: Vec<usize> = (0..calls.len()).filter(|&i| calls[i].3 == t).collect();
-        let keep = at_target_depth(
+        let min_share = if high_error_later_round && !recruited.is_empty() {
+            HIGH_ERROR_R2_PARTIAL_DEPTH_SHARE
+        } else {
+            PARTIAL_DEPTH_SHARE
+        };
+        let max_p95_fold = high_error.then_some(if high_error_later_round {
+            HIGH_ERROR_R2_PARTIAL_MAX_P95_FOLD
+        } else {
+            HIGH_ERROR_R1_PARTIAL_MAX_P95_FOLD
+        });
+        let (keep, dropped_low, dropped_high) = at_target_depth_keep(
             &recruited,
             &idx.iter().map(|&i| calls[i].1.as_slice()).collect::<Vec<_>>(),
+            high_error,
+            min_share,
+            max_p95_fold,
         );
-        let dropped = keep.iter().filter(|&&k| !k).count();
-        if dropped > 0 {
+        if dropped_low > 0 {
             log(&format!(
-                "{dropped} of {} partly covered {} reads are below a quarter of its recruited \
+                "{dropped_low} of {} partly covered {} reads are below {:.0}% of its recruited \
                  reads' depth (another organelle's or nuclear) and are left out",
                 idx.len(),
-                target.name
+                target.name,
+                min_share * 100.0
+            ));
+        }
+        if dropped_high > 0 {
+            log(&format!(
+                "{dropped_high} of {} partly covered {} reads exceed the high-copy p95 ceiling \
+                 ({:.1}x) and are left out",
+                idx.len(),
+                target.name,
+                max_p95_fold.unwrap_or(0.0)
             ));
         }
         for (&i, k) in idx.iter().zip(keep) {
@@ -936,11 +1574,12 @@ fn split_partial(
             .iter()
             .map(|&i| (calls[i].1.as_slice(), calls[i].3))
             .collect();
-        let keep_cross = filter_cross_organelle_partials(
+        let keep_cross = filter_cross_organelle_partials_with(
             &recruited_all,
             &fractions,
             &active_refs,
             params.numt_min_block,
+            high_error,
         );
         let mut dropped_by_target = vec![0usize; bait.targets.len()];
         let mut before_by_target = vec![0usize; bait.targets.len()];
@@ -973,8 +1612,13 @@ fn split_partial(
     }
     let mut out = BTreeMap::new();
     for (t, target) in bait.targets.iter().enumerate() {
-        let fraction = if max_bases > 0 && bases[t] > max_bases {
-            max_bases as f64 / bases[t] as f64
+        let target_max_bases = effective_partial_max_bases(
+            max_bases,
+            recruited_bases[t],
+            high_error_later_round,
+        );
+        let fraction = if target_max_bases > 0 && bases[t] > target_max_bases {
+            target_max_bases as f64 / bases[t] as f64
         } else {
             1.0
         };
@@ -1027,17 +1671,31 @@ fn seed_spec(name: &str, path: &Path) -> OsString {
 /// `CORRECT_MAX_DEPTH` first (see `cap_depth`).
 /// `ks`: the correction k of high-error reads (`HIGH_ERROR_CORRECT_K`), empty otherwise; it also
 /// has their depth measured by `read_depths_noisy`.
+fn select_high_error_correct_ks(ks: &[usize], bases: u64) -> Vec<usize> {
+    if ks == HIGH_ERROR_CORRECT_K.as_slice() && bases >= HIGH_ERROR_LARGE_CORRECT_BASES {
+        HIGH_ERROR_LARGE_CORRECT_K.to_vec()
+    } else {
+        ks.to_vec()
+    }
+}
+
 fn correct(
     reads: &[PathBuf],
     short: Option<&Path>,
     chemistry: crate::r10_correct::OntChemistry,
     ks: &[usize],
+    peak_fraction: Option<f64>,
     fasta: &Path,
     salt: u64,
 ) -> Result<Value> {
     let json = fasta.with_extension("json");
     let (reads, depth_cap) =
         cap_depth(reads, &fasta.with_extension("capped.fasta"), salt, !ks.is_empty())?;
+    let post_cap_bases = depth_cap["kept_bases"]
+        .as_u64()
+        .or_else(|| depth_cap["bases"].as_u64())
+        .unwrap_or(0);
+    let effective_ks = select_high_error_correct_ks(ks, post_cap_bases);
     let mut argv = Argv::new("assemble correct")
         .each("--reads", &reads)
         .opt("--out", fasta)
@@ -1046,7 +1704,10 @@ fn correct(
         argv = argv.opt("--short-reads", s);
     } else {
         argv = argv.opt("--chemistry", chemistry.as_arg());
-        for k in ks {
+        if let Some(pf) = peak_fraction {
+            argv = argv.opt("--peak-fraction", pf.to_string());
+        }
+        for k in &effective_ks {
             argv = argv.opt("--k", k.to_string());
         }
     }
@@ -1129,10 +1790,12 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
     let pipeline_name = if short.is_some() { "hybrid" } else { "ont" };
     // `run ont` only: `run hybrid` corrects with the short reads
     let high_error = if short.is_none() { high_error(long)? } else { None };
+    let recruit_rounds = o.recruit_rounds(high_error.is_some());
     if let Some(why) = &high_error {
         log(&format!(
             "high-error long reads ({why}): recruitment with bait cover {HIGH_ERROR_MIN_COVER} \
-             across {HIGH_ERROR_BLOCK_GAP} bp gaps, legacy self-correction from k {:?}",
+             across {HIGH_ERROR_BLOCK_GAP} bp gaps, legacy self-correction from k {:?} \
+             (up to {recruit_rounds} recruit rounds)",
             HIGH_ERROR_CORRECT_K
         ));
     }
@@ -1179,7 +1842,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
             let organelle = organelles[0];
             log(&format!("correcting the supplied {organelle} long reads"));
             let fasta = o.out.join(format!("correct/{organelle}.fasta"));
-            let mut c = correct(long, None, self_chemistry, correct_ks, &fasta, o.salt)?;
+            let mut c = correct(long, None, self_chemistry, correct_ks, None, &fasta, o.salt)?;
             c["purpose"] = "assembly".into();
             reads.insert(
                 organelle,
@@ -1196,7 +1859,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
             );
         }
         ReadSet::WholeGenome => {
-            for round in 1..=o.recruit_rounds {
+            for round in 1..=recruit_rounds {
                 let dir = o.out.join("recruit").join(format!("round{round}"));
                 // the corrected reads that grew in the round before, as bait
                 let seed_reads: Vec<(String, PathBuf)> = reads
@@ -1220,14 +1883,17 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     .opt("--iterations", "1")
                     .opt("--salt", o.salt.to_string())
                     .each("--reads", long);
-                if o.recruit_max_bases > 0 {
-                    argv = argv.opt("--max-bases", o.recruit_max_bases.to_string());
+                let max_bases = o.effective_recruit_max_bases(high_error.is_some());
+                if max_bases > 0 {
+                    argv = argv.opt("--max-bases", max_bases.to_string());
                 }
                 if high_error.is_some() {
                     argv = argv
                         .opt("--min-cover", HIGH_ERROR_MIN_COVER.to_string())
                         .opt("--block-gap", HIGH_ERROR_BLOCK_GAP.to_string())
-                        .opt("--min-hit-frac", HIGH_ERROR_MIN_HIT_FRAC.to_string());
+                        .opt("--min-hit-frac", HIGH_ERROR_MIN_HIT_FRAC.to_string())
+                        .opt("--numt-min-block", HIGH_ERROR_PARTIAL_MIN_BLOCK.to_string())
+                        .opt("--min-distinct", "0.30");
                 }
                 let effective_max_meth = o.max_read_methylation.or_else(|| {
                     if !o.methylation {
@@ -1323,7 +1989,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                         grown.push(organelle);
                     }
                 }
-                if !capped.is_empty() && round < o.recruit_rounds {
+                if !capped.is_empty() && round < recruit_rounds {
                     log(&format!(
                         "round {round} reached --recruit-max-bases for {}: its reads are kept and \
                          later rounds are not used for it",
@@ -1331,7 +1997,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     ));
                 }
                 if grown.is_empty() {
-                    if round < o.recruit_rounds {
+                    if round < recruit_rounds {
                         log(&format!(
                             "round {round}: no organelle below --recruit-max-bases gained {:.0}% \
                              of its bases; the reads of each one's last used round are assembled",
@@ -1340,7 +2006,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     }
                     break;
                 }
-                if round == o.recruit_rounds {
+                if round == recruit_rounds {
                     break;
                 }
                 // bait of the next round: this round's reads and the partly covered ones, which
@@ -1350,8 +2016,10 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     o.recruit_k,
                     &seeds,
                     &seed_reads,
-                    o.recruit_max_bases,
+                    o.effective_recruit_max_bases(high_error.is_some()),
                     o.salt,
+                    high_error.is_some(),
+                    round,
                 )?;
                 for organelle in grown {
                     let Some(Ok(r)) = reads.get_mut(organelle) else { continue };
@@ -1368,16 +2036,22 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                         continue;
                     }
                     let fasta = o.out.join(format!("correct/round{round}/{organelle}.bait.fasta"));
-                    let result = (|| -> Result<(Value, PathBuf)> {
-                        let mut c = correct(&inputs, None, self_chemistry, correct_ks, &fasta, o.salt)?;
+                    let result = (|| -> Result<(Value, Option<PathBuf>)> {
+                        let bait_peak_fraction = high_error.is_some().then_some(HIGH_ERROR_BAIT_PEAK_FRACTION);
+                        let mut c = correct(&inputs, None, self_chemistry, correct_ks, bait_peak_fraction, &fasta, o.salt)?;
                         c["purpose"] = "bait".into();
                         c["partial_reads"] = partial.get(organelle).map(|x| x.1).into();
                         let masked = fasta.with_extension("masked.fasta");
-                        c["tandem_masked_bases"] = mask_tandem_fasta(&fasta, &masked)?.into();
-                        Ok((c, masked))
+                        let (masked_bases, any_kept) = if high_error.is_some() {
+                            mask_tandem_high_error_fasta(&fasta, &masked)?
+                        } else {
+                            (mask_tandem_fasta(&fasta, &masked)?, true)
+                        };
+                        c["tandem_masked_bases"] = masked_bases.into();
+                        Ok((c, any_kept.then_some(masked)))
                     })();
                     match result {
-                        Ok((c, masked)) => { r.bait = Some(masked); r.corrections.push(c); }
+                        Ok((c, masked)) => { r.bait = masked; r.corrections.push(c); }
                         Err(e) => { reads.insert(organelle, Err(e.context("bait correction"))); }
                     }
                 }
@@ -1396,17 +2070,22 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                         "self-correcting the {organelle} long reads to assemble, and as competitive bait for the next round"
                     ));
                     let fasta = o.out.join(format!("correct/{organelle}.fasta"));
-                    let result = (|| -> Result<(Value, PathBuf)> {
-                        let mut c = correct(&r.raw, None, self_chemistry, correct_ks, &fasta, o.salt)?;
+                    let result = (|| -> Result<(Value, Option<PathBuf>)> {
+                        let mut c = correct(&r.raw, None, self_chemistry, correct_ks, None, &fasta, o.salt)?;
                         c["purpose"] = "assembly".into();
                         let masked = fasta.with_extension("masked.fasta");
-                        c["tandem_masked_bases"] = mask_tandem_fasta(&fasta, &masked)?.into();
-                        Ok((c, masked))
+                        let (masked_bases, any_kept) = if high_error.is_some() {
+                            mask_tandem_high_error_fasta(&fasta, &masked)?
+                        } else {
+                            (mask_tandem_fasta(&fasta, &masked)?, true)
+                        };
+                        c["tandem_masked_bases"] = masked_bases.into();
+                        Ok((c, any_kept.then_some(masked)))
                     })();
                     match result {
                         Ok((c, masked)) => {
                             r.corrected = fasta;
-                            r.bait = Some(masked);
+                            r.bait = masked;
                             r.corrections.push(c);
                         }
                         Err(e) => {
@@ -1432,7 +2111,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                 }
                 log(&format!("self-correcting the {organelle} long reads to assemble"));
                 let fasta = o.out.join(format!("correct/{organelle}.fasta"));
-                match correct(&r.raw, None, self_chemistry, correct_ks, &fasta, o.salt) {
+                match correct(&r.raw, None, self_chemistry, correct_ks, None, &fasta, o.salt) {
                     Ok(mut c) => { c["purpose"] = "assembly".into(); r.corrected = fasta; r.corrections.push(c); }
                     Err(e) => { *entry = Err(e.context("self correction for assembly")); }
                 }
@@ -1502,6 +2181,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                         Some(&dir.join(format!("{organelle}.fastq"))),
                         crate::r10_correct::OntChemistry::Legacy,
                         &[],
+                        None,
                         &fasta,
                         o.salt,
                     )?;
@@ -2246,14 +2926,15 @@ mod tests {
         let p = dir.join("numt_candidates.fastq");
         let seeds = BTreeMap::new();
         assert!(read_seqs(&p).is_err());
-        assert!(split_partial(&dir, 21, &seeds, &[], 0, 1).is_err());
+        assert!(split_partial(&dir, 21, &seeds, &[], 0, 1, false, 1).is_err());
         fs::create_dir(&p).unwrap();
         assert!(read_seqs(&p).is_err());
-        assert!(split_partial(&dir, 21, &seeds, &[], 0, 1).is_err());
+        assert!(split_partial(&dir, 21, &seeds, &[], 0, 1, false, 1).is_err());
         fs::remove_dir(&p).unwrap();
         fs::write(&p, b"").unwrap();
         assert!(read_seqs(&p).unwrap().is_empty());
-        assert!(split_partial(&dir, 21, &seeds, &[], 0, 1).unwrap().is_empty());
+        assert!(split_partial(&dir, 21, &seeds, &[], 0, 1, false, 1).unwrap().is_empty());
+        assert!(split_partial(&dir, 21, &seeds, &[], 0, 1, true, 1).unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2631,5 +3312,452 @@ mod tests {
         assert!(hyb_corrs.iter().all(|c| c["chemistry"] == "legacy"), "{hyb_corrs:?}");
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_depths_noisy_and_cap_depth_handle_deep_and_shallow_clr() {
+        let dir = tmpdir("clr_cap");
+        let g = seq(5_000, 701);
+        let circ = [g.as_slice(), &g[..2_000]].concat();
+        let mut rng = Rng(702);
+
+        let mut deep: Vec<(String, Vec<u8>)> = Vec::with_capacity(3_750);
+        for i in 0..3_750usize {
+            let st = (i * 2) % g.len();
+            let mut r = noisy(&circ[st..st + 2_000], 0.13, &mut rng);
+            let bucket = (i / 10) as u64;
+            let err = seq(20, 9_000 + bucket);
+            if r.len() > 200 {
+                r[50..70].copy_from_slice(&err);
+            }
+            deep.push((format!("m1/{i}/0_2000"), r));
+        }
+        let deep_refs: Vec<&[u8]> = deep.iter().map(|r| r.1.as_slice()).collect();
+        let est = read_depths_noisy(&deep_refs);
+        let med = depth_quantile(&est, 0.5).unwrap();
+        assert!(
+            (1_000.0..=2_200.0).contains(&med),
+            "1,500x CLR depth must not collapse to recurrent error tail: med={med}"
+        );
+        let deep_path = dir.join("deep_clr.fa");
+        fasta(&deep_path, &deep);
+        let (reads, cap) = cap_depth(&[deep_path], &dir.join("capped_clr.fa"), 0, true).unwrap();
+        assert_eq!(reads, vec![dir.join("capped_clr.fa")]);
+        let kept_frac = cap["kept_fraction"].as_f64().unwrap();
+        assert!((kept_frac - HIGH_ERROR_CORRECT_MAX_DEPTH / cap["depth"].as_f64().unwrap()).abs() < 1e-6);
+        assert!(kept_frac < 0.30, "expected downsampling to ~280x, kept_fraction={kept_frac}");
+
+        let shallow: Vec<(String, Vec<u8>)> = (0..100usize)
+            .map(|i| {
+                let st = (i * 50) % g.len();
+                (format!("m1/{i}/0_2000"), noisy(&circ[st..st + 2_000], 0.13, &mut rng))
+            })
+            .collect();
+        let shallow_path = dir.join("shallow_clr.fa");
+        fasta(&shallow_path, &shallow);
+        let (s_reads, s_cap) = cap_depth(&[shallow_path.clone()], &dir.join("capped_shallow.fa"), 0, true).unwrap();
+        assert_eq!(s_reads, vec![shallow_path]);
+        assert_eq!(s_cap["kept_fraction"], json!(1.0));
+        assert!(!dir.join("capped_shallow.fa").exists());
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mask_tandem_high_error_drops_satellite_and_telomere_preserves_2_copy_repeat() {
+        let dir = tmpdir("clr_mask");
+        let sat177 = seq(177, 811).repeat(30);
+        let tel_f = b"TTTAGGG".repeat(200);
+        let tel_r = b"CCCTAAA".repeat(200);
+        let mut imp_hp = b"C".repeat(400);
+        for i in (5..400).step_by(8) {
+            imp_hp[i] = b'A';
+        }
+        let rep2k = seq(2_000, 812);
+        let org = [
+            seq(2_000, 813),
+            rep2k.clone(),
+            seq(2_000, 814),
+            rep2k,
+            seq(2_000, 815),
+        ]
+        .concat();
+
+        let src = dir.join("bait.fa");
+        let dst = dir.join("bait.masked.fa");
+        // Noisy satellite leaving scattered <=120 bp unmasked islands totaling >300 bp must still drop.
+        let mut noisy_sat = sat177.clone();
+        for (idx, off) in (100..2000).step_by(350).enumerate() {
+            let island = seq(120, 820 + idx as u64);
+            noisy_sat[off..off + 120].copy_from_slice(&island);
+        }
+        fasta(
+            &src,
+            &[
+                ("sat177".into(), sat177),
+                ("noisy_sat".into(), noisy_sat),
+                ("tel_f".into(), tel_f),
+                ("tel_r".into(), tel_r),
+                ("imp_hp".into(), imp_hp),
+                ("org_2copy".into(), org.clone()),
+            ],
+        );
+        let (masked_bases, any_kept) = mask_tandem_high_error_fasta(&src, &dst).unwrap();
+        assert!(any_kept);
+        assert!(masked_bases > 5_000);
+        let kept = read_seqs(&dst).unwrap();
+        assert_eq!(kept.len(), 1, "only genuine organelle read should remain");
+        assert_eq!(kept[0], org, "2-copy 2 kb repeat in genuine read must remain unmasked");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn high_error_defaults_to_five_recruit_rounds_while_ont_keeps_two() {
+        let o = options(&["--organelle", "both", "--out", "/tmp/x"]);
+        assert_eq!(o.recruit_rounds(false), 2);
+        assert_eq!(o.recruit_rounds(true), 5);
+        let o3 = options(&["--organelle", "both", "--out", "/tmp/x", "--recruit-rounds", "3"]);
+        assert_eq!(o3.recruit_rounds(false), 3);
+        assert_eq!(o3.recruit_rounds(true), 3);
+        let o0 = options(&["--organelle", "both", "--out", "/tmp/x", "--recruit-rounds", "0"]);
+        let dir = tmpdir("val0");
+        let f = dir.join("r.fa");
+        fs::write(&f, ">r\nACGT\n").unwrap();
+        assert!(validate(&[f], None, &o0).is_err());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn select_high_error_correct_ks_switches_at_150_mb_and_keeps_ont_empty() {
+        assert!(select_high_error_correct_ks(&[], 500_000_000).is_empty());
+        assert_eq!(
+            select_high_error_correct_ks(&HIGH_ERROR_CORRECT_K, 129_600_000),
+            vec![15, 25]
+        );
+        assert_eq!(
+            select_high_error_correct_ks(&HIGH_ERROR_CORRECT_K, 150_000_000),
+            vec![17, 25]
+        );
+        assert_eq!(
+            select_high_error_correct_ks(&HIGH_ERROR_CORRECT_K, 288_000_000),
+            vec![17, 25]
+        );
+    }
+
+    #[test]
+    fn effective_partial_max_bases_caps_high_error_later_rounds_only() {
+        assert_eq!(effective_partial_max_bases(400_000_000, 1_700_000, false), 400_000_000);
+        assert_eq!(effective_partial_max_bases(0, 230_000_000, false), 0);
+        assert_eq!(effective_partial_max_bases(400_000_000, 0, true), 400_000_000);
+        assert_eq!(effective_partial_max_bases(400_000_000, 230_000_000, true), 57_500_000);
+        assert_eq!(effective_partial_max_bases(20_000_000, 230_000_000, true), 20_000_000);
+    }
+
+    #[test]
+    fn high_error_partial_depth_rejects_low_share_chimeras_without_share_inflation() {
+        // 150x 12 kb organelle CLR + 15%-organelle chimeric nuclear reads (1.8 kb org + 10.2 kb nuc).
+        let g = seq(12_000, 911);
+        let nuc = seq(200_000, 912);
+        let mut rng = Rng(913);
+        let recruited: Vec<Vec<u8>> = (0..150)
+            .map(|_| noisy(&g, 0.13, &mut rng))
+            .collect();
+        let mut partial: Vec<Vec<u8>> = (0..10)
+            .map(|_| noisy(&g, 0.13, &mut rng))
+            .collect();
+        for i in 0..10 {
+            let mut ch = g[..1_800].to_vec();
+            ch.extend_from_slice(&nuc[i * 15_000..i * 15_000 + 10_200]);
+            partial.push(noisy(&ch, 0.13, &mut rng));
+        }
+        let partial_refs: Vec<&[u8]> = partial.iter().map(Vec::as_slice).collect();
+        let keep = at_target_depth_share(
+            &recruited,
+            &partial_refs,
+            true,
+            HIGH_ERROR_R2_PARTIAL_DEPTH_SHARE,
+            Some(HIGH_ERROR_R2_PARTIAL_MAX_P95_FOLD),
+        );
+        assert_eq!(keep[..10], vec![true; 10], "genuine organelle partials must survive");
+        assert!(keep[10..].iter().all(|&k| !k), "15%-organelle chimeras must be rejected: {keep:?}");
+    }
+
+    #[test]
+    fn read_depths_noisy_keeps_120x_clr_mt_uncapped_and_caps_1500x_pt() {
+        let dir = tmpdir("clr_120x_vs_1500x");
+        let g = seq(10_000, 921);
+        let circ = [g.as_slice(), &g[..2_000]].concat();
+        let mut rng = Rng(922);
+        // 120x noisy MT-like pool (including 25% nuclear-chimera partials) must stay <= 280x.
+        let mut mt_reads: Vec<(String, Vec<u8>)> = (0..600)
+            .map(|i| {
+                let st = (i * 16) % g.len();
+                (format!("m1/{i}/0_2000"), noisy(&circ[st..st + 2_000], 0.13, &mut rng))
+            })
+            .collect();
+        let nuc = seq(400_000, 923);
+        for i in 0..200 {
+            let mut ch = g[..400].to_vec();
+            ch.extend_from_slice(&nuc[i * 1_600..i * 1_600 + 1_600]);
+            mt_reads.push((format!("m1/c{i}/0_2000"), noisy(&ch, 0.13, &mut rng)));
+        }
+        let mt_path = dir.join("mt_120x.fa");
+        fasta(&mt_path, &mt_reads);
+        let (mt_out, mt_cap) = cap_depth(&[mt_path.clone()], &dir.join("mt_capped.fa"), 0, true).unwrap();
+        assert_eq!(mt_out, vec![mt_path], "120x CLR MT + chimeras must not be downsampled: {mt_cap}");
+        assert_eq!(mt_cap["kept_fraction"], json!(1.0));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn noisy_kmer_threshold_ignores_noise_reads_and_resists_high_copy_majority() {
+        let mut rng = Rng(931);
+        let org = seq(2_000, 932);
+        let rep = seq(2_000, 933);
+        let mut seqs: Vec<Vec<u8>> = Vec::new();
+        // ~33% 1x organelle (80 reads -> p95 ~25), ~67% high-copy repeat (200 reads -> p95 ~250), plus noise reads.
+        for _ in 0..80 {
+            seqs.push(noisy(&org, 0.12, &mut rng));
+        }
+        for _ in 0..200 {
+            seqs.push(noisy(&rep, 0.12, &mut rng));
+        }
+        for i in 0..40 {
+            seqs.push(seq(2_000, 10_000 + i));
+        }
+        let refs: Vec<&[u8]> = seqs.iter().map(Vec::as_slice).collect();
+        let mut counts: rustc_hash::FxHashMap<u64, u32> = Default::default();
+        for s in &refs {
+            for km in depth_kmers(s) {
+                *counts.entry(km).or_insert(0) += 1;
+            }
+        }
+        let thr = noisy_kmer_threshold(&refs, &counts);
+        assert!(
+            thr <= 8,
+            "q25(p95>=3) must stay low enough not to blind 1x organelle reads: thr={thr}"
+        );
+    }
+
+    #[test]
+    fn at_target_depth_share_drops_high_copy_repeats_and_keeps_1x_2x_ir() {
+        let mut rng = Rng(941);
+        let sc = seq(2_000, 942);
+        let ir = seq(2_000, 943);
+        let rep = seq(500, 944);
+        let rep10: Vec<u8> = rep.repeat(10);
+
+        // Case A (< 500 recruited reads): E6-3 must NOT enforce the upper p95 ceiling on small R1 sets.
+        let mut rec_small: Vec<Vec<u8>> = (0..120).map(|_| noisy(&sc, 0.12, &mut rng)).collect();
+        for _ in 0..80 {
+            rec_small.push(noisy(&ir, 0.12, &mut rng));
+        }
+        let mut part_small: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..60 {
+            part_small.push(noisy(&sc, 0.12, &mut rng));
+        }
+        for _ in 0..280 {
+            part_small.push(noisy(&ir, 0.12, &mut rng));
+        }
+        for _ in 0..120 {
+            part_small.push(noisy(&rep10, 0.12, &mut rng));
+        }
+        let part_small_refs: Vec<&[u8]> = part_small.iter().map(Vec::as_slice).collect();
+        let keep_small = at_target_depth_share(
+            &rec_small,
+            &part_small_refs,
+            true,
+            PARTIAL_DEPTH_SHARE,
+            Some(HIGH_ERROR_R1_PARTIAL_MAX_P95_FOLD),
+        );
+        assert!(
+            keep_small.iter().all(|&k| k),
+            "upper p95 ceiling must not fire when recruited_valid < 500: {keep_small:?}"
+        );
+
+        // Case B (>= 500 recruited reads): 1x SC and 2x IR partials survive <= 3.5x while >3.5x high-copy repeats drop.
+        let mut rec_big: Vec<Vec<u8>> = (0..350).map(|_| noisy(&sc, 0.12, &mut rng)).collect();
+        for _ in 0..200 {
+            rec_big.push(noisy(&ir, 0.12, &mut rng));
+        }
+        let mut part_big: Vec<Vec<u8>> = (0..40).map(|_| noisy(&sc, 0.12, &mut rng)).collect();
+        for _ in 0..560 {
+            part_big.push(noisy(&ir, 0.12, &mut rng));
+        }
+        for _ in 0..300 {
+            part_big.push(noisy(&rep10, 0.12, &mut rng));
+        }
+        let part_big_refs: Vec<&[u8]> = part_big.iter().map(Vec::as_slice).collect();
+        let keep_big = at_target_depth_share(
+            &rec_big,
+            &part_big_refs,
+            true,
+            HIGH_ERROR_R2_PARTIAL_DEPTH_SHARE,
+            Some(HIGH_ERROR_R2_PARTIAL_MAX_P95_FOLD),
+        );
+        assert!(
+            keep_big[..40].iter().all(|&k| k),
+            "1x SC partials (>=500 rec) must survive"
+        );
+        assert!(
+            keep_big[40..600].iter().all(|&k| k),
+            "2x IR partials (>=500 rec) must survive <= 3.5x ceiling"
+        );
+        assert!(
+            keep_big[600..].iter().all(|&k| !k),
+            "high-copy repeat partials (>=500 rec) must be dropped"
+        );
+    }
+
+    #[test]
+    fn cap_depth_high_error_preserves_unimodal_ir_ratio_and_strips_bimodal_repeat() {
+        let dir = tmpdir("clr_e5_cap");
+        let mut rng = Rng(951);
+        let sc = seq(2_000, 952);
+        let ir = seq(2_000, 953);
+
+        // Test 1: Unimodal 1x+2x IR above 280x -> uniform downsampling, dropped_high_copy=0, ~2:1 IR:SC kept.
+        let mut uni_reads: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..800 {
+            uni_reads.push((format!("sc/{i}/0_2000"), noisy(&sc, 0.12, &mut rng)));
+        }
+        for i in 0..1_600 {
+            uni_reads.push((format!("ir/{i}/0_2000"), noisy(&ir, 0.12, &mut rng)));
+        }
+        let uni_path = dir.join("uni_ir.fa");
+        fasta(&uni_path, &uni_reads);
+        let (uni_out, uni_cap) = cap_depth(&[uni_path], &dir.join("uni_capped.fa"), 0, true).unwrap();
+        assert_eq!(uni_cap["dropped_high_copy"], json!(0));
+        let (mut n_sc, mut n_ir) = (0usize, 0usize);
+        crate::recruit::for_each_rec(&uni_out[0], |rec| {
+            if rec.id.starts_with(b"sc/") {
+                n_sc += 1;
+            } else if rec.id.starts_with(b"ir/") {
+                n_ir += 1;
+            }
+        })
+        .unwrap();
+        let ratio = n_ir as f64 / n_sc.max(1) as f64;
+        assert!(
+            (1.6..=2.4).contains(&ratio),
+            "unimodal IR:SC ratio (~2.0) must be preserved uniformly: n_sc={n_sc}, n_ir={n_ir}, ratio={ratio:.2}"
+        );
+
+        // Test 2: Bimodal 10x repeat (67%) + 1x organelle (33% at <=280x) -> repeat stripped, 1x kept whole.
+        let rep = seq(2_000, 954);
+        let rep4 = [rep.as_slice(), rep.as_slice(), rep.as_slice(), rep.as_slice()].concat();
+        let mut bi_reads: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..160 {
+            bi_reads.push((format!("org/{i}/0_2000"), noisy(&sc, 0.12, &mut rng)));
+        }
+        for i in 0..320 {
+            bi_reads.push((format!("rep/{i}/0_8000"), noisy(&rep4, 0.12, &mut rng)));
+        }
+        let bi_path = dir.join("bi.fa");
+        fasta(&bi_path, &bi_reads);
+        let (bi_out, bi_cap) = cap_depth(&[bi_path], &dir.join("bi_capped.fa"), 0, true).unwrap();
+        assert!(
+            bi_cap["dropped_high_copy"].as_u64().unwrap() >= 300,
+            "bimodal 10x repeat cluster must be stripped: {bi_cap}"
+        );
+        assert_eq!(bi_cap["kept_fraction"], json!(1.0), "1x organelle reads must stay uncapped: {bi_cap}");
+        let (mut kept_org, mut kept_rep) = (0usize, 0usize);
+        crate::recruit::for_each_rec(&bi_out[0], |rec| {
+            if rec.id.starts_with(b"org/") {
+                kept_org += 1;
+            } else if rec.id.starts_with(b"rep/") {
+                kept_rep += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(kept_org, 160, "all 160 1x organelle reads must survive");
+        assert!(kept_rep <= 20, "high-copy repeat must be eliminated: kept_rep={kept_rep}");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mask_tandem_high_error_fasta_masks_high_copy_only_and_honors_guards() {
+        let dir = tmpdir("clr_e6_bait_mask");
+        let org = seq(12_000, 961);
+        let rep = seq(1_000, 962);
+
+        // Test 1: >= 10,000 solid 21-mers (~15x ref_depth -> ceil=200) + 280x high-copy 1 kb repeat.
+        let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..15 {
+            records.push((format!("org_{i}"), org.clone()));
+        }
+        // Chimeric MT+high-copy read (1000 bp unique >= 300 -> must survive with repeat N-masked)
+        let mut chimera_long = seq(1_000, 963);
+        chimera_long.extend_from_slice(&rep);
+        records.push(("chimera_long".into(), chimera_long));
+        // Short remnant (200 bp unique < 300 + 1000 bp repeat -> must be dropped after masking)
+        let mut chimera_short = seq(200, 964);
+        chimera_short.extend_from_slice(&rep);
+        records.push(("chimera_short".into(), chimera_short));
+        // High-copy repeat body (~260x > ceil=200, plus 250 copies of a distinct flank -> wait:
+        // keep 270 copies of `rep` so count > 200 without exceeding 50% of solid 21-mers!)
+        for i in 0..270 {
+            records.push((format!("rep_{i}"), rep.clone()));
+        }
+        let src = dir.join("bait.fa");
+        let dst = dir.join("bait.masked.fa");
+        fasta(&src, &records);
+        let (masked_bases, any_kept) = mask_tandem_high_error_fasta(&src, &dst).unwrap();
+        assert!(any_kept);
+        assert!(masked_bases > 250_000, "expected high-copy repeat bases masked, got {masked_bases}");
+        let mut out_seqs: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+        crate::recruit::for_each_rec(&dst, |rec| {
+            out_seqs.insert(String::from_utf8_lossy(&rec.id).into_owned(), rec.seq);
+        })
+        .unwrap();
+        assert!(out_seqs.contains_key("org_0"), "organelle reads <= ceil must survive");
+        assert!(!out_seqs["org_0"].contains(&b'N'), "organelle sequence must remain unmasked");
+        assert!(out_seqs.contains_key("chimera_long"), "chimera with >=300 bp unmasked flank must survive");
+        assert_eq!(out_seqs["chimera_long"][..900].iter().filter(|&&b| b == b'N').count(), 0);
+        assert!(out_seqs["chimera_long"][1_020..].iter().all(|&b| b == b'N'), "high-copy tail must be masked");
+        assert!(!out_seqs.contains_key("chimera_short"), "short <300 bp remnant after masking must drop");
+        assert!(!out_seqs.contains_key("rep_0"), "pure high-copy repeat reads must drop");
+
+        // Test 2: < 10,000 solid 21-mers guard must leave high-copy sequence unmasked.
+        let small_org = seq(4_000, 965);
+        let mut small_recs: Vec<(String, Vec<u8>)> = (0..15).map(|i| (format!("s_{i}"), small_org.clone())).collect();
+        for i in 0..270 {
+            small_recs.push((format!("sr_{i}"), rep.clone()));
+        }
+        let small_src = dir.join("small.fa");
+        let small_dst = dir.join("small.masked.fa");
+        fasta(&small_src, &small_recs);
+        let (small_masked, small_kept) = mask_tandem_high_error_fasta(&small_src, &small_dst).unwrap();
+        assert!(small_kept);
+        assert_eq!(small_masked, 0, "<10,000 solid 21-mer guard must skip Pass 2 masking");
+
+        // Test 3: Uniform high-depth (>=250x) single-copy organelle must stay unmasked (<= 3.5 * ref_depth).
+        let uni_org = seq(12_000, 966);
+        let uni_recs: Vec<(String, Vec<u8>)> = (0..250).map(|i| (format!("u_{i}"), uni_org.clone())).collect();
+        let uni_src = dir.join("uni.fa");
+        let uni_dst = dir.join("uni.masked.fa");
+        fasta(&uni_src, &uni_recs);
+        let (uni_masked, uni_kept) = mask_tandem_high_error_fasta(&uni_src, &uni_dst).unwrap();
+        assert!(uni_kept);
+        assert_eq!(uni_masked, 0, "uniform 250x organelle must remain unmasked");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn effective_recruit_max_bases_defaults_to_800m_for_high_error_and_respects_override() {
+        let def = options(&["--organelle", "both", "--out", "/tmp/x"]);
+        assert_eq!(def.effective_recruit_max_bases(false), 400_000_000);
+        assert_eq!(def.effective_recruit_max_bases(true), 800_000_000);
+
+        let custom = options(&["--organelle", "both", "--out", "/tmp/x", "--recruit-max-bases", "123456"]);
+        assert_eq!(custom.effective_recruit_max_bases(false), 123_456);
+        assert_eq!(custom.effective_recruit_max_bases(true), 123_456);
+
+        let uncapped = options(&["--organelle", "both", "--out", "/tmp/x", "--recruit-max-bases", "0"]);
+        assert_eq!(uncapped.effective_recruit_max_bases(false), 0);
+        assert_eq!(uncapped.effective_recruit_max_bases(true), 0);
     }
 }

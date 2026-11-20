@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use anyhow::{bail, Result};
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
 use crate::recruit::{peak_rss_mb, read_batches, Rec};
@@ -60,15 +60,34 @@ fn code(b: u8) -> Option<u64> {
 
 const BASES: [u8; 4] = *b"ACGT";
 
+/// Lookup table reversing and complementing four 2-bit bases in a byte.
+const RC_BYTE: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let b0 = ((b >> 6) & 3) ^ 3;
+        let b1 = ((b >> 4) & 3) ^ 3;
+        let b2 = ((b >> 2) & 3) ^ 3;
+        let b3 = (b & 3) ^ 3;
+        t[b] = ((b3 << 6) | (b2 << 4) | (b1 << 2) | b0) as u8;
+        b += 1;
+    }
+    t
+};
+
 /// Reverse complement of a 2-bit packed k-mer.
 #[inline]
-fn rc_kmer(mut v: u64, k: usize) -> u64 {
-    let mut r = 0u64;
-    for _ in 0..k {
-        r = (r << 2) | (3 - (v & 3));
-        v >>= 2;
+fn rc_kmer(v: u64, k: usize) -> u64 {
+    if k == 0 {
+        return 0;
     }
-    r
+    let n_bytes = (2 * k + 7) / 8;
+    let mut r = 0u64;
+    for i in 0..n_bytes {
+        let byte = ((v >> (8 * i)) & 0xff) as usize;
+        r |= (RC_BYTE[byte] as u64) << (56 - 8 * i);
+    }
+    r >> (64 - 2 * k)
 }
 
 #[inline]
@@ -156,7 +175,17 @@ pub(crate) fn valley_and_peak(counts: &FxHashMap<u64, u32>) -> (u32, u32) {
     for &c in counts.values() {
         hist[(c as usize).min(len - 1)] += 1;
     }
-    let low = valley(&hist);
+    valley_and_peak_hist(&hist)
+}
+
+/// Valley and solid peak directly from a k-mer count histogram (last bucket `hist[len - 1]` is
+/// the overflow bucket, excluded from peak evaluation).
+pub(crate) fn valley_and_peak_hist(hist: &[u64]) -> (u32, u32) {
+    let len = hist.len();
+    if len < 2 {
+        return (3, 0);
+    }
+    let low = valley(hist);
     // The peak is the count with the most k-mers within +-10% of it, not the tallest single bucket:
     // at ~1,877x the single-copy k-mers spread over hundreds of buckets, a few hundred each, while
     // the error tail of real short reads runs to counts of 4-40 at thousands a bucket, and a wiggle
@@ -165,11 +194,65 @@ pub(crate) fn valley_and_peak(counts: &FxHashMap<u64, u32>) -> (u32, u32) {
     for c in 0..len {
         below[c + 1] = below[c] + hist[c];
     }
-    let mass = |c: usize| {
+    if (low as usize) + 1 >= len {
+        return (low, 0);
+    }
+    let avg = |c: usize| -> f64 {
         let (lo, hi) = (c - c / 10, (c + c / 10).min(len - 2));
-        below[hi + 1] - below[lo]
+        (below[hi + 1] - below[lo]) as f64 / (hi - lo + 1) as f64
     };
-    let solid_peak = (low as usize..len - 1).max_by_key(|&c| (mass(c), hist[c])).unwrap_or(0) as u32;
+    let mass_norm = |c: usize| -> f64 { avg(c) * (0.2 * c as f64).max(1.0) };
+    // Bound how far `m_low` may advance down a decaying tail so it cannot discard most
+    // non-error k-mers and lock onto a minor high-copy repeat bump or noisy tail wiggle.
+    let rem_low = below[len - 1] - below[low as usize];
+    let max_m_low = (low as usize).saturating_mul(4).min(len - 2);
+    let mut m_low = low as usize;
+    while m_low + 1 < max_m_low
+        && hist[m_low] > 0
+        && avg(m_low + 1) <= avg(m_low)
+        && (below[len - 1] - below[m_low + 1]).saturating_mul(5) >= rem_low
+    {
+        m_low += 1;
+    }
+    let peak_cand = ((m_low + 1)..(len - 1)).max_by(|&a, &b| {
+        mass_norm(a)
+            .total_cmp(&mass_norm(b))
+            .then_with(|| hist[a].cmp(&hist[b]))
+    });
+    if let Some(pc) = peak_cand {
+        if avg(pc) > avg(m_low) * 1.05
+            && mass_norm(pc) > mass_norm(low as usize)
+            && mass_norm(pc) > mass_norm(m_low)
+        {
+            return (m_low as u32, pc as u32);
+        }
+    }
+    let solid_peak = (low as usize..len - 1)
+        .max_by(|&a, &b| {
+            mass_norm(a)
+                .total_cmp(&mass_norm(b))
+                .then_with(|| hist[a].cmp(&hist[b]))
+        })
+        .unwrap_or(0) as u32;
+    // Monotone-decay knee fallback: when `low >= 20` and the histogram only shows a minor wiggle
+    // near `low` (`solid_peak <= low + max(low/4, 4)`), find the slope knee where 3-bin smoothed
+    // mass stops decaying faster than 8% per step.
+    if low >= 20 && solid_peak <= low + (low / 4).max(4) {
+        let s = |x: usize| -> u128 { (hist[x - 1] + hist[x] + hist[x + 1]) as u128 };
+        let end = (low as usize).saturating_sub(1).min(len.saturating_sub(2));
+        if let Some(knee) = (6..end).find(|&c| {
+            hist[c] > 0 && s(c) * 100 >= s(c - 1) * 92 && s(c + 1) * 100 >= s(c) * 92
+        }) {
+            let knee_peak = (knee..len - 1)
+                .max_by(|&a, &b| {
+                    mass_norm(a)
+                        .total_cmp(&mass_norm(b))
+                        .then_with(|| hist[a].cmp(&hist[b]))
+                })
+                .unwrap_or(0) as u32;
+            return (knee as u32, knee_peak);
+        }
+    }
     (low, solid_peak)
 }
 
@@ -213,9 +296,7 @@ fn trusted(counts: &FxHashMap<u64, u32>, v: u64, k: usize, min: u32, relative: f
 /// bases (one per step) of up to `max_paths` paths.
 #[allow(clippy::too_many_arguments)]
 fn bridges(
-    counts: &FxHashMap<u64, u32>,
-    min: u32,
-    relative: f64,
+    solid: &FxHashSet<u64>,
     k: usize,
     from: u64,
     to: u64,
@@ -223,12 +304,14 @@ fn bridges(
     hi: usize,
     read_gap: &[u8],
     max_steps: usize,
+    visited: &mut FxHashMap<(u64, u16), u8>,
 ) -> Vec<Vec<u8>> {
     let mask = if k == 32 {
         u64::MAX
     } else {
         (1u64 << (2 * k)) - 1
     };
+    visited.clear();
     let mut out = Vec::new();
     let mut steps = 0usize;
     // stack of (k-mer, depth, next successor index to try); path holds spelled bases
@@ -246,18 +329,29 @@ fn bridges(
         let want = read_gap.get(depth).and_then(|&b| code(b)).unwrap_or(0);
         let c = (want + tried as u64) % 4;
         let next = ((v << 2) | c) & mask;
-        if !trusted(counts, next, k, min, relative) {
+        if !solid.contains(&canon(next, k)) {
             continue;
         }
         steps += 1;
         if steps > max_steps || out.len() >= 8 {
             break;
         }
-        path.push(BASES[c as usize]);
         if next == to && depth + 1 >= lo {
+            path.push(BASES[c as usize]);
             out.push(path.clone());
+            path.pop();
         }
-        stack.push((next, depth + 1, 0));
+        // Allow up to 2 visits per (k-mer, depth) state to preserve bubbles while bounding repeat/homopolymer blowup.
+        if depth + 1 < hi {
+            let depth_key = u16::try_from(depth + 1).unwrap_or(u16::MAX);
+            let visits = visited.entry((next, depth_key)).or_insert(0);
+            if *visits >= 2 {
+                continue;
+            }
+            *visits += 1;
+            path.push(BASES[c as usize]);
+            stack.push((next, depth + 1, 0));
+        }
     }
     out
 }
@@ -301,11 +395,11 @@ impl std::ops::AddAssign for ReadStats {
 /// Correct one read; `None` when it has no solid anchor at all.
 fn correct_read(
     seq: &[u8],
-    counts: &FxHashMap<u64, u32>,
+    solid_set: &FxHashSet<u64>,
+    weak_set: &FxHashSet<u64>,
     min_count: u32,
     p: &CorrectParams,
 ) -> (Option<Vec<u8>>, ReadStats) {
-    let is_solid = |v: u64| trusted(counts, v, p.k, min_count, p.relative);
     // a true k-mer can fall below the solid threshold by chance; a path may pass weak ones
     let weak = (min_count / 3).max(2);
     let k = p.k;
@@ -317,7 +411,7 @@ fn correct_read(
     // maximal runs of consecutive solid k-mers: (first index, last index) into `km`
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for (i, &(pos, v)) in km.iter().enumerate() {
-        if !is_solid(v) {
+        if !solid_set.contains(&canon(v, k)) {
             continue;
         }
         match runs.last_mut() {
@@ -339,6 +433,8 @@ fn correct_read(
     // first anchor in full
     out.extend_from_slice(&seq[first_pos..km[runs[0].1].0 + k]);
     st.anchored_bases += (km[runs[0].1].0 + k - first_pos) as u64;
+    let mut visited: FxHashMap<(u64, u16), u8> = FxHashMap::default();
+    let mut floor_idx = runs[0].0;
     for w in runs.windows(2) {
         let (a, b) = (w[0], w[1]);
         let (apos, _) = km[a.1];
@@ -361,11 +457,12 @@ fn correct_read(
             (3, 3, weak),
         ];
         for (sa, sb, min) in attempts {
-            let (sa, sb) = (sa.min(a.1 - a.0), sb.min(b.1 - b.0));
+            let (sa, sb) = (sa.min(a.1.saturating_sub(floor_idx)), sb.min(b.1 - b.0));
             if tried.contains(&(sa, sb, min)) {
                 continue;
             }
             tried.push((sa, sb, min));
+            let active_set = if min == min_count { solid_set } else { weak_set };
             let (ia, ib) = (a.1 - sa, b.0 + sb);
             let (pa, va) = km[ia];
             let (pb, vb) = km[ib];
@@ -377,9 +474,7 @@ fn correct_read(
             // short gaps: a few clustered indels shift the length by more than a fraction
             let slack = ((dist as f64 * p.length_tolerance).ceil() as usize).max(8);
             let cands = bridges(
-                counts,
-                min,
-                p.relative,
+                active_set,
                 k,
                 va,
                 vb,
@@ -387,18 +482,19 @@ fn correct_read(
                 dist + slack,
                 gap,
                 p.max_steps,
+                &mut visited,
             );
             if let Some(best) = cands.into_iter().min_by_key(|c| edit_distance(c, gap)) {
                 bridged = Some((ia, ib, best));
                 break;
             }
         }
-        match bridged {
+        match &bridged {
             Some((ia, ib, best)) => {
                 // drop the part of anchor A after k-mer `ia`, already written
-                out.truncate(out.len() - (apos - km[ia].0));
-                out.extend_from_slice(&best);
-                out.extend_from_slice(&seq[km[ib].0 + k..bend + k]);
+                out.truncate(out.len() - (apos - km[*ia].0));
+                out.extend_from_slice(best);
+                out.extend_from_slice(&seq[km[*ib].0 + k..bend + k]);
                 st.gaps_bridged += 1;
             }
             None => {
@@ -406,7 +502,8 @@ fn correct_read(
                 out.extend_from_slice(&seq[bpos + k..bend + k]);
             }
         }
-        st.anchored_bases += (bend + k - bpos) as u64;
+        floor_idx = if let Some((_, ib, _)) = bridged { ib } else { b.0 };
+        st.anchored_bases += (bend + k).saturating_sub(bpos.max(apos + k)) as u64;
     }
     if p.keep_ends {
         out.extend_from_slice(&seq[last_end..]);
@@ -494,11 +591,38 @@ fn round(
     let min_count = p
         .min_count
         .unwrap_or_else(|| low.max((p.peak_fraction * solid_peak as f64) as u32));
+    let weak = (min_count / 3).max(2);
     let distinct = counts.len();
     let solid_kmers = counts.values().filter(|&&c| c >= min_count).count();
+    let entries: Vec<(u64, bool, bool)> = counts
+        .par_iter()
+        .filter(|&(_, &c)| c >= weak.min(min_count))
+        .filter_map(|(&v, &c)| {
+            let is_weak = c >= weak && trusted(&counts, v, k, weak, p.relative);
+            let is_solid = if weak <= min_count {
+                is_weak && c >= min_count
+            } else {
+                c >= min_count && trusted(&counts, v, k, min_count, p.relative)
+            };
+            (is_solid || is_weak).then_some((v, is_solid, is_weak))
+        })
+        .collect();
+    drop(counts);
+    let mut solid_set = FxHashSet::default();
+    let mut weak_set = FxHashSet::default();
+    solid_set.reserve(entries.len());
+    weak_set.reserve(entries.len());
+    for (v, is_solid, is_weak) in entries {
+        if is_solid {
+            solid_set.insert(v);
+        }
+        if is_weak {
+            weak_set.insert(v);
+        }
+    }
     let results: Vec<(Option<Vec<u8>>, ReadStats)> = reads
         .par_iter()
-        .map(|r| correct_read(&r.seq, &counts, min_count, p))
+        .map(|r| correct_read(&r.seq, &solid_set, &weak_set, min_count, p))
         .collect();
     let mut stats = ReadStats::default();
     let reads_in = reads.len() as u64;
@@ -697,6 +821,15 @@ mod tests {
         crate::evidence::revcomp(s)
     }
 
+    fn naive_rc_kmer(mut v: u64, k: usize) -> u64 {
+        let mut r = 0u64;
+        for _ in 0..k {
+            r = (r << 2) | (3 - (v & 3));
+            v >>= 2;
+        }
+        r
+    }
+
     #[test]
     fn rc_and_canonical_kmers_agree_with_sequence() {
         let s = b"ACGTTGCAAGGCTTAGC";
@@ -705,6 +838,234 @@ mod tests {
         let (_, r) = forward_kmers(&revcomp(s), k)[0];
         assert_eq!(rc_kmer(f, k), r);
         assert_eq!(canon(f, k), canon(r, k));
+        let long = seq(200, 12345);
+        for k_len in 1..=32 {
+            for &(_, v) in forward_kmers(&long, k_len).iter().take(20) {
+                assert_eq!(rc_kmer(v, k_len), naive_rc_kmer(v, k_len), "k={k_len}");
+            }
+        }
+    }
+
+    #[test]
+    fn trusted_is_strand_invariant_for_canonical_counts() {
+        let g = seq(400, 77);
+        let k = 15usize;
+        let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
+        for (i, (_, v)) in forward_kmers(&g, k).into_iter().enumerate() {
+            let c = canon(v, k);
+            let cnt = 20 + ((i * 73) % 80) as u32;
+            counts.insert(c, cnt);
+            // add an occasional sibling k-mer
+            let sib = canon(v ^ 1, k);
+            counts.entry(sib).or_insert(((i * 19) % 120) as u32);
+        }
+        for &(_, v) in &forward_kmers(&g, k) {
+            let c = canon(v, k);
+            for rel in [0.0, 0.25, 0.5] {
+                for min in [10, 50] {
+                    assert_eq!(
+                        trusted(&counts, v, k, min, rel),
+                        trusted(&counts, c, k, min, rel),
+                        "rel={rel} min={min}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn valley_and_peak_does_not_lock_onto_step_jumps_on_monotone_decay() {
+        let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
+        let mut key = 0u64;
+        for c in 2..=150u32 {
+            let n = (200_000.0 / (c as f64).powf(1.3)).round() as u32;
+            for _ in 0..n.max(5) {
+                counts.insert(key, c);
+                key += 1;
+            }
+        }
+        let (low, peak) = valley_and_peak(&counts);
+        assert!(low <= 10, "low={low} should not advance onto a step-jump trap");
+        assert!(
+            ![29, 30, 39, 40, 69, 70, 89, 90].contains(&peak),
+            "peak={peak} locked onto a c/10 integer step jump"
+        );
+    }
+
+    #[test]
+    fn valley_and_peak_does_not_chase_tiny_high_copy_repeat_bump_after_tail() {
+        let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
+        let mut key = 0u64;
+        // Steep tail with local min at c=67, decaying past c=160, followed by a tiny 1%-mass bump at c=220.
+        for c in 2..=165u32 {
+            let n = if c == 67 {
+                1_500
+            } else if c == 68 {
+                1_550
+            } else {
+                (16_000_000.0 / (c as f64).powf(2.2)).round().max(110.0) as u32
+            };
+            for _ in 0..n {
+                counts.insert(key, c);
+                key += 1;
+            }
+        }
+        for c in 166..=260u32 {
+            let dist = (c as i32 - 220).abs() as f64;
+            let n = (130.0 - 0.8 * dist).max(30.0).round() as u32;
+            for _ in 0..n {
+                counts.insert(key, c);
+                key += 1;
+            }
+        }
+        let (low, peak) = valley_and_peak(&counts);
+        assert!(low <= 80, "low={low} slid past true signal onto repeat bump");
+        assert!(peak < 150, "peak={peak} locked onto tiny high-copy repeat bump");
+    }
+
+    #[test]
+    fn valley_and_peak_rejects_flat_tail_wiggle_noise() {
+        let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
+        let mut key = 0u64;
+        for c in 2..=520u32 {
+            let mut n = (40_000_000.0 / (c as f64).powf(2.3)).round().max(15.0) as u32;
+            if c == 88 {
+                n = 3_400;
+            } else if c == 89 {
+                n = 3_450;
+            } else if c == 484 {
+                n += 2;
+            }
+            for _ in 0..n {
+                counts.insert(key, c);
+                key += 1;
+            }
+        }
+        let (low, peak) = valley_and_peak(&counts);
+        assert!(low <= 100, "low={low} slid onto flat tail wiggle");
+        assert!(peak <= 100, "peak={peak} locked onto flat tail wiggle");
+    }
+
+    #[test]
+    fn valley_and_peak_skips_noisy_error_slope_to_find_true_clr_peak() {
+        let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
+        let mut key = 0u64;
+        // Decaying noisy error tail up to c=90 with a local wiggle at c=60.
+        for c in 2..=90u32 {
+            let n = if c == 61 {
+                1_600
+            } else {
+                (180_000 / (c * c / 4 + 1)).max(40)
+            };
+            for _ in 0..n {
+                counts.insert(key, c);
+                key += 1;
+            }
+        }
+        // True organelle peak around c=260.
+        for i in 0..35_000u32 {
+            counts.insert(key, 235 + (i * 7919) % 51);
+            key += 1;
+        }
+        let (low, peak) = valley_and_peak(&counts);
+        assert!(low > 60 && low < 235, "low={low} should clear error wiggle");
+        assert!((235..=285).contains(&peak), "peak={peak} should hit true CLR peak");
+    }
+
+    #[test]
+    fn valley_and_peak_monotone_decay_knee_triggers_and_preserves_guards() {
+        // Case 1: Steep error slope (c=2..=15) -> gentle plateau/shoulder (c=16..=68) -> noise valley
+        // at low=60 where solid_peak <= low + max(low/4, 4); must fall back to the decay knee (~16-25).
+        let mut hist = vec![0u64; 80];
+        for c in 2..=70usize {
+            hist[c] = if c <= 14 {
+                (1_500_000.0 / (c as f64).powf(2.6)).round() as u64
+            } else {
+                (2_800.0 * 0.985_f64.powi(c as i32 - 14)).round() as u64
+            };
+        }
+        hist[60] = 1_100;
+        hist[61] = 1_120;
+        let (low_k, peak_k) = valley_and_peak_hist(&hist);
+        assert!(
+            (13..=25).contains(&low_k),
+            "knee fallback should cut error slope around c=13..25 instead of low=60: low={low_k}, peak={peak_k}"
+        );
+        assert!(peak_k >= low_k, "knee_peak={peak_k} must be >= low={low_k}");
+
+        // Case 2: low < 20 guard must NOT trigger knee fallback.
+        let mut hist_lo = vec![0u64; 40];
+        for c in 2..=30usize {
+            hist_lo[c] = (50_000.0 * 0.96_f64.powi(c as i32)).round() as u64;
+        }
+        hist_lo[12] = hist_lo[13].saturating_sub(50);
+        let (low_12, _) = valley_and_peak_hist(&hist_lo);
+        assert_eq!(low_12, 12, "low < 20 must not trigger knee fallback");
+
+        // Case 3: True valley followed by a higher prominent peak (solid_peak > low + max(low/4, 4))
+        // must keep low and peak unchanged.
+        let mut hist_pk = vec![0u64; 140];
+        for c in 2..=120usize {
+            hist_pk[c] = if c < 25 {
+                (10_000.0 / (c as f64).powf(1.5)).round() as u64
+            } else {
+                150 + ((c - 25) * 4) as u64
+            };
+        }
+        hist_pk[25] = 70;
+        for c in 80..=110usize {
+            hist_pk[c] = 1_500;
+        }
+        let (low_pk, peak_pk) = valley_and_peak_hist(&hist_pk);
+        assert_eq!(low_pk, 25, "true valley with distinct high peak must remain unchanged");
+        assert!((80..=110).contains(&peak_pk), "true prominent peak={peak_pk} must remain unchanged");
+    }
+
+    #[test]
+    fn correct_read_pullback_respects_prior_bridge_and_caps_anchored_bases() {
+        let truth = seq(120, 999);
+        let k = 15usize;
+        let flip = |b: u8| if b == b'A' { b'C' } else { b'A' };
+        let mut solid_set = FxHashSet::default();
+        for (_, v) in forward_kmers(&truth, k) {
+            solid_set.insert(canon(v, k));
+        }
+        let mut read = truth.clone();
+        read[30] = flip(read[30]);
+        read[42] = flip(read[42]);
+        read[59] = flip(read[59]);
+        read[70] = flip(read[70]);
+        let rkm = forward_kmers(&read, k);
+        for &(pos, v) in &rkm {
+            if (40..=42).contains(&pos) || (45..=48).contains(&pos) {
+                solid_set.insert(canon(v, k));
+            }
+        }
+        let weak_set = solid_set.clone();
+        let p = CorrectParams {
+            k,
+            min_count: Some(10),
+            length_tolerance: 0.25,
+            max_gap: 100,
+            max_steps: 5000,
+            keep_ends: false,
+            relative: 0.0,
+            peak_fraction: 0.3,
+        };
+        let (out, st) = correct_read(&read, &solid_set, &weak_set, 10, &p);
+        assert_eq!(out.unwrap(), truth);
+        assert_eq!(st.gaps_bridged, 2);
+        assert!(st.anchored_bases <= st.bases_in, "{} <= {}", st.anchored_bases, st.bases_in);
+
+        let mut clean_solid = FxHashSet::default();
+        for (_, v) in forward_kmers(&truth, k) {
+            clean_solid.insert(canon(v, k));
+        }
+        let (_, missing_v) = forward_kmers(&truth, k)[50];
+        clean_solid.remove(&canon(missing_v, k));
+        let (out2, st2) = correct_read(&truth, &clean_solid, &clean_solid, 10, &p);
+        assert_eq!(out2.unwrap(), truth);
+        assert!(st2.anchored_bases <= st2.bases_in, "{} <= {}", st2.anchored_bases, st2.bases_in);
     }
 
     /// Deep short reads: 50,000 single-copy k-mers at 1,700-2,050x, 20,000 plastid ones at
