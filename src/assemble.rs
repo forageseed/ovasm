@@ -1143,6 +1143,18 @@ const VARIANT_LOOP_UNITIGS: usize = 8;
 /// nuclear flank of a NUMT (see `clean`).
 pub const NUMT_BRANCH_FOLD: f64 = 1.5;
 
+/// The longest a NUMT's nuclear flank can be as a dead end, in mean read lengths of the reads
+/// assembled: the flank holds what reads of the nuclear copy reach beyond the stretch it shares
+/// with the organelle, a read's length from where they start in it, and one more where a later
+/// recruitment round took reads that overlap those. A longer dead end at that depth is the
+/// organelle's own sequence where its depth falls below the nuclear share, as in a hybrid whose
+/// nuclear depth is several haplotypes': Musa (DToL HiFi, recruited reads 14.1 kb on average,
+/// nucleus 46x by read medians against 24x by k-mers, mitochondrion 116x) lost 3.5 Mb of
+/// mitochondrion as numt_branch dead ends of 33-532 kb, every one 100 % identical to its
+/// reference (OZ185503) over its whole length, at depths 30-50 against a removal depth of 59;
+/// its real NUMT flanks were 4-29 kb at depths 11-16.
+pub const NUMT_BRANCH_MAX_READS: f64 = 2.0;
+
 /// The first `want` bases (or all) of an oriented unitig, spelled from its k-mers.
 fn unitig_prefix(t: &Unitig, kmers: &[&[u8]], k: usize, forward: bool, want: usize) -> Vec<u8> {
     let n = t.nodes.len();
@@ -1211,7 +1223,7 @@ fn shared_share(a: &[u8], b: &[u8]) -> f64 {
 /// that is the organelle's into the nuclear flank beside it, at the nuclear depth. Given the
 /// nuclear share of the organelle's depth (`numt_depth`, that share of the node depth times
 /// `NUMT_BRANCH_FOLD`), a dead-end branch off a junction where a deeper way goes on, no deeper
-/// than that, goes whatever its length. The Medicago truncatula A17 mitochondrion (623x, nucleus
+/// than that and no longer than `NUMT_BRANCH_MAX_READS` mean read lengths (`numt_max_len`), goes. The Medicago truncatula A17 mitochondrion (623x, nucleus
 /// 84x: 13.5%) kept a 4,732 bp dead end at 12% of its depth off a junction whose other way had
 /// 166 reads against its 19; its reads run from the mitochondrion into sequence like neither its
 /// reference (NC_029641) nor its plastid, uneven and 2-5 times the mitochondrion's depth along
@@ -1230,6 +1242,7 @@ fn clean(
     audit: &mut Vec<CleanEvent>,
     keep_short_isolated: bool,
     numt_depth: Option<f64>,
+    numt_max_len: Option<usize>,
     deep_bubble_fraction: Option<f64>,
 ) -> usize {
     let n = unitigs.len();
@@ -1340,6 +1353,7 @@ fn clean(
                     why[u] = "tip";
                     stats.tips_removed += 1;
                 } else if numt_depth.is_some_and(|d| dp[u] <= d)
+                    && numt_max_len.is_none_or(|m| len[u] <= m)
                     && !strongest_at[u]
                     && !unitigs[u].circular
                     && out.values().any(|s| s.len() > 1 && s.iter().any(|&(v, _)| v == u))
@@ -2464,6 +2478,7 @@ fn run_backbone_layout_guard(
                 &mut audit,
                 deferring,
                 p.nuclear_share.map(|s| NUMT_BRANCH_FOLD * s * node_depth),
+                (reads > 0).then(|| (NUMT_BRANCH_MAX_READS * bases as f64 / reads as f64) as usize),
                 deep_bubble_fraction,
             );
             cleaning.rounds += 1;
@@ -3193,6 +3208,30 @@ mod tests {
     }
 
     #[test]
+    fn a_dead_end_longer_than_two_reads_stays_at_numt_depth() {
+        // The same 20 kb circle at 60x and, off it, 12 kb of other sequence at ~8x tiled by 3 kb
+        // reads: a NUMT's nuclear flank reaches about a read beyond the shared stretch, so a dead
+        // end of four read lengths is the organelle's own (Musa: 33-532 kb dead ends at 30-50
+        // against a removal depth of 59). With A17's nuclear share it stays.
+        let g = seq(20_000, 41);
+        let other = seq(14_000, 43);
+        let mut reads = tile(&g, 3000, 50);
+        let arm = [&g[8_000..9_500], &other[..12_000]].concat();
+        reads.extend((0..=arm.len() - 3000).step_by(375).map(|st| arm[st..st + 3000].to_vec()));
+        let dir = tmpdir("numt-branch-long");
+        let input = fastq(&dir, &reads);
+        let r = run(
+            vec![input],
+            AssembleParams { nuclear_share: Some(84.0 / 623.0), ..params() },
+            &dir.join("long.gfa"),
+            &dir.join("long.json"),
+        )
+        .unwrap();
+        assert_eq!(r.cleaning.numt_branches_removed, 0);
+        assert!(r.unitigs > 1, "the long dead end stays");
+    }
+
+    #[test]
     fn a_dead_end_branch_as_shallow_as_a_numt_goes_with_the_nuclear_share() {
         // A 20 kb circle at 60x and eight reads of a NUMT: 1.5 kb of the circle and then 1.5-2.2
         // kb of nuclear sequence, a dead end of ~1.8 kb at ~8x off the circle, past the length a
@@ -3320,7 +3359,7 @@ mod tests {
             let mut stats = CleanStats::default();
             let mut audit = Vec::new();
             clean(&unitigs, &links, &count, 3, 1000.0, &kmers, &mut alive,
-                  &mut stats, &mut audit, false, None, threshold);
+                  &mut stats, &mut audit, false, None, None, threshold);
             (alive[1], stats.bubbles_popped, stats.experimental_protected_bubble_proposals)
         };
         let baseline = run(None);
