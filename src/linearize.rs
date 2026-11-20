@@ -974,6 +974,7 @@ fn search_phased_indexed_bounded(
         topology_neutral: bool,
         optimize: bool,
         reach: Option<&'a (FxHashMap<Oriented, usize>, Vec<Vec<bool>>)>,
+        sink_self_loop: Vec<bool>,
     }
     struct State {
         used: Vec<bool>,
@@ -1074,8 +1075,10 @@ fn search_phased_indexed_bounded(
         let open_to = |o: Oriented| {
             c.out_of.get(&o).is_some_and(|v| {
                 v.iter().any(|&i| {
-                    let a = c.br[i].walk.last().unwrap().0;
-                    if s.used[a] || c.optional[a] || c.br[i].topological {
+                    let dest = *c.br[i].walk.last().unwrap();
+                    let a = dest.0;
+                    let dest_idx = a * 2 + usize::from(dest.1);
+                    if s.used[a] || c.optional[a] || c.br[i].topological || c.sink_self_loop[dest_idx] {
                         return false;
                     }
                     if c.phases.active_nodes == 0 {
@@ -1263,6 +1266,30 @@ fn search_phased_indexed_bounded(
     }
 
     let reach = optimize.then(|| component_reachability(anchors, br, out_of)).flatten();
+    let mut strong_self = vec![false; n_seg * 2];
+    for b in br {
+        if !b.topological && !b.weak {
+            let st = b.walk[0];
+            let en = *b.walk.last().unwrap();
+            if st == en && (phases.active_nodes == 0 || phases.allows_walk(&b.walk[..b.walk.len() - 1], true)) {
+                strong_self[st.0 * 2 + usize::from(st.1)] = true;
+            }
+        }
+    }
+    let mut sink_self_loop = vec![false; n_seg * 2];
+    for &a in anchors {
+        for dir in [false, true] {
+            let o = (a, dir);
+            let idx = a * 2 + usize::from(dir);
+            if strong_self[idx]
+                && !out_of.get(&o).is_some_and(|v| {
+                    v.iter().any(|&bi| !br[bi].topological && br[bi].walk.last().unwrap().0 != a)
+                })
+            {
+                sink_self_loop[idx] = true;
+            }
+        }
+    }
     let ctx = Ctx {
         phases,
         out_of,
@@ -1276,6 +1303,7 @@ fn search_phased_indexed_bounded(
         topology_neutral: thread_ends.is_some(),
         optimize,
         reach: reach.as_ref(),
+        sink_self_loop,
     };
     let mut st = State {
         used: vec![false; n_seg],
@@ -1329,13 +1357,14 @@ const TAIL_MAX_FRACTION: f64 = 0.1;
 ///
 /// Returns the circle, the tail and the index of the bridge left out.
 fn cut_tail(g: &Graph, br: &[Bridge], f: &Found) -> Option<(Found, Found, usize)> {
-    cut_tail_phased(g, br, f, &crate::phase::Constraints::default())
+    cut_tail_phased(g, br, f, 2, &crate::phase::Constraints::default())
 }
 
 fn cut_tail_phased(
     g: &Graph,
     br: &[Bridge],
     f: &Found,
+    min_reads: u64,
     phases: &crate::phase::Constraints,
 ) -> Option<(Found, Found, usize)> {
     if f.circular || f.bridges.is_empty() {
@@ -1350,7 +1379,7 @@ fn cut_tail_phased(
         (0..br.len())
             .filter(|&i| {
                 let b = &br[i];
-                !b.weak && !b.topological && b.walk[0] == from && *b.walk.last().unwrap() == to
+                !b.weak && !b.topological && b.reads >= min_reads && b.walk[0] == from && *b.walk.last().unwrap() == to
             })
             .max_by_key(|&i| br[i].reads)
     };
@@ -2289,8 +2318,13 @@ pub(crate) fn lay_read_copies(
 /// read-supported covers compete by score across molecule counts.
 fn cover_order(a: &CoverReport, b: &CoverReport) -> Ordering {
     if let (Some(x),Some(y))=(&a.read_support,&b.read_support) {
+        let linear_bases = |c: &CoverReport| -> usize {
+            c.molecules.iter().filter(|m| !m.circular).map(|m| m.length).sum()
+        };
         return x.order(y).then(a.copy_deviation.cmp(&b.copy_deviation))
-            // Representation-only tiebreak, never a biological evidence advantage.
+            // Representation-only tiebreak: when read evidence and copy fit tie identically,
+            // leave fewer bases in linear molecules before molecule count.
+            .then_with(|| linear_bases(a).cmp(&linear_bases(b)))
             .then(a.molecules.len().cmp(&b.molecules.len()));
     }
     a.linear()
@@ -2689,11 +2723,55 @@ fn run_inner(
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    let repeat: Vec<bool> = g
+    let mut repeat: Vec<bool> = g
         .names
         .iter()
         .map(|n| repeat_names.contains(n.as_str()))
         .collect();
+    // Dead-end repeats with no through-paths in the GFA never bridge anchors; demoting them
+    // keeps their read-linked anchors connected in one component instead of isolated fragments.
+    {
+        let n_seg = g.names.len();
+        let seg_idx: FxHashMap<&str, usize> = g.names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+        let mut has_in = vec![[false; 2]; n_seg];
+        let mut has_out = vec![[false; 2]; n_seg];
+        for &(x, y) in &g.links {
+            has_out[x.0][usize::from(x.1)] = true;
+            has_in[y.0][usize::from(y.1)] = true;
+            has_out[y.0][usize::from(!y.1)] = true;
+            has_in[x.0][usize::from(!x.1)] = true;
+        }
+        let mut linked_anchors: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_seg];
+        for lk in report["links"].as_array().into_iter().flatten() {
+            let reads = lk["reads"].as_u64().unwrap_or(0);
+            if reads < p.min_reads {
+                continue;
+            }
+            let (Some(a_str), Some(b_str)) = (lk["from"].as_str(), lk["to"].as_str()) else { continue };
+            let (Some(&a), Some(&b)) = (
+                seg_idx.get(a_str.trim_end_matches(&['+', '-'][..])),
+                seg_idx.get(b_str.trim_end_matches(&['+', '-'][..])),
+            ) else { continue };
+            if a == b {
+                continue;
+            }
+            if repeat[a] && !repeat[b] {
+                linked_anchors[a].insert(b);
+            }
+            if repeat[b] && !repeat[a] {
+                linked_anchors[b].insert(a);
+            }
+        }
+        for r in 0..n_seg {
+            if repeat[r]
+                && !(has_in[r][0] && has_out[r][0])
+                && !(has_in[r][1] && has_out[r][1])
+                && linked_anchors[r].len() >= 2
+            {
+                repeat[r] = false;
+            }
+        }
+    }
     let anchors: Vec<usize> = (0..g.names.len()).filter(|&s| !repeat[s]).collect();
     let read_model=crate::read_model::ReadModel::load(&g,&report,&repeat,p.min_reads)?;
     if g.names.is_empty() {
@@ -2932,7 +3010,13 @@ fn run_inner(
         // Explicit caller limits remain authoritative, and omitted larger
         // sizes still prohibit a decisive claim. No support threshold changes.
         let envelope = if p.max_molecules == 0 {
-            if read_model.is_some() && comp.len() <= 12 {comp.len()} else {4.max(rep.min_molecules)}
+            if read_model.is_some() && comp.len() <= 12 {
+                comp.len()
+            } else if read_model.is_some() && comp.len() <= 20 {
+                6.max(rep.min_molecules).min(comp.len())
+            } else {
+                4.max(rep.min_molecules)
+            }
         } else {
             p.max_molecules
         };
@@ -2951,9 +3035,16 @@ fn run_inner(
         } else { 1 };
         let mut retries = 0;
         while m <= last {
-            let (mut found, mut truncated, mut terminal_truncated) = search_phased_indexed(
-                g.names.len(), &comp, &optional, &br, m, p.max_steps, &phases, &search_out_of, thread_ends.as_ref(),
-            );
+            let (mut found, mut truncated, mut terminal_truncated) = if p.max_molecules == 0 && comp.len() > 12 && m > 4 {
+                search_phased_indexed_bounded(
+                    g.names.len(), &comp, &optional, &br, m, p.max_steps, &phases, &search_out_of, thread_ends.as_ref(),
+                    true, Some(1_000_000),
+                )
+            } else {
+                search_phased_indexed(
+                    g.names.len(), &comp, &optional, &br, m, p.max_steps, &phases, &search_out_of, thread_ends.as_ref(),
+                )
+            };
             // Retain the existing compact-component retry. For moderately sized
             // components, retry once with a bounded candidate count so that a larger
             // step budget does not turn into unbounded candidate memory.
@@ -3316,10 +3407,11 @@ fn run_inner(
             rep.molecules = best.molecules.len();
             // a linear molecule that leads back into itself: the circle and its tail
             let mut cut: Vec<Found> = Vec::new();
+            let mut cut_labels: Vec<String> = Vec::new();
             for f in &cover {
-                match if read_model.is_none() {cut_tail_phased(&g, &br, f, &phases)} else {None} {
+                match cut_tail_phased(&g, &br, f, p.min_reads, &phases) {
                     Some((circle, tail, left_out)) => {
-                        rep.tails_cut.push(label(&br[left_out].walk));
+                        cut_labels.push(label(&br[left_out].walk));
                         cut.push(circle);
                         // a tail of optional anchors alone is a skipped configuration
                         if candidate_walk(&br, &tail)
@@ -3332,10 +3424,38 @@ fn run_inner(
                     None => cut.push(f.clone()),
                 }
             }
-            if !rep.tails_cut.is_empty() {
-                (walks, best) = cover_report(&cut)?;
-                rep.molecules = cut.len();
-                rep.decisive = false;
+            if !cut_labels.is_empty() {
+                let (cut_walks, mut cut_best) = cover_report(&cut)?;
+                let accept_cut = match (&component_model, &best.read_support) {
+                    (Some(model), Some(orig_rs)) if !rep.read_model_budget_exhausted => {
+                        let circular: Vec<bool> = cut_best.molecules.iter().map(|m| m.circular).collect();
+                        let mut budget = scoring_work_budget(comp.len(), 1);
+                        if let Some(cut_rs) = model.score(&cut_walks, &circular, &mut budget) {
+                            let ok = cut_rs.unobserved_junctions == 0
+                                && cut_rs.weak_junctions == 0
+                                && cut_rs.unphased_branch_visits == 0
+                                && cut_rs.joint_records_explained >= orig_rs.joint_records_explained
+                                && cut_rs.thread_records_explained >= orig_rs.thread_records_explained
+                                && cut_rs.adjacency_record_occurrences_explained
+                                    >= orig_rs.adjacency_record_occurrences_explained;
+                            if ok {
+                                cut_best.read_support = Some(cut_rs);
+                            }
+                            ok
+                        } else {
+                            false
+                        }
+                    }
+                    (Some(_), _) => false,
+                    (None, _) => true,
+                };
+                if accept_cut {
+                    rep.tails_cut = cut_labels;
+                    walks = cut_walks;
+                    best = cut_best;
+                    rep.molecules = cut.len();
+                    rep.decisive = false;
+                }
             }
             for (walk, molecule) in walks.iter_mut().zip(best.molecules.iter_mut()) {
                 if let Some((laid, added, closed)) = lay_read_copies(&g, walk, molecule.circular, &read_copies, &graph_next, &indexed_overlaps, &repeat)
@@ -5801,5 +5921,142 @@ mod tests {
                 (false, vec![(2, true), (3, true)]),
             ]
         );
+    }
+
+    #[test]
+    fn native_model_cuts_tail_only_when_supported_without_thread_loss() {
+        // Circle X(600)->Y(500)->Z(500)->X(600) with short tail T(100) attached at Z->T (80) vs Z->X (100).
+        // Under ReadModel with no spanning thread through Z->T, cut_tail_phased must split out X Y Z circle
+        // and T tail because adjacency support strictly increases (100 >= 80) with zero unobserved junctions.
+        let gfa = gfa_text(
+            &[("X", 600), ("Y", 500), ("Z", 500), ("T", 100)],
+            &[("X+", "Y+"), ("Y+", "Z+"), ("Z+", "X+"), ("Z+", "T+")],
+        );
+        let dir = std::env::temp_dir().join(format!("ovasm-rm-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gp = dir.join("g.gfa");
+        let ep = dir.join("e.json");
+        let ev_ok = model_evidence(
+            &gfa,
+            &[],
+            &[("X+", "Y+", 100), ("Y+", "Z+", 100), ("Z+", "X+", 100), ("Z+", "T+", 80)],
+            &[("X+ Y+ Z+", 100)],
+        );
+        std::fs::write(&gp, &gfa).unwrap();
+        std::fs::write(&ep, ev_ok.to_string()).unwrap();
+        let params = LinearizeParams {
+            min_reads: 2, max_steps: 5000, adaptive_steps: false,
+            max_molecules: 1, max_alternatives: 5, optional_below: 0.5,
+        };
+        let r_ok = run(&gp, &ep, params, &dir.join("m.fa"), None, &dir.join("l.json")).unwrap();
+        assert_eq!(r_ok.components[0].tails_cut.len(), 1);
+        let mols = &r_ok.components[0].best.as_ref().unwrap().molecules;
+        assert!(mols.iter().any(|m| m.circular && m.length == 1600));
+        assert!(mols.iter().any(|m| !m.circular && m.path == "T+"));
+
+        // If a spanning thread crosses Y+ Z+ T+, cutting T loses that thread record and must be rejected.
+        let ev_keep = model_evidence(
+            &gfa,
+            &[],
+            &[("X+", "Y+", 100), ("Y+", "Z+", 100), ("Z+", "X+", 100), ("Z+", "T+", 80)],
+            &[("X+ Y+ Z+", 100), ("Y+ Z+ T+", 10)],
+        );
+        std::fs::write(&ep, ev_keep.to_string()).unwrap();
+        let r_keep = run(&gp, &ep, params, &dir.join("m2.fa"), None, &dir.join("l2.json")).unwrap();
+        assert!(r_keep.components[0].tails_cut.is_empty());
+        assert_eq!(r_keep.molecules, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn autonomous_sink_self_loop_closes_and_envelope_widens_for_compact_components() {
+        // Buxus u2-style autonomous sink self-loop: A0+ -> A1+ (100), A1+ -> A2+ (100),
+        // A2+ -> A2+ (100, no external exit from A2+). Closing A2+ ties adj (100==100) and
+        // reduces bases stranded in linear molecules, so A2+ closes as a 1-anchor circle.
+        let gfa = gfa_text(
+            &[("A0", 5000), ("A1", 5000), ("A2", 5000)],
+            &[("A0+", "A1+"), ("A1+", "A2+"), ("A2+", "A2+")],
+        );
+        let mut ev = model_evidence(
+            &gfa,
+            &[],
+            &[("A0+", "A1+", 100), ("A1+", "A2+", 100), ("A2+", "A2+", 100)],
+            &[],
+        );
+        ev["segment_depths"] = json!({"A0": 100.0, "A1": 100.0, "A2": 100.0});
+        ev["median_depth"] = json!(100.0);
+        let r = run_on(&gfa, &ev, "ovasm-sink-loop");
+        let mols = &r.components[0].best.as_ref().unwrap().molecules;
+        assert_eq!(mols.len(), 2);
+        assert!(mols.iter().any(|m| m.circular && m.path == "A2+"));
+        assert!(mols.iter().any(|m| !m.circular && m.path == "A0+ A1+"));
+
+        // 13-anchor component (>12, <=20) with 10 required linear anchors split into 5 pairs via
+        // optional bridges or 5 disjoint-enough linear pieces requiring m=5 (envelope widened to 6).
+        let mut segs = Vec::new();
+        let mut links = Vec::new();
+        let mut ev_links = Vec::new();
+        let names_owned: Vec<String> = (0..14).map(|i| format!("S{i:02}")).collect();
+        for n in &names_owned {
+            segs.push((n.as_str(), 1200usize));
+        }
+        // 5 disconnected pairs linked only across weak/sparse bridges? Use 5 read-closed pairs
+        // joined in one component via weak topological links so m=5 is required.
+        let mut l_str = Vec::new();
+        for p in 0..5 {
+            let a = format!("S{:02}+", 2 * p);
+            let b = format!("S{:02}+", 2 * p + 1);
+            l_str.push((a.clone(), b.clone(), 50u64));
+            l_str.push((b.clone(), a.clone(), 50u64));
+            if p + 1 < 5 {
+                let c = format!("S{:02}+", 2 * p + 2);
+                l_str.push((b, c, 1u64));
+            }
+        }
+        // Attach 4 more anchors onto S09 with read edges so len == 14 (> 12, <= 20)
+        for j in 10..14 {
+            let prev = format!("S{:02}+", j - 1);
+            let cur = format!("S{:02}+", j);
+            l_str.push((prev, cur, 50u64));
+        }
+        for (a, b, _) in &l_str {
+            links.push((a.as_str(), b.as_str()));
+        }
+        let gfa14 = gfa_text(&segs, &links);
+        for (a, b, n) in &l_str {
+            ev_links.push((a.as_str(), b.as_str(), *n));
+        }
+        let mut ev14 = model_evidence(&gfa14, &[], &ev_links, &[]);
+        let mut depths = serde_json::Map::new();
+        for n in &names_owned {
+            depths.insert(n.clone(), json!(100.0));
+        }
+        ev14["segment_depths"] = Value::Object(depths);
+        ev14["median_depth"] = json!(100.0);
+        let (r14, _, _) = run_files(&gfa14, &ev14, "ovasm-env6", 0);
+        assert_eq!(r14.components[0].searched_max_molecules, 6);
+        assert!(r14.components[0].best.is_some());
+    }
+
+    #[test]
+    fn dead_end_repeat_keeps_linked_anchors_in_same_component() {
+        // Carpobrotus u27 pattern: A(5000) -> R-(1200, dead-end repeat) <- B+(5000) -> C+(5000).
+        // R has zero through-paths; demoting R keeps A, B, C, R connected in comp[0].
+        let gfa = gfa_text(
+            &[("A", 5000), ("B", 5000), ("C", 5000), ("R", 1200)],
+            &[("A+", "R-"), ("B+", "R-"), ("C+", "B+")],
+        );
+        let mut ev = model_evidence(
+            &gfa,
+            &["R"],
+            &[("A+", "R-", 36), ("B+", "R-", 44), ("C+", "B+", 50)],
+            &[],
+        );
+        ev["segment_depths"] = json!({"A": 40.0, "B": 40.0, "C": 40.0, "R": 45.0});
+        ev["median_depth"] = json!(40.0);
+        let r = run_on(&gfa, &ev, "ovasm-dead-repeat");
+        assert_eq!(r.components.len(), 1, "expected 1 merged component, got {}", r.components.len());
+        assert!(r.unbridged_anchors.is_empty());
+        assert_eq!(placed_segments(&r), names(&["A", "B", "C", "R"]).into_iter().collect());
     }
 }

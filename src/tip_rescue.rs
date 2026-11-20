@@ -79,38 +79,81 @@ pub struct Rescue {
     pub capped: bool,
 }
 
-/// The sequence at each open end of a GFA (last `window` bases towards the end) and every
-/// k-mer of its segments.
-fn open_end_windows(gfa: &str, window: usize) -> (Vec<Vec<u8>>, FxHashSet<u64>) {
+/// Open-end windows partitioned into Tier 1 (seed-bearing or largest/main GFA components)
+/// and Tier 2 (remaining disconnected fragments), alongside all segment k-mers.
+fn open_end_windows_prioritized(
+    gfa: &str,
+    window: usize,
+    priority_kmers: Option<&FxHashSet<u64>>,
+) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, FxHashSet<u64>) {
     let mut segs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut seg_idx: FxHashMap<String, usize> = FxHashMap::default();
+    let mut links: Vec<(usize, usize)> = Vec::new();
     let mut used: FxHashSet<(String, bool)> = FxHashSet::default();
     for line in gfa.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         match f.first() {
             Some(&"S") if f.len() > 2 && f[2] != "*" => {
+                let idx = segs.len();
+                seg_idx.insert(f[1].to_string(), idx);
                 segs.push((f[1].to_string(), f[2].as_bytes().to_vec()));
             }
             // L a o1 b o2: a's right end when o1 is +, b's left end when o2 is +
             Some(&"L") if f.len() > 4 => {
                 used.insert((f[1].to_string(), f[2] == "+"));
                 used.insert((f[3].to_string(), f[4] != "+"));
+                if let (Some(&a), Some(&b)) = (seg_idx.get(f[1]), seg_idx.get(f[3])) {
+                    links.push((a, b));
+                }
             }
             _ => {}
         }
     }
-    let mut graph = FxHashSet::default();
-    let mut windows = Vec::new();
-    for (name, seq) in &segs {
-        graph.extend(CanonicalKmers::new(seq, RESCUE_K).map(|(_, km)| km));
-        let w = window.min(seq.len());
-        if !used.contains(&(name.clone(), false)) {
-            windows.push(seq[..w].to_vec());
+    let mut parent: Vec<usize> = (0..segs.len()).collect();
+    fn root(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
         }
-        if !used.contains(&(name.clone(), true)) {
-            windows.push(seq[seq.len() - w..].to_vec());
+        x
+    }
+    for (a, b) in links {
+        let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+        parent[ra] = rb;
+    }
+    let mut comp_bp: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut comp_seeded: FxHashMap<usize, bool> = FxHashMap::default();
+    let mut graph = FxHashSet::default();
+    for (i, (_, seq)) in segs.iter().enumerate() {
+        let r = root(&mut parent, i);
+        *comp_bp.entry(r).or_insert(0) += seq.len();
+        let mut hit = false;
+        for (_, km) in CanonicalKmers::new(seq, RESCUE_K) {
+            graph.insert(km);
+            if !hit && priority_kmers.is_some_and(|pk| pk.contains(&km)) {
+                hit = true;
+            }
+        }
+        if hit {
+            comp_seeded.insert(r, true);
         }
     }
-    (windows, graph)
+    let main_comp = comp_bp.iter().max_by_key(|&(&r, &bp)| (bp, std::cmp::Reverse(r))).map(|(&r, _)| r);
+    let mut tier1 = Vec::new();
+    let mut tier2 = Vec::new();
+    for (i, (name, seq)) in segs.iter().enumerate() {
+        let r = root(&mut parent, i);
+        let is_priority = Some(r) == main_comp || comp_seeded.get(&r).copied().unwrap_or(false);
+        let target = if is_priority { &mut tier1 } else { &mut tier2 };
+        let w = window.min(seq.len());
+        if !used.contains(&(name.clone(), false)) {
+            target.push(seq[..w].to_vec());
+        }
+        if !used.contains(&(name.clone(), true)) {
+            target.push(seq[seq.len() - w..].to_vec());
+        }
+    }
+    (tier1, tier2, graph)
 }
 
 /// Remove from `kmers` those that more than `max` reads of `pool` hold.
@@ -177,6 +220,7 @@ fn weighted_median(counts: &FxHashMap<u64, u32>) -> u32 {
 /// reads hold than `POOL_DEPTH_FOLD` times it; with `nuclear_depth`, a new k-mer joins only
 /// when more of the round's reads hold it than `SUPPORT_NUCLEAR_FOLD` times that (else
 /// `MIN_SUPPORT`); `max_bases` bounds what is taken.
+#[cfg(test)]
 pub fn collect(
     gfa: &Path,
     pool: &Path,
@@ -186,89 +230,131 @@ pub fn collect(
     out: &Path,
     max_bases: u64,
 ) -> Result<Rescue> {
+    collect_prioritized(gfa, pool, other, &[], read_depth, nuclear_depth, out, max_bases)
+}
+
+/// Like `collect`, prioritizing open ends on seed-bearing or main-component unitigs first so
+/// nuclear NUMT stubs do not exhaust `max_bases` before real organelle gaps are walked.
+pub fn collect_prioritized(
+    gfa: &Path,
+    pool: &Path,
+    other: &[PathBuf],
+    priority_seeds: &[PathBuf],
+    read_depth: Option<f64>,
+    nuclear_depth: Option<f64>,
+    out: &Path,
+    max_bases: u64,
+) -> Result<Rescue> {
     let text = fs::read_to_string(gfa).with_context(|| format!("cannot read {}", gfa.display()))?;
-    let (windows, mut graph) = open_end_windows(&text, TIP_WINDOW);
-    let mut rescue = Rescue { open_ends: windows.len(), ..Default::default() };
-    if windows.is_empty() {
+    let seed_kmers = if priority_seeds.is_empty() {
+        None
+    } else {
+        let mut sk = FxHashSet::default();
+        for p in priority_seeds {
+            if let Ok(mut rd) = needletail::parse_fastx_file(p) {
+                while let Some(Ok(rec)) = rd.next() {
+                    sk.extend(CanonicalKmers::new(&rec.seq(), RESCUE_K).map(|(_, km)| km));
+                }
+            }
+        }
+        (!sk.is_empty()).then_some(sk)
+    };
+    let (tier1, tier2, mut graph) = open_end_windows_prioritized(&text, TIP_WINDOW, seed_kmers.as_ref());
+    let total_open = tier1.len() + tier2.len();
+    if total_open == 0 {
         File::create(out).with_context(|| format!("cannot write {}", out.display()))?;
-        return Ok(rescue);
+        return Ok(Rescue::default());
     }
-    // the other organelle's k-mers: neither frontier nor added to it
     let other = other_kmers(other)?;
-    let mut frontier: FxHashSet<u64> = FxHashSet::default();
-    for w in &windows {
-        frontier.extend(
-            CanonicalKmers::new(w, RESCUE_K)
-                .map(|(_, km)| km)
-                .filter(|km| !other.contains(km)),
-        );
-    }
-    graph.extend(other);
-    let mut taken_idx: FxHashSet<usize> = FxHashSet::default();
-    let mut taken: Vec<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-    while !frontier.is_empty() && rescue.rounds < MAX_ROUNDS && !rescue.capped {
-        rescue.rounds += 1;
-        let mut round: Vec<(usize, Vec<u8>, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-        let mut reader = needletail::parse_fastx_file(pool)
-            .with_context(|| format!("cannot read {}", pool.display()))?;
-        let mut chunk: Vec<(usize, Vec<u8>, Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(CHUNK);
-        let mut i = 0usize;
-        let scan = |chunk: &mut Vec<(usize, Vec<u8>, Vec<u8>, Option<Vec<u8>>)>,
-                        round: &mut Vec<(usize, Vec<u8>, Vec<u8>, Option<Vec<u8>>)>| {
-            let hits: Vec<bool> = chunk
-                .par_iter()
-                .map(|r| shared(&r.2, &frontier) >= MIN_SHARED)
-                .collect();
-            for (r, h) in chunk.drain(..).zip(hits) {
-                if h {
-                    round.push(r);
-                }
-            }
-        };
-        while let Some(rec) = reader.next() {
-            let rec = rec.context("bad record in the NUMT candidate pool")?;
-            if !taken_idx.contains(&i) {
-                chunk.push((i, rec.id().to_vec(), rec.seq().to_vec(), rec.qual().map(<[u8]>::to_vec)));
-                if chunk.len() == CHUNK {
-                    scan(&mut chunk, &mut round);
-                }
-            }
-            i += 1;
+    graph.extend(other.iter().copied());
+
+    let walk = |windows: &[Vec<u8>]| -> Result<(Rescue, Vec<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)>)> {
+        let mut rescue = Rescue { open_ends: total_open, ..Default::default() };
+        let mut frontier: FxHashSet<u64> = FxHashSet::default();
+        for w in windows {
+            frontier.extend(
+                CanonicalKmers::new(w, RESCUE_K)
+                    .map(|(_, km)| km)
+                    .filter(|km| !other.contains(km)),
+            );
         }
-        scan(&mut chunk, &mut round);
-        if round.is_empty() {
-            break;
-        }
-        let support = nuclear_depth
-            .map_or(MIN_SUPPORT, |d| MIN_SUPPORT.max((SUPPORT_NUCLEAR_FOLD * d).floor() as u32 + 1));
-        let mut held: FxHashMap<u64, u32> = FxHashMap::default();
-        for (idx, id, seq, qual) in round {
-            if rescue.bases + seq.len() as u64 > max_bases {
-                rescue.capped = true;
+        let mut taken_idx: FxHashSet<usize> = FxHashSet::default();
+        let mut taken: Vec<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        while !frontier.is_empty() && rescue.rounds < MAX_ROUNDS && !rescue.capped {
+            rescue.rounds += 1;
+            let mut round: Vec<(usize, Vec<u8>, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+            let mut reader = needletail::parse_fastx_file(pool)
+                .with_context(|| format!("cannot read {}", pool.display()))?;
+            let mut chunk: Vec<(usize, Vec<u8>, Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(CHUNK);
+            let mut i = 0usize;
+            let scan = |chunk: &mut Vec<(usize, Vec<u8>, Vec<u8>, Option<Vec<u8>>)>,
+                            round: &mut Vec<(usize, Vec<u8>, Vec<u8>, Option<Vec<u8>>)>| {
+                let hits: Vec<bool> = chunk
+                    .par_iter()
+                    .map(|r| shared(&r.2, &frontier) >= MIN_SHARED)
+                    .collect();
+                for (r, h) in chunk.drain(..).zip(hits) {
+                    if h {
+                        round.push(r);
+                    }
+                }
+            };
+            while let Some(rec) = reader.next() {
+                let rec = rec.context("bad record in the NUMT candidate pool")?;
+                if !taken_idx.contains(&i) {
+                    chunk.push((i, rec.id().to_vec(), rec.seq().to_vec(), rec.qual().map(<[u8]>::to_vec)));
+                    if chunk.len() == CHUNK {
+                        scan(&mut chunk, &mut round);
+                    }
+                }
+                i += 1;
+            }
+            scan(&mut chunk, &mut round);
+            if round.is_empty() {
                 break;
             }
-            rescue.bases += seq.len() as u64;
-            rescue.reads += 1;
-            taken_idx.insert(idx);
-            let novel: FxHashSet<u64> = CanonicalKmers::new(&seq, RESCUE_K)
-                .map(|(_, km)| km)
-                .filter(|km| !graph.contains(km))
-                .collect();
-            for km in novel {
-                *held.entry(km).or_insert(0) += 1;
+            let support = nuclear_depth
+                .map_or(MIN_SUPPORT, |d| MIN_SUPPORT.max((SUPPORT_NUCLEAR_FOLD * d).floor() as u32 + 1));
+            let mut held: FxHashMap<u64, u32> = FxHashMap::default();
+            for (idx, id, seq, qual) in round {
+                if rescue.bases + seq.len() as u64 > max_bases {
+                    rescue.capped = true;
+                    break;
+                }
+                rescue.bases += seq.len() as u64;
+                rescue.reads += 1;
+                taken_idx.insert(idx);
+                let novel: FxHashSet<u64> = CanonicalKmers::new(&seq, RESCUE_K)
+                    .map(|(_, km)| km)
+                    .filter(|km| !graph.contains(km))
+                    .collect();
+                for km in novel {
+                    *held.entry(km).or_insert(0) += 1;
+                }
+                taken.push((id, seq, qual));
             }
-            taken.push((id, seq, qual));
+            let mut grown: FxHashSet<u64> =
+                held.into_iter().filter(|h| h.1 >= support).map(|h| h.0).collect();
+            if let Some(d) = read_depth {
+                drop_pool_deep(pool, &mut grown, (POOL_DEPTH_FOLD * d).ceil() as u32)?;
+            }
+            frontier.extend(grown);
         }
-        let mut grown: FxHashSet<u64> =
-            held.into_iter().filter(|h| h.1 >= support).map(|h| h.0).collect();
-        if let Some(d) = read_depth {
-            drop_pool_deep(pool, &mut grown, (POOL_DEPTH_FOLD * d).ceil() as u32)?;
+        if rescue.rounds == MAX_ROUNDS {
+            rescue.capped = true;
         }
-        frontier.extend(grown);
+        Ok((rescue, taken))
+    };
+
+    let (mut rescue, mut taken) = if !tier1.is_empty() {
+        walk(&tier1)?
+    } else {
+        (Rescue { open_ends: total_open, ..Default::default() }, Vec::new())
+    };
+    if !tier2.is_empty() && !rescue.capped && rescue.reads == 0 {
+        (rescue, taken) = walk(&tier2)?;
     }
-    if rescue.rounds == MAX_ROUNDS {
-        rescue.capped = true;
-    }
+
     let mut w = BufWriter::new(File::create(out).with_context(|| format!("cannot write {}", out.display()))?);
     for (id, seq, qual) in &taken {
         w.write_all(b"@")?;
@@ -372,6 +458,42 @@ mod tests {
         assert!(d.reads < gap_reads + 40, "{d:?}");
         let none = collect(&g, &p, &[], None, None, &o, u64::MAX).unwrap();
         assert_eq!((none.open_ends, none.reads), (0, 0));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn priority_components_rescue_before_nuclear_stubs_can_cap() {
+        let dir = std::env::temp_dir().join(format!("ovasm-tip-prio-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let main_genome = dna(24_000, 11);
+        let stub_seq = dna(2_000, 29);
+        let gfa = format!(
+            "H\tVN:Z:1.0\nS\tmain\t{}\nS\tstub\t{}\n",
+            String::from_utf8_lossy(&main_genome[..12_000]),
+            String::from_utf8_lossy(&stub_seq)
+        );
+        let (gp, pp, sp, op) = (
+            dir.join("g.gfa"),
+            dir.join("pool.fq"),
+            dir.join("seed.fa"),
+            dir.join("out.fq"),
+        );
+        fs::write(&gp, gfa).unwrap();
+        fs::write(&sp, format!(">s\n{}\n", String::from_utf8_lossy(&main_genome[2_000..8_000]))).unwrap();
+        // Stub pulls 6 reads of 4 kb = 24 kb (> max_bases 15 kb) if walked, while main needs 2 reads of 6 kb = 12 kb.
+        let mut pool_reads: Vec<Vec<u8>> = vec![
+            main_genome[9_000..15_000].to_vec(),
+            main_genome[9_200..15_200].to_vec(),
+        ];
+        for _ in 0..6 {
+            let mut r = stub_seq[..1500].to_vec();
+            r.extend_from_slice(&dna(2500, 77));
+            pool_reads.push(r);
+        }
+        let refs: Vec<&[u8]> = pool_reads.iter().map(Vec::as_slice).collect();
+        fs::write(&pp, fastq(&refs)).unwrap();
+        let res = collect_prioritized(&gp, &pp, &[], &[sp], None, None, &op, 15_000).unwrap();
+        assert!(!res.capped && res.reads == 2, "{res:?}");
         fs::remove_dir_all(&dir).ok();
     }
 }

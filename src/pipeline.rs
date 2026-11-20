@@ -271,6 +271,8 @@ pub struct Outcome {
     pub molecules: usize,
     /// Sum of the molecules' lengths.
     pub molecule_bases: u64,
+    /// Sum of the circular molecules' lengths.
+    pub circular_bases: u64,
     /// Molecules of at least `MIN_PIECE` bases: what a genome is in (`sr_ladder`).
     pub pieces: usize,
     /// Total length of the assembly graph's unitigs (`assembly.json`); with the component
@@ -291,6 +293,15 @@ impl Outcome {
             0.0
         } else {
             self.molecule_bases as f64 / self.total_length as f64
+        }
+    }
+
+    /// Fraction of delivered molecule bases in closed circular molecules.
+    pub fn circular_bp_frac(&self) -> f64 {
+        if self.molecule_bases == 0 {
+            0.0
+        } else {
+            self.circular_bases as f64 / self.molecule_bases as f64
         }
     }
 
@@ -383,25 +394,63 @@ pub fn k_ladder(a: &mut impl Attempts, retry: bool, start: Option<usize>) -> Res
         }
     }
     let c = &tried[chosen];
-    if retry
-        && start.is_some()
-        && accepted
-        && c.open_ends > 0
-        && c.unitigs <= crate::assemble::OPEN_END_MAX_UNITIGS
-    {
-        log(&format!(
-            "k={} left a small graph with {} open end(s): trying the automatic k",
-            c.k, c.open_ends
-        ));
-        a.stash()?;
-        let o = a.attempt(None)?;
-        let better = o.accepted() && o.open_ends < tried[chosen].open_ends;
-        tried.push(o);
-        if better {
-            a.drop_stash()?;
-            chosen = tried.len() - 1;
-        } else {
-            a.restore()?;
+    if retry && accepted && c.open_ends > 0 {
+        if start.is_some() && c.unitigs <= crate::assemble::OPEN_END_MAX_UNITIGS {
+            log(&format!(
+                "k={} left a small graph with {} open end(s): trying the automatic k",
+                c.k, c.open_ends
+            ));
+            a.stash()?;
+            let o = a.attempt(None)?;
+            let cur = &tried[chosen];
+            let better = o.accepted()
+                && (o.open_ends < cur.open_ends || o.circular_bases > cur.circular_bases)
+                && o.molecule_bases.saturating_mul(100) >= cur.molecule_bases.saturating_mul(95);
+            tried.push(o);
+            if better {
+                a.drop_stash()?;
+                chosen = tried.len() - 1;
+            } else {
+                a.restore()?;
+            }
+        } else if c.unitigs > crate::assemble::OPEN_END_MAX_UNITIGS
+            && c.unitigs <= 64
+            && c.circular_bp_frac() < 0.5
+        {
+            let orig_bases = c.molecule_bases;
+            let step_ks: Vec<usize> = K_LADDER
+                .iter()
+                .copied()
+                .filter(|&xk| xk < c.k && xk >= 351)
+                .collect();
+            for next_k in step_ks {
+                let cur = &tried[chosen];
+                if cur.open_ends == 0 && cur.circular_bp_frac() >= 0.5 {
+                    break;
+                }
+                log(&format!(
+                    "k={} left {} unitigs with {} open end(s) and {:.1}% circular bp: trying k={}",
+                    cur.k,
+                    cur.unitigs,
+                    cur.open_ends,
+                    cur.circular_bp_frac() * 100.0,
+                    next_k
+                ));
+                a.stash()?;
+                let o = a.attempt(Some(next_k))?;
+                let cur = &tried[chosen];
+                let better = o.accepted()
+                    && (o.open_ends < cur.open_ends || o.circular_bases > cur.circular_bases)
+                    && o.circular_bases.saturating_mul(100) >= cur.circular_bases.saturating_mul(95)
+                    && o.molecule_bases.saturating_mul(100) >= orig_bases.saturating_mul(95);
+                tried.push(o);
+                if better {
+                    a.drop_stash()?;
+                    chosen = tried.len() - 1;
+                } else {
+                    a.restore()?;
+                }
+            }
         }
     }
     Ok(Ladder {
@@ -705,6 +754,7 @@ impl Attempts for GraphAttempts<'_> {
                 k,
                 molecules: 0,
                 molecule_bases: 0,
+                circular_bases: 0,
                 pieces: 0,
                 total_length: 0,
                 unitigs: 0,
@@ -727,6 +777,11 @@ impl Attempts for GraphAttempts<'_> {
             k: assembly["k"].as_u64().context("assembly.json has no k")? as usize,
             molecules: molecules.len(),
             molecule_bases: molecules.iter().filter_map(|m| m["length"].as_u64()).sum(),
+            circular_bases: molecules
+                .iter()
+                .filter(|m| m["circular"].as_bool() == Some(true))
+                .filter_map(|m| m["length"].as_u64())
+                .sum(),
             pieces: molecules
                 .iter()
                 .filter(|m| m["length"].as_u64().unwrap_or(0) >= MIN_PIECE)
@@ -3511,7 +3566,12 @@ fn assemble_organelle(
             let cap = (crate::tip_rescue::MAX_SHARE * bases as f64) as u64;
             let depth = recruited.recruitment["read_depth"].as_f64();
             let nuclear = recruited.recruitment["depth_gate"]["nuclear_peak_depth"].as_f64();
-            let r = crate::tip_rescue::collect(&graph, &pool, other_reads, depth, nuclear, &rescued, cap)?;
+            let priority_seeds: Vec<PathBuf> = cfg
+                .seeds
+                .get(organelle)
+                .cloned()
+                .unwrap_or_else(|| attempts.depth_reference.map(|p| vec![p.to_path_buf()]).unwrap_or_default());
+            let r = crate::tip_rescue::collect_prioritized(&graph, &pool, other_reads, &priority_seeds, depth, nuclear, &rescued, cap)?;
             log(&format!(
                 "{open} open end(s): {} read(s) ({} bp) of the NUMT candidates at them in {} round(s){}",
                 r.reads,
@@ -3530,7 +3590,11 @@ fn assemble_organelle(
                 };
                 let l = k_ladder(&mut again, true, start)?;
                 let o = l.result();
-                kept = l.accepted && o.open_ends < open;
+                let prev = ladder.result();
+                kept = l.accepted
+                    && (o.open_ends < open
+                        || (o.circular_bases > prev.circular_bases
+                            && o.molecule_bases.saturating_mul(100) >= prev.molecule_bases.saturating_mul(95)));
                 log(&format!(
                     "with them: {} open end(s), {} molecule(s) of {} bp; {}",
                     o.open_ends,
@@ -4411,6 +4475,7 @@ mod tests {
                 k: used,
                 molecules,
                 molecule_bases,
+                circular_bases: 0,
                 pieces: molecules,
                 total_length: GRAPH,
                 unitigs: 1,
@@ -4459,6 +4524,7 @@ mod tests {
             k: 701,
             molecules,
             molecule_bases,
+            circular_bases: 0,
             pieces: molecules,
             total_length,
             unitigs: 1,
@@ -4510,6 +4576,52 @@ mod tests {
         assert_eq!(a.asked, [Some(1001), Some(701)]);
         assert_eq!(ks(&l), [1001, 701]);
         assert!(l.accepted);
+    }
+
+    #[test]
+    fn multi_unitig_low_circularity_steps_down_k_when_circular_or_open_ends_improve() {
+        struct Multi(Vec<Outcome>, Vec<usize>);
+        impl Attempts for Multi {
+            fn attempt(&mut self, k: Option<usize>) -> Result<Outcome> {
+                let k = k.unwrap_or(1001);
+                self.1.push(k);
+                Ok(*self.0.iter().find(|o| o.k == k).unwrap())
+            }
+            fn stash(&mut self) -> Result<()> { Ok(()) }
+            fn restore(&mut self) -> Result<()> { Ok(()) }
+            fn drop_stash(&mut self) -> Result<()> { Ok(()) }
+        }
+        let mk = |k, mol_bp, circ_bp, unitigs, open_ends| Outcome {
+            k,
+            molecules: 2,
+            molecule_bases: mol_bp,
+            circular_bases: circ_bp,
+            pieces: 2,
+            total_length: 1000,
+            unitigs,
+            open_ends,
+        };
+        // Good improvement at k=701 (>=95% bases, closed circles & open ends), stops early once closed >=50%.
+        let mut m1 = Multi(
+            vec![mk(1001, 1000, 0, 12, 2), mk(701, 960, 960, 4, 0), mk(501, 960, 960, 4, 0)],
+            vec![],
+        );
+        let l1 = k_ladder(&mut m1, true, Some(1001)).unwrap();
+        assert_eq!(m1.1, [1001, 701]);
+        assert_eq!(l1.result().k, 701);
+
+        // Rejects stepdown at k=701 if molecule_bases drops below 95% (< 950).
+        let mut m2 = Multi(
+            vec![
+                mk(1001, 1000, 0, 12, 2),
+                mk(701, 900, 900, 4, 0),
+                mk(501, 940, 940, 4, 0),
+                mk(351, 940, 940, 4, 0),
+            ],
+            vec![],
+        );
+        let l2 = k_ladder(&mut m2, true, Some(1001)).unwrap();
+        assert_eq!(l2.result().k, 1001);
     }
 
     #[test]
@@ -4678,7 +4790,7 @@ mod tests {
             fn restore(&mut self) -> Result<()> { Ok(()) }
             fn drop_stash(&mut self) -> Result<()> { Ok(()) }
         }
-        let o = |k, graph, molecules, bases| Outcome { k, total_length: graph, molecules, molecule_bases: bases, pieces: molecules, unitigs: 1, open_ends: 0 };
+        let o = |k, graph, molecules, bases| Outcome { k, total_length: graph, molecules, molecule_bases: bases, circular_bases: 0, pieces: molecules, unitigs: 1, open_ends: 0 };
         let candidates = vec![o(127, 8931, 1, 5006), o(99, 220562, 3, 224833), o(77, 224785, 2, 230798), o(55, 226854, 1, 232196)];
         let mut a = Sized { outcomes: candidates.clone(), calls: vec![] };
         let r = sr_ladder_with_evidence_floor(&mut a, Some(244954), false).unwrap();
