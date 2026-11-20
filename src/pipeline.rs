@@ -2436,6 +2436,11 @@ fn vet_candidate_mt_circle(
     if p.median > max_d {
         return Some("depth_above_mt_band");
     }
+    // deeper than twice the mitochondrion and without one of its genes: a high-copy repeat or
+    // plasmid-like element of another source (Larix sibirica v3: 4 circles at 328-1694x, 88 kb)
+    if mt_genes == 0 && p.median > 2.0 * d_mt {
+        return Some("depth_above_2x_mt_without_genes");
+    }
     None
 }
 
@@ -2904,10 +2909,17 @@ fn rescue_autonomous_closed_circles(
                 ));
                 continue;
             }
-            let mut inputs = vec![base_fq];
-            if chase.reads > 0 {
-                inputs.push(chased_fq.clone());
+            // a circle needs reads that cross its open ends: closed from the component's own reads
+            // alone, its join is the assembler's guess (the "chased 0 reads" circles of the v3 audit)
+            if chase.reads == 0 {
+                log(&format!(
+                    "tri-seed open-circle closure skipped: no read chased across the open ends of the {} bp component",
+                    comp.bp
+                ));
+                continue;
             }
+            let mut inputs = vec![base_fq];
+            inputs.push(chased_fq.clone());
             let closed_here = try_local_k_stepdown_close(
                 &inputs,
                 &comp_dir,
@@ -3293,6 +3305,19 @@ fn sync_linearization_with_closed_molecules(
     }
 }
 
+/// Delete every `.fastq` / `.fq` file under `root` (missing folders are fine).
+fn remove_fastq_files(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            remove_fastq_files(&p);
+        } else if p.extension().is_some_and(|x| x == "fastq" || x == "fq") {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 fn close_remaining_open_mt_components(
     cfg: &RunConfig,
     recruited: &Recruited,
@@ -3406,10 +3431,15 @@ fn close_remaining_open_mt_components(
             ));
             continue;
         }
-        let mut inputs = vec![base_fq];
-        if chase.reads > 0 {
-            inputs.push(c_chased);
+        if chase.reads == 0 {
+            log(&format!(
+                "local open-circle closure skipped: no read chased across the open ends of the {} bp component",
+                comp.bp
+            ));
+            continue;
         }
+        let mut inputs = vec![base_fq];
+        inputs.push(c_chased);
         let max_graph_bases = 1_500_000u64.max(comp.bp.saturating_mul(2));
         let closed_here = try_local_k_stepdown_close(
             &inputs,
@@ -3828,6 +3858,10 @@ fn assemble_organelle(
         )?;
     }
     drop(mt_vet_storage);
+    // the rescues' read files are spent once the graph is final (Carex laevigata v3 kept 1.36 GB)
+    for sub in [AUTONOMOUS_CIRCLE_RESCUE_DIR, LOCAL_OPEN_CLOSE_DIR] {
+        remove_fastq_files(&dir.join(sub));
+    }
     if let Some(floor) = sr_min_graph_bases {
         write_json(&dir.join("pan_retry_floor.json"), &json!({
             "floor_bases": floor, "chosen": ladder.chosen, "accepted": ladder.accepted,
@@ -5441,6 +5475,17 @@ mod tests {
             q3,
             organelle_like,
         }
+    }
+
+    #[test]
+    fn a_deep_gene_less_circle_is_rejected() {
+        let s = seq(20_000, 77);
+        let deep = detailed_prof(90.0, true, 0.95, 70.0, 0.96, 1.15, 100.0, 200);
+        assert_eq!(
+            vet_candidate_mt_circle(&s, Some(deep), 0.0, 38.0, 7.0, 0, 0, None, 500_000),
+            Some("depth_above_2x_mt_without_genes")
+        );
+        assert_eq!(vet_candidate_mt_circle(&s, Some(deep), 0.0, 38.0, 7.0, 2, 0, None, 500_000), None);
     }
 
     #[test]
