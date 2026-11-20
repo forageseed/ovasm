@@ -101,6 +101,8 @@ pub struct Conformation {
     pub name: String,
     pub length: usize,
     pub circular: bool,
+    /// Per-molecule chromosome status: `counted`, `source_pending`, or `fragment_unresolved`.
+    pub status: &'static str,
     /// Reads of the pairing it takes at the least supported repeat it crosses, over the reads of
     /// both pairings there; 1 when it crosses none with reads.
     pub share: f64,
@@ -361,7 +363,7 @@ pub fn call(
         withheld: Vec::new(),
         withhold_rule: None,
     };
-    let (mut lo, mut hi) = (0usize, 0usize);
+    let (mut lo, mut hi, mut counted_circular_lo) = (0usize, 0usize, 0usize);
     let mut main_seen = false;
     for c in &comps {
         let set: BTreeSet<&str> = c.iter().map(String::as_str).collect();
@@ -514,6 +516,9 @@ pub fn call(
             ("source_pending", Some(why))
         } else {
             lo += at_least;
+            if mine.iter().all(|&i| molecules[i].circular) {
+                counted_circular_lo += at_least;
+            }
             ("counted", None)
         };
         hi += at_most;
@@ -533,6 +538,7 @@ pub fn call(
                     name: molecules[i].name.clone(),
                     length: molecules[i].length,
                     circular: molecules[i].circular,
+                    status,
                     share: share[i],
                 })
                 .collect(),
@@ -553,19 +559,30 @@ pub fn call(
     let fragmented = report.chromosomes.len() > 1
         && report.chromosomes.iter().any(|c| c.conformations.iter().any(|m| !m.circular));
     if fragmented {
+        let range_lo = if counted_circular_lo > 0 { counted_circular_lo } else { usize::from(lo > 0) };
         report.fragmented_components = true;
         report.reasons.push("Disconnected graph components include linear paths; they may be assembly fragments. The range describes represented graph groups, not biological chromosome-count bounds.".into());
         for c in &mut report.chromosomes {
             if c.conformations.iter().any(|m| !m.circular) {
-                let why = "unconnected linear assembly path; biological separation is unresolved";
+                let mixed = c.conformations.iter().any(|m| m.circular);
+                let why = if mixed {
+                    "contains closed circular molecule(s) alongside unconnected linear assembly path; biological separation is unresolved"
+                } else {
+                    "unconnected linear assembly path; biological separation is unresolved"
+                };
                 c.reason = Some(match c.reason.take() {
                     Some(previous) => format!("{previous}; {why}"),
                     None => why.into(),
                 });
                 c.status = "fragment_unresolved";
+                for m in &mut c.conformations {
+                    if !m.circular {
+                        m.status = "fragment_unresolved";
+                    }
+                }
             }
         }
-        report.range = (usize::from(lo > 0), hi);
+        report.range = (range_lo, hi);
         report.count = None;
     } else {
         report.range = (lo, hi);
@@ -579,7 +596,7 @@ fn labels(report: &ChromosomeReport) -> BTreeMap<usize, (usize, usize, f64, &'st
     let mut out = BTreeMap::new();
     for c in &report.chromosomes {
         for (j, conf) in c.conformations.iter().enumerate() {
-            out.insert(conf.molecule, (c.index, j + 1, conf.share, c.status));
+            out.insert(conf.molecule, (c.index, j + 1, conf.share, conf.status));
         }
     }
     out
@@ -1086,6 +1103,88 @@ GT
 GGCC
 ", r.withheld[0].components[0])
         );
+        fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn mixed_circular_and_fragmented_components_preserve_circular_counts_and_labels() {
+        let d = dir("mixed_fragmented");
+        let g = d.join("graph.gfa");
+        let seq = |n: usize| "ACGT".repeat((n + 3) / 4)[..n].to_string();
+        let mut gfa_s = String::from("H	VN:Z:1.0
+");
+        for (name, len) in [("a", 4000), ("r", 500), ("b", 3000), ("c", 2000), ("d", 1500), ("e", 1200)] {
+            gfa_s.push_str(&format!("S	{name}	{}	dp:f:100.0
+", seq(len)));
+        }
+        gfa_s.push_str("L	a	+	r	+	0M
+L	r	+	b	+	0M
+L	c	+	r	+	0M
+L	d	+	d	+	0M
+L	e	+	e	+	0M
+");
+        fs::write(&g, gfa_s).unwrap();
+        let ev = json!({
+            "links": [
+                link("a+", "r+", 50), link("r+", "b+", 50), link("c+", "r+", 40),
+                link("c+", "c+", 40), link("d+", "d+", 30), link("e+", "e+", 25),
+            ],
+            "repeats": [],
+            "repeat_segments": ["r"],
+        });
+        let lin = json!({"components": [
+            {"best": {"molecules": [
+                {"path": "a+ r+ b+", "circular": false, "length": 7500},
+                {"path": "c+", "circular": true, "length": 2000},
+            ]}},
+            {"best": {"molecules": [{"path": "d+", "circular": true, "length": 1500}]}},
+            {"best": {"molecules": [{"path": "e+", "circular": true, "length": 1200}]}},
+        ]});
+        let r = call(&g, &ev, &lin, None, None).unwrap();
+        assert!(r.fragmented_components);
+        assert_eq!(r.count, None);
+        assert_eq!(r.range, (2, 3));
+        assert_eq!(r.chromosomes[0].status, "fragment_unresolved");
+        assert_eq!(r.chromosomes[0].conformations[0].status, "fragment_unresolved");
+        assert_eq!(r.chromosomes[0].conformations[1].status, "counted");
+        assert_eq!(r.chromosomes[1].status, "counted");
+        assert_eq!(r.chromosomes[2].status, "counted");
+
+        let fa = d.join("molecules.fa");
+        fs::write(&fa, ">linear.1
+ACGT
+>linear.2
+ACGT
+>linear.3
+ACGT
+>linear.4
+ACGT
+").unwrap();
+        annotate_fasta(&fa, &r).unwrap();
+        let ftxt = fs::read_to_string(&fa).unwrap();
+        let flines: Vec<&str> = ftxt.lines().filter(|l| l.starts_with('>')).collect();
+        assert!(flines[0].contains("graph_component_group=1 chromosome_status=fragment_unresolved reads_decide=false"), "{}", flines[0]);
+        assert!(flines[1].contains("chromosome=1 conformation=2 share="), "{}", flines[1]);
+        assert!(!flines[1].contains("fragment_unresolved"), "{}", flines[1]);
+        assert!(flines[2].contains("chromosome=2 conformation=1"), "{}", flines[2]);
+        assert!(flines[3].contains("chromosome=3 conformation=1"), "{}", flines[3]);
+
+        let paths = d.join("paths.gfa");
+        fs::write(
+            &paths,
+            "P	sample#1#mt.1	a+,r+,b+	*
+P	sample#1#mt.2	c+	*
+P	sample#1#mt.3	d+	*
+P	sample#1#mt.4	e+	*
+",
+        ).unwrap();
+        annotate_gfa(&paths, &r).unwrap();
+        let gtxt = fs::read_to_string(&paths).unwrap();
+        let glines: Vec<&str> = gtxt.lines().collect();
+        assert!(glines[0].contains("FG:i:1	up:Z:fragment_unresolved"), "{}", glines[0]);
+        assert!(glines[1].contains("CH:i:1	CF:i:2") && !glines[1].contains("fragment_unresolved"), "{}", glines[1]);
+        assert!(glines[2].contains("CH:i:2	CF:i:1"), "{}", glines[2]);
+        assert!(glines[3].contains("CH:i:3	CF:i:1"), "{}", glines[3]);
         fs::remove_dir_all(&d).ok();
     }
 }

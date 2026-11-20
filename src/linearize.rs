@@ -1075,7 +1075,7 @@ fn search_phased_indexed_bounded(
             c.out_of.get(&o).is_some_and(|v| {
                 v.iter().any(|&i| {
                     let a = c.br[i].walk.last().unwrap().0;
-                    if s.used[a] || c.optional[a] {
+                    if s.used[a] || c.optional[a] || c.br[i].topological {
                         return false;
                     }
                     if c.phases.active_nodes == 0 {
@@ -1445,6 +1445,7 @@ fn partial_paths(
         optional,
         br,
         frac,
+        2,
         &crate::phase::Constraints::default(),
     )
 }
@@ -1455,6 +1456,7 @@ fn partial_paths_phased(
     optional: &[bool],
     br: &[Bridge],
     frac: &[f64],
+    min_reads: u64,
     phases: &crate::phase::Constraints,
 ) -> Vec<Found> {
     fn root(p: &mut [usize], mut x: usize) -> usize {
@@ -1522,26 +1524,111 @@ fn partial_paths_phased(
     }
     let mut closing_candidates: FxHashMap<(Oriented, Oriented), Vec<usize>> = FxHashMap::default();
     for i in 0..br.len() {
-        if !br[i].topological {
+        if !br[i].topological && !br[i].weak && br[i].reads >= min_reads {
             closing_candidates.entry(ends(i)).or_default().push(i);
         }
     }
-    let closing = |from: Oriented, to: Oriented| {
-        closing_candidates.get(&(from, to)).into_iter().flatten().copied()
+    let strong_closing = |at_slice: &[Oriented], bridge_slice: &[usize]| -> Option<usize> {
+        let from = *at_slice.last()?;
+        let to = *at_slice.first()?;
+        closing_candidates
+            .get(&(from, to))
+            .into_iter()
+            .flatten()
+            .copied()
             .filter(|&i| {
+                if phases.active_nodes == 0 {
+                    return true;
+                }
                 let mut walk = vec![to];
-                while *walk.last().unwrap() != from {
-                    let Some(&j) = exit.get(walk.last().unwrap()) else {
-                        return false;
-                    };
+                for &j in bridge_slice {
                     walk.extend_from_slice(&br[j].walk[1..]);
                 }
                 walk.extend_from_slice(&br[i].walk[1..]);
                 walk.pop();
                 phases.allows_walk(&walk, true)
             })
-            .max_by_key(|&i| (!br[i].weak, br[i].reads))
+            .max_by_key(|&i| (br[i].reads, std::cmp::Reverse(&br[i].walk)))
     };
+    fn emit_chain(
+        at: &[Oriented],
+        bridges: &[usize],
+        optional: &[bool],
+        br: &[Bridge],
+        strong_closing: &dyn Fn(&[Oriented], &[usize]) -> Option<usize>,
+        out: &mut Vec<Found>,
+    ) {
+        if at.is_empty() {
+            return;
+        }
+        let required: Vec<usize> = (0..at.len()).filter(|&i| !optional[at[i].0]).collect();
+        let (Some(&lo), Some(&hi)) = (required.first(), required.last()) else {
+            return;
+        };
+        if let Some(c) = strong_closing(at, bridges) {
+            let mut b = bridges.to_vec();
+            b.push(c);
+            out.push(Found {
+                start: at[0],
+                bridges: b,
+                circular: true,
+            });
+            return;
+        }
+        let at_t = &at[lo..=hi];
+        let br_t = &bridges[lo..hi];
+        if at_t.len() < at.len() {
+            if let Some(c) = strong_closing(at_t, br_t) {
+                let mut b = br_t.to_vec();
+                b.push(c);
+                out.push(Found {
+                    start: at_t[0],
+                    bridges: b,
+                    circular: true,
+                });
+                return;
+            }
+        }
+        let mut best_sub: Option<((usize, usize, u64, std::cmp::Reverse<usize>), usize, usize, usize)> = None;
+        for i in 0..at_t.len() {
+            for j in i..at_t.len() {
+                if i == 0 && j + 1 == at_t.len() {
+                    continue;
+                }
+                let req_cnt = (i..=j).filter(|&k| !optional[at_t[k].0]).count();
+                if req_cnt == 0 {
+                    continue;
+                }
+                if let Some(c) = strong_closing(&at_t[i..=j], &br_t[i..j]) {
+                    let key = (req_cnt, j - i + 1, br[c].reads, std::cmp::Reverse(i));
+                    if best_sub.as_ref().is_none_or(|b| key > b.0) {
+                        best_sub = Some((key, i, j, c));
+                    }
+                }
+            }
+        }
+        if let Some((_, i, j, c)) = best_sub {
+            if i > 0 {
+                emit_chain(&at_t[..i], &br_t[..i - 1], optional, br, strong_closing, out);
+            }
+            let mut b = br_t[i..j].to_vec();
+            b.push(c);
+            out.push(Found {
+                start: at_t[i],
+                bridges: b,
+                circular: true,
+            });
+            if j + 1 < at_t.len() {
+                emit_chain(&at_t[j + 1..], &br_t[j + 1..], optional, br, strong_closing, out);
+            }
+            return;
+        }
+        out.push(Found {
+            start: at_t[0],
+            bridges: br_t.to_vec(),
+            circular: false,
+        });
+    }
     let mut out = Vec::new();
     for &a in comp {
         // a path starts at an anchor with a free end (nothing was closed, so each path has two)
@@ -1562,27 +1649,7 @@ fn partial_paths_phased(
         if at.len() > 1 && at[at.len() - 1].0 < a {
             continue;
         }
-        let required: Vec<usize> = (0..at.len()).filter(|&i| !optional[at[i].0]).collect();
-        let (Some(&lo), Some(&hi)) = (required.first(), required.last()) else {
-            continue;
-        };
-        if let Some(c) = closing(at[at.len() - 1], at[0]) {
-            bridges.push(c);
-            out.push(Found {
-                start,
-                bridges,
-                circular: true,
-            });
-            continue;
-        }
-        let mut bridges = bridges[lo..hi].to_vec();
-        let closed = closing(at[hi], at[lo]);
-        bridges.extend(closed);
-        out.push(Found {
-            start: at[lo],
-            bridges,
-            circular: closed.is_some(),
-        });
+        emit_chain(&at, &bridges, optional, br, &strong_closing, &mut out);
     }
     out
 }
@@ -2936,7 +3003,7 @@ fn run_inner(
         rep.searched_max_molecules = last;
         rep.cover_size_limited = rep.searched_max_molecules < comp.len();
         if ranked.is_empty() {
-            let paths = partial_paths_phased(g.names.len(), &comp, &optional, &br, &frac, &phases);
+            let paths = partial_paths_phased(g.names.len(), &comp, &optional, &br, &frac, p.min_reads, &phases);
             let (walks, report) = cover_report(&paths)?;
             // A search that ran out of budget has not shown that no cover exists, and the
             // read-joined paths are one: every required anchor once, joined only by bridges
@@ -5609,5 +5676,130 @@ mod tests {
         assert!(best.circular && best.length == 22_800, "got: {} ({})", best.length, best.path);
         assert!(r.skipped_anchors.contains(&"S".to_string()));
         assert!(!r.skipped_anchors.contains(&"U0".to_string()));
+    }
+
+    #[test]
+    fn topological_bridge_does_not_block_independent_read_closed_subcircle() {
+        // Alnus-style component: A0 -> R -> A1 (read-supported linear pair), A2 <-> R (read-closed
+        // circle), and a 0-read GFA path A1+ R+ A2+ generating a 1-read synthetic topological
+        // bridge. Canonical ordering explores A0/A1 before A2; open_to must not let that
+        // topological bridge forbid ending [A0+, R+, A1+] open so [A2+, R+] can close.
+        let gfa = gfa_text(
+            &[("A0", 500), ("A1", 500), ("A2", 500), ("R", 200)],
+            &[("A0+", "R+"), ("R+", "A1+"), ("A1+", "R+"), ("R+", "A2+"), ("A2+", "R+")],
+        );
+        let dir = std::env::temp_dir().join(format!("ovasm-topo-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gp = dir.join("g.gfa");
+        let ep = dir.join("e.json");
+        let mp = dir.join("m.fa");
+        let lp = dir.join("l.json");
+        std::fs::write(&gp, &gfa).unwrap();
+        let mut ev = model_evidence(
+            &gfa,
+            &["R"],
+            &[("A0+", "R+", 100), ("R+", "A1+", 100), ("A2+", "R+", 150), ("R+", "A2+", 150)],
+            &[("A0+ R+ A1+", 100), ("A2+ R+ A2+", 150)],
+        );
+        ev["segment_depths"] = json!({"A0": 100.0, "A1": 100.0, "A2": 100.0, "R": 200.0});
+        ev["median_depth"] = json!(100.0);
+        std::fs::write(&ep, ev.to_string()).unwrap();
+
+        let graph = parse_gfa(&gp).unwrap();
+        let (br, _) = bridges(&graph, &ev, &[false, false, false, true], 2).unwrap();
+        assert!(
+            br.iter().any(|b| b.topological && b.walk == [(1, true), (3, true), (2, true)]),
+            "fixture must generate a synthetic topological bridge from A1+ to A2+"
+        );
+
+        let params = LinearizeParams {
+            min_reads: 2,
+            max_steps: 5000,
+            adaptive_steps: false,
+            max_molecules: 0,
+            max_alternatives: 5,
+            optional_below: 0.5,
+        };
+        let rep = run(&gp, &ep, params, &mp, None, &lp).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let best = rep.components[0].best.as_ref().unwrap();
+        let summary: Vec<_> = best.molecules.iter().map(|m| (m.circular, m.length, &m.path)).collect();
+        assert_eq!(best.molecules.len(), 2, "{summary:?}");
+        assert!(
+            best.molecules.iter().any(|m| m.circular && m.path.contains("A2+") && m.length == 700),
+            "expected independent closed A2+ circle: {summary:?}"
+        );
+        assert_eq!(best.topological_bridges, 0);
+    }
+
+    #[test]
+    fn partial_paths_close_strong_internal_subcycles_and_retain_tails() {
+        // Chain T0 -> C1 -> C2 -> C3 -> T4 with strong closing bridge C3 -> C1: must emit
+        // circle [C1, C2, C3] and linear tails [T0] and [T4], covering every required anchor once.
+        let g = anchors_graph(
+            &["T0", "C1", "C2", "C3", "T4"],
+            &[
+                ((0, true), (1, true)),
+                ((1, true), (2, true)),
+                ((2, true), (3, true)),
+                ((3, true), (4, true)),
+                ((3, true), (1, true)),
+            ],
+        );
+        let ev = json!({
+            "repeat_segments": [],
+            "phased_paths": [],
+            "links": link_reads(&[
+                ("T0+", "C1+", 12),
+                ("C1+", "C2+", 50),
+                ("C2+", "C3+", 45),
+                ("C3+", "T4+", 10),
+                ("C3+", "C1+", 40),
+            ]),
+        });
+        let (br, _) = bridges(&g, &ev, &[false; 5], 2).unwrap();
+        let frac = exit_fractions(&br);
+        let paths = partial_paths(5, &[0, 1, 2, 3, 4], &[false; 5], &br, &frac);
+        let mut walks: Vec<(bool, Vec<Oriented>)> =
+            paths.iter().map(|f| (f.circular, candidate_walk(&br, f))).collect();
+        walks.sort_by_key(|(_, w)| w[0].0);
+        assert_eq!(
+            walks,
+            vec![
+                (false, vec![(0, true)]),
+                (true, vec![(1, true), (2, true), (3, true)]),
+                (false, vec![(4, true)]),
+            ]
+        );
+
+        // Also check self-loop tail peeling alongside a chain whose only closing bridge is weak (<2).
+        let g2 = anchors_graph(
+            &["A", "B", "C", "D"],
+            &[
+                ((0, true), (1, true)),
+                ((1, true), (1, true)),
+                ((2, true), (3, true)),
+                ((3, true), (2, true)),
+            ],
+        );
+        let ev2 = json!({
+            "repeat_segments": [],
+            "phased_paths": [],
+            "links": link_reads(&[("A+", "B+", 50), ("B+", "B+", 40), ("C+", "D+", 50), ("D+", "C+", 1)]),
+        });
+        let (br2, _) = bridges(&g2, &ev2, &[false; 4], 2).unwrap();
+        let frac2 = exit_fractions(&br2);
+        let paths2 = partial_paths(4, &[0, 1, 2, 3], &[false; 4], &br2, &frac2);
+        let mut walks2: Vec<(bool, Vec<Oriented>)> =
+            paths2.iter().map(|f| (f.circular, candidate_walk(&br2, f))).collect();
+        walks2.sort_by_key(|(_, w)| w[0].0);
+        assert_eq!(
+            walks2,
+            vec![
+                (false, vec![(0, true)]),
+                (true, vec![(1, true)]),
+                (false, vec![(2, true), (3, true)]),
+            ]
+        );
     }
 }
