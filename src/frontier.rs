@@ -66,6 +66,10 @@ pub struct Params {
     /// family the next k-mer holds the family's copies besides the organelle's, while the
     /// organelle's own gaps go on at its depth. Infinite: none held for depth alone.
     pub deep_end: f64,
+    /// Highest G+C share of a newly walked (not `known`) k-mer; `None`: any. Only the high-copy
+    /// plastid's AT-spacer bridges (`recruit::run_plastid_shallow_bridges`) set it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_gc_frac: Option<f64>,
 }
 
 impl Default for Params {
@@ -79,6 +83,7 @@ impl Default for Params {
             max_fold: 2.0,
             max_ends: usize::MAX,
             deep_end: f64::INFINITY,
+            max_gc_frac: None,
         }
     }
 }
@@ -530,7 +535,7 @@ pub fn extend_from_kmers(
                 .filter_map(|y| {
                     w.successors(y)
                         .into_iter()
-                        .filter(|&s| !known.contains(&w.canonical(s)))
+                        .filter(|&s| !known.contains(&w.canonical(s)) && gc_ok(w, s, p.max_gc_frac))
                         .map(|s| counts.get(w.canonical(s)))
                         .filter(|&c| at_depth(c))
                         .max()
@@ -589,6 +594,19 @@ pub(crate) fn substitution_error(counts: &KmerCounts, x: u64, fold: f64) -> bool
             f64::from(counts.get(w.canonical(y))) > fold * c
         })
     })
+}
+
+/// Whether k-mer `x` holds at most `max_gc_frac` of its bases as G or C (always, without one).
+#[inline]
+fn gc_ok(w: Words, x: u64, max_gc_frac: Option<f64>) -> bool {
+    match max_gc_frac {
+        None => true,
+        Some(max_gc) => {
+            let v = x & w.mask;
+            let gc = ((v ^ (v >> 1)) & 0x5555_5555_5555_5555 & w.mask).count_ones();
+            f64::from(gc) <= max_gc * (w.k as f64)
+        }
+    }
 }
 
 /// The target's depth band from its depth (`Extension::depth`, `floor`, `ceiling`); None, with
@@ -754,6 +772,7 @@ fn walk(
             let next: Vec<(u64, u32)> = w
                 .successors(word)
                 .into_iter()
+                .filter(|&x| known.contains(&w.canonical(x)) || gc_ok(w, x, p.max_gc_frac))
                 .map(|x| (x, counts.get(w.canonical(x))))
                 .filter(|&(_, c)| at_depth(c))
                 .collect();

@@ -1584,9 +1584,8 @@ const KMER_GATE_FLOOR_MAX: f64 = 0.5;
 /// 2,618 unitigs; the mitochondrion's recall fell from 0.77 to 0.02.
 fn kmer_gate_floor(counts: &mut [u32], depth: f64) -> f64 {
     let low = KMER_GATE_FLOOR * depth;
-    counts.sort_unstable();
+    let nuclear = kmer_library_nuclear_depth(counts);
     let solid: Vec<u32> = counts.iter().copied().filter(|&c| c >= 3).collect();
-    let nuclear = crate::assemble::sequence_depth(&solid);
     let high = KMER_GATE_FLOOR_MAX * depth;
     if solid.is_empty() || nuclear <= 0.0 || nuclear >= high {
         return low;
@@ -1681,6 +1680,61 @@ fn kmer_frontier(
     drop(known);
     let added = ext.sequences.iter().map(|s| bait.add_sequence_counted(t, s)).sum();
     (ext, added)
+}
+
+/// The library's nuclear k-mer depth: the depth of its sampled k-mers counted at least three
+/// times (`kmer_gate_floor`, `run_plastid_shallow_bridges`). Sorts `counts`.
+fn kmer_library_nuclear_depth(counts: &mut [u32]) -> f64 {
+    counts.sort_unstable();
+    let solid: Vec<u32> = counts.iter().copied().filter(|&c| c >= 3).collect();
+    if solid.is_empty() { 0.0 } else { crate::assemble::sequence_depth(&solid) }
+}
+
+/// A plastid is walked again for its AT-rich spacers (`run_plastid_shallow_bridges`) only at a
+/// k-mer depth of at least this and `PLASTID_BRIDGE_NUC_FOLD` times the nucleus. The spacers of a
+/// deep plastid (ZM4 11,200x, JN-L 14,200x, rice 4,400x at k 21) fall to a few per cent of its
+/// depth where Illumina's GC bias thins AT runs, under the walk's band (`walk_params`), and the
+/// plastid broke there into pieces (ZM4 10 pieces of 0.987); at 1,200x a k-mer at 2% of the depth
+/// is still seen 24 times, while below it the same share is within the error tail.
+const PLASTID_BRIDGE_MIN_DEPTH: f64 = 1_200.0;
+/// ... and at least this many times the nuclear k-mer depth, so that its lowered floor (at least
+/// `PLASTID_BRIDGE_NUC_FLOOR` nuclear copies) stays above any low-copy nuclear repeat.
+const PLASTID_BRIDGE_NUC_FOLD: f64 = 20.0;
+/// The two bridge walks: (share of the depth, nuclear copies, absolute floor, highest G+C share).
+/// The first reaches AT spacers (at most 7 of 21 bases G or C, below any plastid gene's GC) down
+/// to 2% of the depth; the second, moderately AT stretches (9 of 21) down to 8%. Each walk only
+/// keeps the bridges that rejoin the plastid's own k-mers (`frontier::Params`, `known`).
+const PLASTID_BRIDGES: [(f64, f64, f64, f64); 2] = [(0.02, 8.0, 30.0, 7.0 / 21.0 + 1e-9), (0.08, 10.0, 50.0, 9.0 / 21.0 + 1e-9)];
+/// Most new k-mers a bridge walk takes from one end.
+const PLASTID_BRIDGE_MAX_PER_END: usize = 2_000;
+
+/// Walks a deep plastid's ends again below its band for AT-rich bridges (`PLASTID_BRIDGES`):
+/// from agent/sr-win13-pt-agy 856f8fc (Antigravity), its normal-pass branch only. ZM4's plastid
+/// went from 10 pieces (0.987) to one circle (0.9994).
+fn run_plastid_shallow_bridges(table: &crate::frontier::KmerCounts, bait: &mut BaitSet, t: usize, d: f64, nuclear: f64, it: usize) -> usize {
+    let mut added = 0;
+    for (share, copies, abs, max_gc) in PLASTID_BRIDGES {
+        let floor = (share * d).max(copies * nuclear).max(abs);
+        let known = bait.target_kmers(t);
+        let budget = size_cap(&bait.targets[t].name).unwrap_or(KMER_FRONTIER_BUDGET) as usize;
+        let p = crate::frontier::Params {
+            floor: floor / d,
+            max_per_end: PLASTID_BRIDGE_MAX_PER_END,
+            max_gc_frac: Some(max_gc),
+            ..crate::frontier::Params::default()
+        };
+        let ext = crate::frontier::extend_from_kmers(table, &known, d, budget, &p);
+        drop(known);
+        let n: usize = ext.sequences.iter().map(|s| bait.add_sequence_counted(t, s)).sum();
+        if n > 0 {
+            added += n;
+            eprintln!(
+                "[ovasm] k-mer frontier {} pass {}: shallow AT bridges (floor {:.0}, gc<={:.0}%, nuclear {:.1}): {} ends, {} rejoined, {} new {}-mers ({} bp)",
+                bait.targets[t].name, it + 1, ext.floor, max_gc * 100.0, nuclear, ext.ends, ext.joins, ext.new_kmers, bait.k, ext.unitig_bases
+            );
+        }
+    }
+    added
 }
 
 /// The frontier walk's band at a target's `depth`: the walk's own share of the depth, or the
@@ -2638,6 +2692,8 @@ pub(crate) fn run_with_options(
     // and the bait k-mers at its depth when the table was counted, the first pass's bound on its
     // gain (`previous_gain`)
     let mut kmer_present: Vec<Option<usize>> = vec![None; n_targets];
+    // the library's nuclear k-mer depth (`kmer_library_nuclear_depth`)
+    let mut kmer_nuclear_depth: f64 = 0.0;
     let mut gpu =(crate::gpu::requested() && replay.is_some() && cfg.iterations > 1)
         .then(|| match crate::gpu::Gpu::open() {
             Ok(g) => {
@@ -2732,6 +2788,7 @@ pub(crate) fn run_with_options(
             };
             let table = crate::frontier::KmerCounts::from_source(source, KMER_GATE_SLOTS_LOG2, bait.k)?;
             let mut library: Vec<u32> = table.sampled.iter().map(|&km| table.get(km)).collect();
+            kmer_nuclear_depth = kmer_library_nuclear_depth(&mut library);
             for t in 0..n_targets {
                 let reads = res.all_sample[t].reads();
                 kmer_target_depth[t] = kmer_depth(&table, &bait, t, &reads, false);
@@ -2813,6 +2870,10 @@ pub(crate) fn run_with_options(
                 } else if ext.skipped.is_none() {
                     closing[t] = walk_ends[t].is_some_and(|e| ext.ends < e);
                     walk_ends[t] = Some(ext.ends);
+                    let nuclear = gate.as_ref().map_or(0.0, |g| f64::from(g.nuclear_peak_depth)).max(kmer_nuclear_depth);
+                    if n_targets >= 2 && bait.targets[t].name == "plastid" && d >= PLASTID_BRIDGE_MIN_DEPTH && nuclear > 0.0 && d >= PLASTID_BRIDGE_NUC_FOLD * nuclear {
+                        walked[t] += run_plastid_shallow_bridges(table, &mut bait, t, d, nuclear, it);
+                    }
                 }
                 eprintln!(
                     "[ovasm] k-mer frontier {} pass {}: depth {d:.0}, {} ends, {} extended, {} new {}-mers in {} pieces ({} bp){}{}",
