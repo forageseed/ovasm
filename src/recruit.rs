@@ -1953,6 +1953,17 @@ fn cap_read_depth(sketch: Option<f64>, kmer: Option<f64>, max: f64) -> (Option<f
     }
 }
 
+/// Cap an observed `read_depth` by the target's established `core_depth` so mid-copy repeats
+/// (< `HIGH_COPY_FOLD` above core) recruited in later passes cannot drift the target's depth
+/// upward, raise leftover bootstrap floors out of single-copy range, or over-downsample true
+/// organelle reads under `max_read_depth`.
+fn bounded_read_depth(read: Option<f64>, core: Option<f64>) -> Option<f64> {
+    match (read, core) {
+        (Some(d), Some(c)) if c > 0.0 => Some(d.min(c)),
+        (r, _) => r,
+    }
+}
+
 fn kmer_read_depth(kmer_depth: f64, reads: u64, bases: u64, k: usize) -> Option<f64> {
     let len = bases as f64 / reads.max(1) as f64;
     (len > k as f64).then(|| kmer_depth * len / (len - k as f64 + 1.0))
@@ -2899,6 +2910,9 @@ pub(crate) fn run_with_options_and_gate(
         && (cfg.iterations.max(1) > 1 || cfg.max_read_depth.is_some()))
     .then(crate::seedfree::GateSketch::default);
     let mut core_depth: Vec<Option<f64>> = vec![None; n_targets];
+    // Ceiling on `core_depth` across established-leftover bootstraps: allows a genuinely
+    // shallower subgenome to lower `core_depth`, never upward repeat drift.
+    let mut core_cap: Vec<Option<f64>> = vec![None; n_targets];
     // the last core depth each target had, for `TandemCheck`: a bootstrap forgets core_depth
     // until the reads it then recruits are measured, but a satellite is as deep as before
     let mut tandem_core: Vec<Option<f64>> = vec![None; n_targets];
@@ -3119,7 +3133,7 @@ pub(crate) fn run_with_options_and_gate(
         }
         for t in 0..n_targets {
             if core_depth[t].is_none() && depths.measured[t] >= CORE_MIN_READS {
-                core_depth[t] = depths.read[t];
+                core_depth[t] = bounded_read_depth(depths.read[t], core_cap[t]);
             }
             if core_depth[t].is_some() {
                 tandem_core[t] = core_depth[t];
@@ -3593,8 +3607,9 @@ pub(crate) fn run_with_options_and_gate(
                     numt_ready = true;
                 }
                 let g = gate.as_ref().expect("built above");
+                let ref_depth = bounded_read_depth(depths.read[t], core_depth[t]);
                 let floor = if depths.measured[t] >= BOOTSTRAP_DEPTH_MIN_READS {
-                    BOOTSTRAP_DEPTH_FLOOR * depths.read[t].unwrap_or(0.0)
+                    BOOTSTRAP_DEPTH_FLOOR * ref_depth.unwrap_or(0.0)
                 } else {
                     0.0
                 };
@@ -3625,7 +3640,7 @@ pub(crate) fn run_with_options_and_gate(
                 let (picked, keys) = if picked.len() as u64 > res.recruited[t].reads && boot_used[t].is_empty() {
                     (picked, keys)
                 } else {
-                    let Some(own) = depths.read[t]
+                    let Some(own) = ref_depth
                         .filter(|_| !leftovers_judged[t] && bait.targets[t].name == LEFTOVER_TARGET)
                     else {
                         continue;
@@ -3820,6 +3835,9 @@ pub(crate) fn run_with_options_and_gate(
                 // core depth is that of the reads it now recruits
                 saturated[t] = false;
                 stopped[t] = None;
+                if established_leftovers {
+                    core_cap[t] = bounded_read_depth(core_depth[t], core_cap[t]);
+                }
                 core_depth[t] = None;
             }
         }
@@ -4061,7 +4079,8 @@ pub(crate) fn run_with_options_and_gate(
             cap(d / depth, "target_depth");
         }
         let kmer_depth = kmer_target_depth[t].and_then(|d| kmer_read_depth(d, counts.reads, counts.bases, bait.k));
-        let judged = cfg.max_read_depth.map(|max| cap_read_depth(final_depths.read[t], kmer_depth, max));
+        let final_cap_read = bounded_read_depth(final_depths.read[t], core_depth[t]);
+        let judged = cfg.max_read_depth.map(|max| cap_read_depth(final_cap_read, kmer_depth, max));
         if let (Some(max), Some((Some(d), _))) = (cfg.max_read_depth, judged) {
             if d > max {
                 cap(max / d, "max_read_depth");
@@ -7204,5 +7223,76 @@ mod tests {
         // Carex (923/441=2.09) and Acer (1620/516=3.14) still rejected
         assert!(!new_sequence_at_depth(&mut spread([53, 214, 441, 923, 2338]), 723.0));
         assert!(!new_sequence_at_depth(&mut spread([60, 300, 516, 1620, 3000]), 1030.0));
+    }
+
+    #[test]
+    fn drifted_read_depth_is_bounded_by_core_depth_for_leftover_own_and_cap() {
+        assert_eq!(bounded_read_depth(Some(6008.0), Some(1546.0)), Some(1546.0));
+        assert_eq!(bounded_read_depth(Some(113.0), Some(169.0)), Some(113.0));
+        assert_eq!(bounded_read_depth(Some(500.0), None), Some(500.0));
+
+        // 20 kb main mt circle at 100x + 10 kb second mt circle at 100x sharing a 1.5 kb gene.
+        // An 8 kb repeat at 500x (< HIGH_COPY_FOLD = 10x core) shares a 2.5 kb block with `main`
+        // so Pass 1 sets core_depth ~100x across `main`, then Pass 2+ extends around the 8 kb
+        // repeat (1,334 reads > 667 main reads), drifting raw `depths.read[mt]` to ~500x.
+        // Bounding by `core_depth[mt]` keeps leftover floors/bands at ~100x (rescuing `second`)
+        // and prevents `max_read_depth = 50.0` from downsampling `main` by 50/500 = 10%.
+        let mut main = pseudo_random(20_000, 701);
+        let mut second = pseudo_random(10_000, 709);
+        let mut mid_repeat = pseudo_random(8_000, 719);
+        let nuclear = pseudo_random(300_000, 733);
+        let gene = pseudo_random(1_500, 743);
+        let rpt_junc = pseudo_random(2_500, 751);
+        second[4000..5500].copy_from_slice(&gene);
+        main[15_000..17_500].copy_from_slice(&rpt_junc);
+        mid_repeat[0..2500].copy_from_slice(&rpt_junc);
+
+        let mut fasta = circle_reads(&main, 30, "m"); // 100x, 667 reads
+        fasta.push_str(&circle_reads(&second, 30, "s")); // 100x, 334 reads
+        fasta.push_str(&circle_reads(&mid_repeat, 6, "r")); // 500x, 1,334 reads (> 667 main reads)
+        fasta.push_str(&linear_reads(&nuclear, 1500, "n")); // 2x nuclear
+
+        let dir = std::env::temp_dir().join(format!("ovasm-drift-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("reads.fa");
+        std::fs::write(&fa, fasta).unwrap();
+
+        let mut bait = BaitSet::new(21);
+        let m = bait.target("mitochondrion").unwrap();
+        bait.add_sequence(m, &main);
+        bait.add_sequence(m, &gene);
+        bait.targets[m].seed_length = (main.len() + second.len()) as u64;
+        let mut cfg = test_config(&fa, dir.join("out"), 40, true);
+        cfg.bootstrap = true;
+        cfg.nuclear_depth = Some(2);
+        cfg.extend_depth = 200.0;
+        cfg.saturation = 0.05;
+        cfg.max_read_depth = Some(50.0);
+        let rep = run(bait, cfg).unwrap();
+        let out = &rep.outputs[m].output;
+        assert!(
+            rep.core_depth[m].is_some_and(|c| (c - 100.0).abs() < 25.0),
+            "core={:?}",
+            rep.core_depth
+        );
+        assert!(
+            rep.outputs[m].read_depth.unwrap_or(0.0) > 250.0,
+            "expected repeat drift in raw read_depth: {:?}",
+            rep.outputs[m].read_depth
+        );
+        assert_ne!(rep.outputs[m].stop_reason, "bootstrap_limit", "warnings: {:?}", rep.warnings);
+        let s_kept = count_reads(out, b's');
+        let m_kept = count_reads(out, b'm');
+        assert!(
+            (110..=230).contains(&s_kept),
+            "second circle rescued and capped around 50% (100x -> 50x), got {s_kept}"
+        );
+        assert!(
+            (240..=430).contains(&m_kept),
+            "main circle capped around 50% (not 50/500=10%), got {m_kept}"
+        );
+        assert_eq!(count_reads(out, b'n'), 0);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
