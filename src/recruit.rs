@@ -2603,6 +2603,22 @@ fn pt_kmer_guard(bait: &BaitSet, t: usize, core_depth: &[Option<f64>]) -> Option
     (pt_mask != 0).then_some(pt_mask)
 }
 
+/// The read depths of the mitochondrion's own sequence while `pt_kmer_guard` holds (`pt_mask`):
+/// `LEFTOVER_DEPTH` times its core depth, kept below half the shallowest guarded plastid's depth.
+/// The guard holds only for a plastid at five times the mitochondrion or more, so the band
+/// never reaches a read of the plastid itself, nor a read inside an insertion identical to it
+/// (the plastid's reads add their depth to every k-mer the two share).
+fn mt_depth_band(core_depth: &[Option<f64>], t: usize, pt_mask: u8) -> Option<(f64, f64)> {
+    let d_mt = core_depth.get(t).copied().flatten()?;
+    let d_pt = (0..core_depth.len())
+        .filter(|&u| pt_mask & (1u8 << u) != 0)
+        .filter_map(|u| core_depth[u])
+        .fold(f64::INFINITY, f64::min);
+    let hi = (LEFTOVER_DEPTH.1 * d_mt).min(0.5 * d_pt);
+    let lo = LEFTOVER_DEPTH.0 * d_mt;
+    (lo < hi).then_some((lo, hi))
+}
+
 /// Minimum length (bp) of `t`-exclusive blocks required on BOTH sides of a plastid-only block
 /// to certify an embedded MTPT read over a one-sided chimeric ligation (`mt + pt`).
 const BRACKETED_MT_FLANK_MIN: usize = 300;
@@ -2704,7 +2720,14 @@ fn insert_solid_kmers(k: usize, reads: Vec<&[u8]>, min_count: u32, out: &mut FxH
 /// - `allow_bracketed = Some(min_br)`: at least `min_br` reads in `reads` carrying `t`-exclusive
 ///   sequence (`>= 300 bp`) bracketing BOTH sides of a plastid-only block (embedded MTPTs); or
 /// - `min_bridge_count = Some(min_count)`: at least `min_count` reads in `reads` carrying verified
-///   `t`-exclusive sequence (`exclusive_longest[t] >= numt_min_block`).
+///   `t`-exclusive sequence (`exclusive_longest[t] >= numt_min_block`); or
+/// - `at_mt_depth = Some((gate, band, min_count))`: at least `min_count` reads whose median sketch
+///   depth lies in `band` (`mt_depth_band`), the mitochondrion's own depth. A k-mer the bait shares
+///   with the plastid but that only reads at the mitochondrion's depth carry is the
+///   mitochondrion's: the plastid's reads would stand at five times that or more. Without it the
+///   guard stopped extension inside the mitochondrion wherever plastid-shared k-mers lay longer
+///   than a read (0ad61bb): Rubus caesius lost 22.5 kb and both circles (423,345 -> 400,850 bp),
+///   Euphorbia lathyris 37 kb, their reads left at about 400x in the NUMT candidates.
 fn filter_pt_owned_kmers(
     bait: &BaitSet,
     t: usize,
@@ -2713,6 +2736,7 @@ fn filter_pt_owned_kmers(
     reads: &[&[u8]],
     min_bridge_count: Option<u32>,
     allow_bracketed: Option<u32>,
+    at_mt_depth: Option<(&DepthGate, (f64, f64), u32)>,
     kmers: &mut Vec<u64>,
 ) {
     if !kmers.iter().any(|&km| bait.get(km) & pt_mask != 0) {
@@ -2739,6 +2763,14 @@ fn filter_pt_owned_kmers(
             .filter(|s| target_hits(s, bait, p.block_gap).exclusive_longest[t] >= min_excl)
             .collect();
         insert_solid_kmers(bait.k, verified, min_count, &mut allowed_pt);
+    }
+    if let Some((gate, (lo, hi), min_count)) = at_mt_depth {
+        let at_depth: Vec<&[u8]> = reads
+            .par_iter()
+            .copied()
+            .filter(|s| gate.median_depth(s).is_some_and(|d| d >= lo && d <= hi))
+            .collect();
+        insert_solid_kmers(bait.k, at_depth, min_count, &mut allowed_pt);
     }
     if allowed_pt.is_empty() {
         kmers.retain(|&km| bait.get(km) & pt_mask == 0);
@@ -3333,7 +3365,9 @@ pub(crate) fn run_with_options_and_gate(
                         let min_bridge = cfg.extend_min_count.max(
                             ((0.20 * eff_mt).round() as u32).clamp(cfg.extend_min_count, 50),
                         );
-                        filter_pt_owned_kmers(&bait, t, &cfg.params, pt_mask, &reads, Some(min_bridge), Some(cfg.extend_min_count), &mut new);
+                        let at_mt_depth = gate.as_ref().zip(mt_depth_band(&core_depth, t, pt_mask))
+                            .map(|(g, band)| (g, band, cfg.extend_min_count));
+                        filter_pt_owned_kmers(&bait, t, &cfg.params, pt_mask, &reads, Some(min_bridge), Some(cfg.extend_min_count), at_mt_depth, &mut new);
                     }
                     if run_guard {
                         let before = new.len();
@@ -3545,7 +3579,8 @@ pub(crate) fn run_with_options_and_gate(
                             new.dedup();
                         }
                         if let Some(pt_mask) = pt_guard {
-                            filter_pt_owned_kmers(&bait, t, &cfg.params, pt_mask, &picked, None, Some(cfg.extend_min_count), &mut new);
+                            let at_mt_depth = mt_depth_band(&core_depth, t, pt_mask).map(|band| (g, band, cfg.extend_min_count));
+                            filter_pt_owned_kmers(&bait, t, &cfg.params, pt_mask, &picked, None, Some(cfg.extend_min_count), at_mt_depth, &mut new);
                         }
                         if run_frontier_guard {
                             keep_at_target_depth(kmer_table.as_ref(), kmer_target_depth[t], kmer_floor[t], &mut new);
@@ -3707,7 +3742,7 @@ pub(crate) fn run_with_options_and_gate(
                     let unique = unique_bootstrap_sequences(&picked);
                     let mut kmers = bait.new_from_reads(t, unique.iter().copied(), 2);
                     if let Some(pt_mask) = pt_guard {
-                        filter_pt_owned_kmers(&bait, t, &cfg.params, pt_mask, &unique, None, None, &mut kmers);
+                        filter_pt_owned_kmers(&bait, t, &cfg.params, pt_mask, &unique, None, None, None, &mut kmers);
                     }
                     if runaway_bait_gain(Some(leftover_boot_gain[t]), kmers.len(), bait.target_kmer_count(t)) {
                         saturated[t] = true;
@@ -3730,7 +3765,7 @@ pub(crate) fn run_with_options_and_gate(
                         let picked_slices: Vec<&[u8]> = picked.iter().map(Vec::as_slice).collect();
                         let mut new_kmers = bait.new_from_reads(t, picked_slices.iter().copied(), 2);
                         if let Some(pt_mask) = pt_guard {
-                            filter_pt_owned_kmers(&bait, t, &cfg.params, pt_mask, &picked_slices, None, None, &mut new_kmers);
+                            filter_pt_owned_kmers(&bait, t, &cfg.params, pt_mask, &picked_slices, None, None, None, &mut new_kmers);
                         }
                         let solid = new_kmers.len();
                         let longest = picked.iter().map(Vec::len).max().unwrap_or(0);
@@ -3810,7 +3845,7 @@ pub(crate) fn run_with_options_and_gate(
                     } else if let Some(pt_mask) = pt_guard {
                         let picked_slices: Vec<&[u8]> = picked.iter().map(Vec::as_slice).collect();
                         let mut kmers = bait.new_from_reads(t, picked_slices.iter().copied(), 1);
-                        filter_pt_owned_kmers(&bait, t, &cfg.params, pt_mask, &picked_slices, None, None, &mut kmers);
+                        filter_pt_owned_kmers(&bait, t, &cfg.params, pt_mask, &picked_slices, None, None, None, &mut kmers);
                         added[t] += bait.add_kmers(t, &kmers);
                     } else {
                         for seq in &picked {
@@ -5013,6 +5048,20 @@ mod tests {
         let bait = bait_from(&genome, 15);
         let nuclear = pseudo_random(500, 99);
         assert_eq!(classify(&nuclear, &bait, &params()).0, Call::Other);
+    }
+
+    #[test]
+    fn mt_depth_band_stays_below_the_plastid() {
+        // Rubus caesius: mitochondrion 531x, plastid 6,445x
+        let core = [Some(531.0), Some(6445.0)];
+        let (lo, hi) = mt_depth_band(&core, 0, 0b10).unwrap();
+        assert!((lo - 265.5).abs() < 1e-9 && (hi - 1062.0).abs() < 1e-9);
+        // a plastid at exactly five times: the band ends at half its depth
+        let core = [Some(100.0), Some(500.0)];
+        assert_eq!(mt_depth_band(&core, 0, 0b10), Some((50.0, 200.0)));
+        let core = [Some(100.0), Some(150.0)];
+        assert_eq!(mt_depth_band(&core, 0, 0b10), Some((50.0, 75.0)));
+        assert_eq!(mt_depth_band(&[None, Some(500.0)], 0, 0b10), None);
     }
 
     #[test]
@@ -7093,24 +7142,24 @@ mod tests {
 
         // Reads lacking mt-exclusive sequence cannot add `new_pt` (plastid-owned) k-mers
         let mut km_pt_only = bait.new_from_reads(mt, [&pure_pt_read[..]; 3], 3);
-        filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &[&pure_pt_read[..]; 3], Some(3), Some(3), &mut km_pt_only);
+        filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &[&pure_pt_read[..]; 3], Some(3), Some(3), None, &mut km_pt_only);
         assert!(km_pt_only.is_empty(), "pure plastid k-mers must be blocked");
 
         // Frontier/bootstrap strictly strips plastid-owned k-mers on one-sided chimera reads
         let mut km_frontier = bait.new_from_reads(mt, [&trans_read[..]; 3], 3);
         assert!(km_frontier.iter().any(|&km| bait.get(km) & pt_mask != 0));
-        filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &[&trans_read[..]; 3], None, Some(3), &mut km_frontier);
+        filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &[&trans_read[..]; 3], None, Some(3), None, &mut km_frontier);
         assert!(km_frontier.iter().all(|&km| bait.get(km) & pt_mask == 0), "frontier must strip pt-owned k-mers on 1-sided chimeras");
 
         // Random chimeras below proportional bridge threshold (e.g. 3 < 10) are blocked in normal extension
         let mut km_low = bait.new_from_reads(mt, [&trans_read[..]; 3], 3);
-        filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &[&trans_read[..]; 3], Some(10), Some(3), &mut km_low);
+        filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &[&trans_read[..]; 3], Some(10), Some(3), None, &mut km_low);
         assert!(km_low.iter().all(|&km| bait.get(km) & pt_mask == 0), "low-count random chimera overlap must be blocked");
 
         // Reads carrying >= 1000 bp verified mt-exclusive sequence at sufficient depth CAN bridge MTPT
         let mut km_trans = bait.new_from_reads(mt, [&trans_read[..]; 3], 3);
         let before = km_trans.len();
-        filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &[&trans_read[..]; 3], Some(3), Some(3), &mut km_trans);
+        filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &[&trans_read[..]; 3], Some(3), Some(3), None, &mut km_trans);
         assert_eq!(km_trans.len(), before);
 
         // Embedded MTPTs bracketed on BOTH sides by >= 300 bp mt-exclusive sequence pass even in frontier mode (None, Some(3))
@@ -7122,7 +7171,7 @@ mod tests {
         assert!(!has_bracketed_mt_flanks(&trans_read, &bait, mt, pt_mask, p.block_gap, BRACKETED_MT_FLANK_MIN));
         let mut km_bracket = bait.new_from_reads(mt, [&bracketed_read[..]; 3], 3);
         assert!(km_bracket.iter().any(|&km| bait.get(km) & pt_mask != 0));
-        filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &[&bracketed_read[..]; 3], None, Some(3), &mut km_bracket);
+        filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &[&bracketed_read[..]; 3], None, Some(3), None, &mut km_bracket);
         assert!(km_bracket.iter().any(|&km| bait.get(km) & pt_mask != 0), "bracketed embedded MTPT must survive frontier filter");
     }
 
