@@ -743,7 +743,48 @@ pub fn read_batches(
     (rx, merger)
 }
 
-/// Read one FASTA/FASTQ(.gz) file into batches of about `BATCH_BASES` bases.
+/// Longest read `adapter_start` looks at: Illumina reads are at most 2x300 bp; long reads carry no
+/// read-through adapter (their adapters are cut by the instrument), so they are never touched.
+const ADAPTER_READ_MAX: usize = 600;
+/// The start of the adapter both mates of an Illumina pair read on into once the insert is shorter
+/// than the read: TruSeq's (its common part on both mates) and Nextera's mosaic end. Oat
+/// SAMEA111508749 (Nextera, 2x151): 32% of its reads carried the mosaic end, 4% within their first 25
+/// bases; its organelle k-mers at k 77 and up were cut short by the adapter's, and no k gave its
+/// plastid (136 kb at 180x) a graph of more than 9.8 kb.
+const ADAPTERS: [&[u8]; 2] = [b"AGATCGGAAGAGC", b"CTGTCTCTTATACACATCT"];
+/// Fewest bases of an adapter's start at a read's end that cut it there: at 10 bases a chance match
+/// is about one read in 500,000 (4^10 / 2 adapters), a few hundred bases of a library.
+const ADAPTER_TAIL_MIN: usize = 10;
+/// A read cut shorter than this is left out: shorter than the bait's k-mers (k 21), it could neither
+/// be recruited nor counted.
+const ADAPTER_KEEP_MIN: usize = 21;
+
+/// Where adapter read-through starts in a short read (`ADAPTERS`): the first whole adapter start, or
+/// at least `ADAPTER_TAIL_MIN` bases of one at the read's end. `None` for a clean or a long read.
+pub(crate) fn adapter_start(seq: &[u8]) -> Option<usize> {
+    if seq.len() > ADAPTER_READ_MAX {
+        return None;
+    }
+    let mut cut: Option<usize> = None;
+    for a in ADAPTERS {
+        let found = seq.windows(a.len()).position(|w| w.eq_ignore_ascii_case(a)).or_else(|| {
+            (ADAPTER_TAIL_MIN..a.len().min(seq.len() + 1))
+                .rev()
+                .find(|&l| seq[seq.len() - l..].eq_ignore_ascii_case(&a[..l]))
+                .map(|l| seq.len() - l)
+        });
+        if let Some(p) = found {
+            cut = Some(cut.map_or(p, |c| c.min(p)));
+        }
+    }
+    cut
+}
+
+/// The input files whose adapter counts were reported (once each).
+static ADAPTER_REPORTED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Read one FASTA/FASTQ(.gz) file into batches of about `BATCH_BASES` bases; short reads lose any
+/// adapter read-through (`adapter_start`).
 fn read_file(path: &Path, tx: &crossbeam_channel::Sender<Vec<Rec>>) -> Result<()> {
     if crate::methylation::is_bam_path(path) {
         return crate::methylation::stream_bam_file(path, BATCH_BASES, tx);
@@ -751,15 +792,26 @@ fn read_file(path: &Path, tx: &crossbeam_channel::Sender<Vec<Rec>>) -> Result<()
     let mut parser = needletail::parse_fastx_file(path)
         .with_context(|| format!("cannot read {}", path.display()))?;
     let (mut batch, mut bases) = (Vec::new(), 0usize);
+    let (mut reads, mut cut, mut dropped) = (0u64, 0u64, 0u64);
     let mut tp = Instant::now();
     while let Some(record) = parser.next() {
         let record = record.with_context(|| format!("malformed record in {}", path.display()))?;
         bases += record.num_bases();
-        batch.push(Rec {
-            id: record.id().to_vec(),
-            seq: record.seq().into_owned(),
-            qual: record.qual().map(<[u8]>::to_vec),
-        });
+        reads += 1;
+        let mut seq = record.seq().into_owned();
+        let mut qual = record.qual().map(<[u8]>::to_vec);
+        if let Some(c) = adapter_start(&seq) {
+            if c < ADAPTER_KEEP_MIN {
+                dropped += 1;
+                continue;
+            }
+            cut += 1;
+            seq.truncate(c);
+            if let Some(q) = qual.as_mut() {
+                q.truncate(c);
+            }
+        }
+        batch.push(Rec { id: record.id().to_vec(), seq, qual });
         if bases >= BATCH_BASES {
             PROF_PARSE_NS.fetch_add(tp.elapsed().as_nanos() as u64, Relaxed);
             let ts = Instant::now();
@@ -773,6 +825,21 @@ fn read_file(path: &Path, tx: &crossbeam_channel::Sender<Vec<Rec>>) -> Result<()
     }
     if !batch.is_empty() {
         let _ = tx.send(batch);
+    }
+    if cut + dropped > 0 {
+        let mut seen = ADAPTER_REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.iter().any(|p| p == path) {
+            seen.push(path.to_path_buf());
+            eprintln!(
+                "[ovasm] reads: adapter read-through cut from {} of {} reads of {} ({:.1}% touched), {} left out shorter than {} bp",
+                cut,
+                reads,
+                path.display(),
+                100.0 * (cut + dropped) as f64 / reads.max(1) as f64,
+                dropped,
+                ADAPTER_KEEP_MIN
+            );
+        }
     }
     Ok(())
 }
@@ -6515,5 +6582,58 @@ mod tests {
             .map(|r| r.1.as_slice())
             .collect();
         assert_eq!(forward.reads(), expected);
+    }
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    use super::*;
+
+    #[test]
+    fn short_reads_lose_their_adapter_read_through_and_long_reads_are_untouched() {
+        let insert = b"ACGGCCTCTTGTTAATGGAGCATGTGGACTGTTTACCTTACACACTTTGC";
+        let mut r = insert.to_vec();
+        r.extend_from_slice(b"CTGTCTCTTATACACATCTAGATGTGTATAAGAGACAG");
+        assert_eq!(adapter_start(&r), Some(insert.len()), "a whole Nextera mosaic end");
+        let mut t = insert.to_vec();
+        t.extend_from_slice(b"agatcggaagagcacacgtct");
+        assert_eq!(adapter_start(&t), Some(insert.len()), "TruSeq, in lower case");
+        let mut tail = insert.to_vec();
+        tail.extend_from_slice(b"CTGTCTCTTA");
+        assert_eq!(adapter_start(&tail), Some(insert.len()), "10 bases of one at the end");
+        let mut short_tail = insert.to_vec();
+        short_tail.extend_from_slice(b"CTGTCTCTT");
+        assert_eq!(adapter_start(&short_tail), None, "9 bases may be chance");
+        assert_eq!(adapter_start(insert), None);
+        let long: Vec<u8> = r.iter().cycle().take(ADAPTER_READ_MAX + 1).copied().collect();
+        assert_eq!(adapter_start(&long), None, "a long read is never cut");
+    }
+
+    #[test]
+    fn reading_cuts_adapters_and_leaves_out_adapter_dimers() {
+        let dir = std::env::temp_dir().join(format!("ovasm-adapter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("r.fastq");
+        let insert = "ACGGCCTCTTGTTAATGGAGCATGTGGACTGTTTACC";
+        let through = format!("{insert}CTGTCTCTTATACACATCTAGATG");
+        let dimer = "ACGTCTGTCTCTTATACACATCTAGATGTGTATAAG";
+        let q = |s: &str| "F".repeat(s.len());
+        std::fs::write(
+            &p,
+            format!(
+                "@a\n{through}\n+\n{}\n@b\n{dimer}\n+\n{}\n@c\n{insert}\n+\n{}\n",
+                q(&through),
+                q(dimer),
+                q(insert)
+            ),
+        )
+        .unwrap();
+        let (rx, reader) = read_batches(&[p]);
+        let recs: Vec<Rec> = rx.iter().flatten().collect();
+        reader.join().unwrap().unwrap();
+        let got: Vec<(&[u8], usize, usize)> =
+            recs.iter().map(|r| (r.id.as_slice(), r.seq.len(), r.qual.as_ref().unwrap().len())).collect();
+        assert_eq!(got, vec![(&b"a"[..], insert.len(), insert.len()), (&b"c"[..], insert.len(), insert.len())]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
