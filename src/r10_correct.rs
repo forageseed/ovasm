@@ -2513,6 +2513,7 @@ pub fn run_r10(
                 trimmed_bases: chimera_trimmed,
             },
             seconds: secs,
+            local_tiers: Vec::new(),
         });
 
         hpc_reads = next_reads;

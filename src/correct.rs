@@ -45,6 +45,75 @@ pub struct CorrectParams {
     /// Auto threshold: at least this fraction of the solid k-mers' peak count. Systematic
     /// errors recur in many reads and pass the histogram valley in later rounds.
     pub peak_fraction: f64,
+    /// Judge each read against a threshold from its own k-mer depth (high-error self-correction):
+    /// a stretch at a fifth of the organelle's depth has no k-mer at the global threshold and was
+    /// trimmed away whole (Nipponbare CLR: 76 kb at 24-88x beside 283x elsewhere).
+    pub local_depth: bool,
+}
+
+/// Depth tiers below the global solid threshold: tier `t` uses `min_count >> t`. Two halvings
+/// reach the organelle stretches a bait finds late (Nipponbare CLR: a fifth of the depth); a
+/// nuclear read in the pool (1-2% of it) stays below and is trimmed, as without tiers. Four
+/// halvings let those reads through correction into the bait (round-2 precision 0.89 -> 0.62).
+const LOCAL_MAX_TIER: u8 = 2;
+/// No tier's solid threshold goes under this count.
+const LOCAL_MIN_SOLID: u32 = 6;
+
+/// A read's depth tier: 0 when its k-mers' 90th-percentile count reaches half the solid peak,
+/// else the halvings that bring the threshold down to its depth (at most `LOCAL_MAX_TIER`).
+fn local_tier(seq: &[u8], counts: &FxHashMap<u64, u32>, k: usize, solid_peak: u32) -> u8 {
+    let mut c: Vec<u32> = forward_kmers(seq, k)
+        .into_iter()
+        .map(|(_, v)| counts.get(&canon(v, k)).copied().unwrap_or(1))
+        .collect();
+    if c.is_empty() || solid_peak == 0 {
+        return 0;
+    }
+    let i = (c.len() * 9 / 10).min(c.len() - 1);
+    let p90 = *c.select_nth_unstable(i).1 as f64;
+    let mut s = 2.0 * p90 / solid_peak as f64;
+    let mut t = 0u8;
+    while s < 1.0 && t < LOCAL_MAX_TIER {
+        s *= 2.0;
+        t += 1;
+    }
+    t
+}
+
+/// Solid and weak k-mer sets at threshold `min_count` (weak: a third of it, at least 2).
+fn solid_sets(
+    counts: &FxHashMap<u64, u32>,
+    k: usize,
+    min_count: u32,
+    relative: f64,
+) -> (FxHashSet<u64>, FxHashSet<u64>) {
+    let weak = (min_count / 3).max(2);
+    let entries: Vec<(u64, bool, bool)> = counts
+        .par_iter()
+        .filter(|&(_, &c)| c >= weak.min(min_count))
+        .filter_map(|(&v, &c)| {
+            let is_weak = c >= weak && trusted(counts, v, k, weak, relative);
+            let is_solid = if weak <= min_count {
+                is_weak && c >= min_count
+            } else {
+                c >= min_count && trusted(counts, v, k, min_count, relative)
+            };
+            (is_solid || is_weak).then_some((v, is_solid, is_weak))
+        })
+        .collect();
+    let mut solid_set = FxHashSet::default();
+    let mut weak_set = FxHashSet::default();
+    solid_set.reserve(entries.len());
+    weak_set.reserve(entries.len());
+    for (v, is_solid, is_weak) in entries {
+        if is_solid {
+            solid_set.insert(v);
+        }
+        if is_weak {
+            weak_set.insert(v);
+        }
+    }
+    (solid_set, weak_set)
 }
 
 #[inline]
@@ -529,6 +598,9 @@ pub struct RoundReport {
     pub reads_out: u64,
     pub stats: ReadStats,
     pub seconds: f64,
+    /// With local depth: (solid threshold, reads) of each tier below the global one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub local_tiers: Vec<(u32, u64)>,
 }
 
 #[derive(Serialize)]
@@ -591,38 +663,43 @@ fn round(
     let min_count = p
         .min_count
         .unwrap_or_else(|| low.max((p.peak_fraction * solid_peak as f64) as u32));
-    let weak = (min_count / 3).max(2);
     let distinct = counts.len();
     let solid_kmers = counts.values().filter(|&&c| c >= min_count).count();
-    let entries: Vec<(u64, bool, bool)> = counts
-        .par_iter()
-        .filter(|&(_, &c)| c >= weak.min(min_count))
-        .filter_map(|(&v, &c)| {
-            let is_weak = c >= weak && trusted(&counts, v, k, weak, p.relative);
-            let is_solid = if weak <= min_count {
-                is_weak && c >= min_count
-            } else {
-                c >= min_count && trusted(&counts, v, k, min_count, p.relative)
-            };
-            (is_solid || is_weak).then_some((v, is_solid, is_weak))
-        })
-        .collect();
-    drop(counts);
-    let mut solid_set = FxHashSet::default();
-    let mut weak_set = FxHashSet::default();
-    solid_set.reserve(entries.len());
-    weak_set.reserve(entries.len());
-    for (v, is_solid, is_weak) in entries {
-        if is_solid {
-            solid_set.insert(v);
+    let tiers: Vec<u8> = if p.local_depth && short.is_none() {
+        reads.par_iter().map(|r| local_tier(&r.seq, &counts, k, solid_peak)).collect()
+    } else {
+        Vec::new()
+    };
+    let tier_min = |t: u8| {
+        if t == 0 {
+            min_count
+        } else {
+            (min_count >> t).max(LOCAL_MIN_SOLID).min(min_count)
         }
-        if is_weak {
-            weak_set.insert(v);
+    };
+    let mut local_tiers: Vec<(u32, u64)> = Vec::new();
+    let mut sets: Vec<(u32, FxHashSet<u64>, FxHashSet<u64>)> = Vec::new();
+    for t in 0..=tiers.iter().copied().max().unwrap_or(0) {
+        let n = tiers.iter().filter(|&&x| x == t).count() as u64;
+        let mc = tier_min(t);
+        if t > 0 {
+            local_tiers.push((mc, n));
         }
+        let (s, w) = if t == 0 || n > 0 {
+            solid_sets(&counts, k, mc, p.relative)
+        } else {
+            (FxHashSet::default(), FxHashSet::default())
+        };
+        sets.push((mc, s, w));
     }
+    drop(counts);
     let results: Vec<(Option<Vec<u8>>, ReadStats)> = reads
         .par_iter()
-        .map(|r| correct_read(&r.seq, &solid_set, &weak_set, min_count, p))
+        .enumerate()
+        .map(|(i, r)| {
+            let (mc, s, w) = &sets[tiers.get(i).copied().unwrap_or(0) as usize];
+            correct_read(&r.seq, s, w, *mc, p)
+        })
         .collect();
     let mut stats = ReadStats::default();
     let reads_in = reads.len() as u64;
@@ -649,6 +726,7 @@ fn round(
         reads_out: out.len() as u64,
         stats,
         seconds: t0.elapsed().as_secs_f64(),
+        local_tiers,
     };
     Ok((out, report))
 }
@@ -1051,6 +1129,7 @@ mod tests {
             keep_ends: false,
             relative: 0.0,
             peak_fraction: 0.3,
+            local_depth: false,
         };
         let (out, st) = correct_read(&read, &solid_set, &weak_set, 10, &p);
         assert_eq!(out.unwrap(), truth);
@@ -1166,6 +1245,7 @@ mod tests {
             keep_ends: false,
             relative: 0.0,
             peak_fraction: 0.3,
+            local_depth: false,
         };
         let (out, rep) = round(reads, None, &p).unwrap();
         assert!(rep.stats.gaps_bridged as f64 >= 0.99 * rep.stats.gaps as f64);

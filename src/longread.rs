@@ -1710,6 +1710,9 @@ fn correct(
         for k in &effective_ks {
             argv = argv.opt("--k", k.to_string());
         }
+        if !ks.is_empty() {
+            argv = argv.arg("--local-depth");
+        }
     }
     argv.run()?;
     let report = read_json(&json)?;

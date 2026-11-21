@@ -1370,6 +1370,10 @@ struct CorrectArgs {
     /// Auto solid threshold is at least this fraction of the solid k-mers' peak count.
     #[arg(long, default_value_t = 0.3)]
     peak_fraction: f64,
+    /// Judge each read against a solid threshold from its own k-mer depth (self-correction of
+    /// high-error reads such as PacBio CLR, whose low-depth stretches miss the global threshold).
+    #[arg(long)]
+    local_depth: bool,
     /// Accurate short reads (Illumina) whose k-mers define the solid set (hybrid correction);
     /// repeat for several files, e.g. both mates.
     #[arg(long = "short-reads")]
@@ -1438,6 +1442,7 @@ fn correct(args: CorrectArgs) -> Result<()> {
             keep_ends: args.keep_ends,
             relative: args.relative,
             peak_fraction: args.peak_fraction,
+            local_depth: args.local_depth,
         },
         chemistry,
         &args.out,

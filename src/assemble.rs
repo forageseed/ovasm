@@ -1884,6 +1884,7 @@ fn run_auto_k_cleaning(
                 keep_ends: false,
                 relative: 0.0,
                 peak_fraction: 0.3,
+                local_depth: false,
             },
             &corrected,
             &out_gfa.with_extension("correct.json"),
