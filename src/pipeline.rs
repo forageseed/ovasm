@@ -440,8 +440,7 @@ pub fn k_ladder(a: &mut impl Attempts, retry: bool, start: Option<usize>) -> Res
                 let o = a.attempt(Some(next_k))?;
                 let cur = &tried[chosen];
                 let better = o.accepted()
-                    && (o.open_ends < cur.open_ends || o.circular_bases > cur.circular_bases)
-                    && o.circular_bases.saturating_mul(100) >= cur.circular_bases.saturating_mul(95)
+                    && o.circular_bases > cur.circular_bases
                     && o.molecule_bases.saturating_mul(100) >= orig_bases.saturating_mul(95);
                 tried.push(o);
                 if better {
@@ -4656,6 +4655,75 @@ mod tests {
         );
         let l2 = k_ladder(&mut m2, true, Some(1001)).unwrap();
         assert_eq!(l2.result().k, 1001);
+    }
+
+    #[test]
+    fn multi_unitig_stepdown_requires_strictly_more_circular_bases() {
+        struct Multi {
+            outcomes: Vec<Outcome>,
+            calls: Vec<usize>,
+            active: Option<usize>,
+            stashed: Option<usize>,
+        }
+        impl Multi {
+            fn new(outcomes: Vec<Outcome>) -> Self {
+                Self { outcomes, calls: vec![], active: None, stashed: None }
+            }
+        }
+        impl Attempts for Multi {
+            fn attempt(&mut self, k: Option<usize>) -> Result<Outcome> {
+                let k = k.unwrap_or(1001);
+                self.calls.push(k);
+                self.active = Some(k);
+                Ok(*self.outcomes.iter().find(|o| o.k == k).unwrap())
+            }
+            fn stash(&mut self) -> Result<()> {
+                self.stashed = self.active;
+                Ok(())
+            }
+            fn restore(&mut self) -> Result<()> {
+                self.active = self.stashed;
+                Ok(())
+            }
+            fn drop_stash(&mut self) -> Result<()> {
+                self.stashed = None;
+                Ok(())
+            }
+        }
+        let mk = |k, mol_bp, circ_bp, unitigs, open_ends| Outcome {
+            k,
+            molecules: 2,
+            molecule_bases: mol_bp,
+            circular_bases: circ_bp,
+            pieces: 2,
+            total_length: 1000,
+            unitigs,
+            open_ends,
+        };
+        // (1) Rejects smaller k that only lowers open_ends without increasing circular_bases (Hedera_helix pattern).
+        let mut open_only = Multi::new(vec![
+            mk(1001, 1000, 0, 13, 5),
+            mk(701, 1000, 0, 14, 4),
+            mk(501, 1000, 0, 14, 1),
+            mk(351, 1000, 0, 12, 0),
+        ]);
+        let l1 = k_ladder(&mut open_only, true, Some(1001)).unwrap();
+        assert_eq!(open_only.calls, [1001, 701, 501, 351]);
+        assert_eq!(l1.result().k, 1001);
+        assert_eq!(open_only.active, Some(1001));
+
+        // (2) Rejects open_ends-only improvement from non-zero circular_bases, accepts strict circular_bases increase (>= 95% orig_bases).
+        let mut circ_up = Multi::new(vec![
+            mk(1001, 1000, 200, 12, 3),
+            mk(701, 990, 200, 10, 2),
+            mk(501, 960, 450, 10, 3),
+            mk(351, 960, 450, 8, 1),
+        ]);
+        let l2 = k_ladder(&mut circ_up, true, Some(1001)).unwrap();
+        assert_eq!(circ_up.calls, [1001, 701, 501, 351]);
+        assert_eq!(l2.result().k, 501);
+        assert_eq!(l2.result().circular_bases, 450);
+        assert_eq!(circ_up.active, Some(501));
     }
 
     #[test]
