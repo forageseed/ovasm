@@ -105,13 +105,13 @@ fn supported_with_singletons(keys: Vec<u64>, sketch: &Sketch) -> Vec<u64> {
     if keys.is_empty() {
         return Vec::new();
     }
-    let mut depths: Vec<u32> = keys.iter().map(|&key| sketch.count_ge2(key).max(1)).collect();
+    let mut depths: Vec<u32> = keys.iter().map(|&key| sketch.count(key)).collect();
     depths.sort_unstable();
     let q = |f: f64| depths[((depths.len() - 1) as f64 * f).round() as usize];
     let (lo, hi) = (q(0.25), q(0.75));
     keys.into_iter()
         .filter(|&key| {
-            let count = sketch.count_ge2(key);
+            let count = sketch.count(key);
             count >= 2 && count >= lo && count <= hi
         })
         .collect()
@@ -121,7 +121,7 @@ fn supported_with_singletons(keys: Vec<u64>, sketch: &Sketch) -> Vec<u64> {
 fn supported_recurrent(keys: Vec<u64>, sketch: &Sketch) -> Vec<u64> {
     let mut depths: Vec<u32> = keys
         .iter()
-        .map(|&key| sketch.count_ge2(key))
+        .map(|&key| sketch.count(key))
         .filter(|&c| c >= 2)
         .collect();
     if depths.is_empty() {
@@ -132,7 +132,7 @@ fn supported_recurrent(keys: Vec<u64>, sketch: &Sketch) -> Vec<u64> {
     let (lo, hi) = (q(0.25), q(0.75));
     keys.into_iter()
         .filter(|&key| {
-            let count = sketch.count_ge2(key);
+            let count = sketch.count(key);
             count >= 2 && count >= lo && count <= hi
         })
         .collect()
@@ -196,7 +196,7 @@ fn audit_depth_gate() {
                     let distinct = keys.iter().collect::<rustc_hash::FxHashSet<_>>().len();
                     let mut depths: Vec<u32> = keys
                         .iter()
-                        .map(|k| sketch.count_ge2(*k))
+                        .map(|k| sketch.count(*k))
                         .filter(|&c| c >= 2)
                         .collect();
                     depths.sort_unstable();
@@ -245,7 +245,7 @@ fn audit_depth_gate() {
         let histogram = |keys: &rustc_hash::FxHashSet<u64>| {
             let mut h = BTreeMap::<u32, u64>::new();
             for key in keys {
-                *h.entry(sketch.count_ge2(*key)).or_default() += 1;
+                *h.entry(sketch.count(*key)).or_default() += 1;
             }
             h
         };

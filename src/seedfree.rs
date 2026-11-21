@@ -73,11 +73,6 @@ const N_SHARDS: usize = 1 << SHARD_BITS;
 const SHARD_MASK: usize = N_SHARDS - 1;
 const SHARD_SALT: u64 = 0xD1B5_4A32_D192_ED03;
 
-const INIT_BLOOM_LOG2_BLOCKS: u32 = 11;
-const MAX_BLOOM_LOG2_BLOCKS: u32 = 18;
-const MAX_BLOOM_SLICES: usize = 10;
-const BLOOM_ACTIVATE_THRESHOLD: usize = 32_768;
-
 #[inline]
 fn table_hash(km: u64) -> u64 {
     mix64(km.wrapping_add(TABLE_HASH_SALT))
@@ -135,157 +130,37 @@ impl std::hash::Hasher for MixHasher {
 type MixHashMap<K, V> = std::collections::HashMap<K, V, MixBuildHasher>;
 type MixHashSet<K> = std::collections::HashSet<K, MixBuildHasher>;
 
-struct BloomSlice {
-    words: Vec<u64>,
-    block_mask: usize,
-    salt: u64,
-    inserted: u64,
-    capacity: u64,
-}
-
-impl BloomSlice {
-    fn new(log2_blocks: u32, slice_idx: usize) -> Self {
-        let n_blocks = 1usize << log2_blocks;
-        Self {
-            words: vec![0u64; n_blocks * 8],
-            block_mask: n_blocks - 1,
-            salt: 0xA076_1D64_78BD_642F
-                ^ (slice_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
-            inserted: 0,
-            capacity: (n_blocks as u64 * 512) / 16,
-        }
-    }
-
-    #[inline]
-    fn contains(&self, km: u64) -> bool {
-        let h1 = mix64(km ^ self.salt);
-        let h2 = mix64(h1.wrapping_add(0x9E37_79B9_7F4A_7C15));
-        let base = ((h1 as usize) & self.block_mask) * 8;
-        let block = &self.words[base..base + 8];
-        for i in 0..7 {
-            let pos = ((h2 >> (9 * i)) & 0x1FF) as usize;
-            if (block[pos >> 6] & (1u64 << (pos & 63))) == 0 {
-                return false;
-            }
-        }
-        true
-    }
-
-    #[inline]
-    fn insert_new(&mut self, km: u64) {
-        let h1 = mix64(km ^ self.salt);
-        let h2 = mix64(h1.wrapping_add(0x9E37_79B9_7F4A_7C15));
-        let base = ((h1 as usize) & self.block_mask) * 8;
-        let block = &mut self.words[base..base + 8];
-        for i in 0..7 {
-            let pos = ((h2 >> (9 * i)) & 0x1FF) as usize;
-            block[pos >> 6] |= 1u64 << (pos & 63);
-        }
-        self.inserted += 1;
-    }
-}
-
-struct ShardBloom {
-    slices: Vec<BloomSlice>,
-    log2_blocks: u32,
-}
-
-impl ShardBloom {
-    fn new(init_log2_blocks: u32) -> Self {
-        Self {
-            slices: vec![BloomSlice::new(init_log2_blocks, 0)],
-            log2_blocks: init_log2_blocks,
-        }
-    }
-
-    #[inline]
-    fn check_or_insert(&mut self, km: u64) -> bool {
-        for slice in &self.slices {
-            if slice.contains(km) {
-                return true;
-            }
-        }
-        let next_idx = self.slices.len();
-        let should_grow = {
-            let last = self.slices.last_mut().unwrap();
-            last.insert_new(km);
-            last.inserted >= last.capacity && next_idx < MAX_BLOOM_SLICES
-        };
-        if should_grow {
-            let next_log2 = (self.log2_blocks + 1).min(MAX_BLOOM_LOG2_BLOCKS);
-            self.slices.push(BloomSlice::new(next_log2, next_idx));
-            self.log2_blocks = next_log2;
-        }
-        false
-    }
-}
-
+/// One shard of the sampled k-mer counts, exact: a k-mer seen once sits in `singles` (a bare key
+/// set, about half the bytes of a counted entry) and moves to `counts` on its second sighting.
+/// Read errors make most of a long-read library's distinct sampled k-mers singletons, so this
+/// saves their memory without approximating any count: an unseen k-mer reads 0, a singleton 1,
+/// a recurrent one its exact count, as in the single map it replaces. (A Bloom filter in place
+/// of `singles` was tried: its false positives turn singletons into count 2 and add 1 to some
+/// recurrent counts, and the read depth medians built on them moved recruitment and assembly.)
+#[derive(Default)]
 struct Shard {
     counts: MixHashMap<u64, u32>,
-    bloom: Option<ShardBloom>,
-    distinct_seen: u64,
-    bloom_threshold: usize,
+    singles: MixHashSet<u64>,
 }
 
 impl Shard {
-    fn new() -> Self {
-        Self::with_bloom_threshold(BLOOM_ACTIVATE_THRESHOLD)
-    }
-
-    fn with_bloom_threshold(bloom_threshold: usize) -> Self {
-        Self {
-            counts: MixHashMap::default(),
-            bloom: None,
-            distinct_seen: 0,
-            bloom_threshold,
+    #[inline]
+    fn insert_key(&mut self, km: u64) {
+        if let Some(v) = self.counts.get_mut(&km) {
+            *v += 1;
+        } else if self.singles.remove(&km) {
+            self.counts.insert(km, 2);
+        } else {
+            self.singles.insert(km);
         }
-    }
-
-    fn activate_bloom(&mut self) {
-        let mut bloom = ShardBloom::new(INIT_BLOOM_LOG2_BLOCKS);
-        for (&k, &c) in &self.counts {
-            if c == 1 {
-                bloom.check_or_insert(k);
-            }
-        }
-        self.counts.retain(|_, c| *c >= 2);
-        if self.counts.capacity() > 1024 && self.counts.len() * 4 < self.counts.capacity() {
-            self.counts.shrink_to_fit();
-        }
-        self.bloom = Some(bloom);
     }
 
     #[inline]
-    fn insert_key(&mut self, km: u64) {
-        if self.bloom.is_none() {
-            match self.counts.entry(km) {
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    let v = e.get_mut();
-                    *v = v.saturating_add(1);
-                }
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(1);
-                    self.distinct_seen += 1;
-                    if self.counts.len() >= self.bloom_threshold {
-                        self.activate_bloom();
-                    }
-                }
-            }
-        } else {
-            if let Some(v) = self.counts.get_mut(&km) {
-                *v = v.saturating_add(1);
-                return;
-            }
-            if self.bloom.as_mut().unwrap().check_or_insert(km) {
-                self.counts.insert(km, 2);
-            } else {
-                self.distinct_seen += 1;
-            }
+    fn count(&self, km: u64) -> u32 {
+        match self.counts.get(&km) {
+            Some(&c) => c,
+            None => self.singles.contains(&km) as u32,
         }
-    }
-
-    fn finalize(&mut self) {
-        self.bloom = None;
     }
 }
 
@@ -303,40 +178,23 @@ impl Default for Sketch {
 impl Sketch {
     fn new() -> Self {
         Self {
-            shards: (0..N_SHARDS).map(|_| Shard::new()).collect(),
+            shards: (0..N_SHARDS).map(|_| Shard::default()).collect(),
             bases: 0,
         }
     }
 
+    /// Times the sketch saw `km`: 0 never, 1 once, else the exact count.
     #[inline]
     fn count(&self, km: u64) -> u32 {
-        self.shards[shard_of(km)]
-            .counts
-            .get(&km)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    #[inline]
-    fn count_ge2(&self, km: u64) -> u32 {
-        let c = self.count(km);
-        if c >= 2 {
-            c
-        } else {
-            0
-        }
+        self.shards[shard_of(km)].count(km)
     }
 
     fn distinct_sampled(&self) -> usize {
-        self.shards.iter().map(|s| s.distinct_seen as usize).sum()
+        self.shards.iter().map(|s| s.counts.len() + s.singles.len()).sum()
     }
 
-    fn finalize(&mut self) {
-        for shard in &mut self.shards {
-            shard.finalize();
-        }
-    }
-
+    /// Insertion is per shard (a k-mer's count only ever changes in its own shard), so the shards
+    /// fill in parallel; counts do not depend on the order the k-mers arrive in.
     fn add_sharded_chunks(&mut self, chunks: Vec<Vec<Vec<u64>>>) {
         self.shards.par_iter_mut().enumerate().for_each(|(s, shard)| {
             for chunk in &chunks {
@@ -352,8 +210,11 @@ impl Sketch {
         let mut sketch = Self::new();
         for (km, c) in entries {
             let shard = &mut sketch.shards[shard_of(km)];
-            shard.counts.insert(km, c);
-            shard.distinct_seen += 1;
+            if c == 1 {
+                shard.singles.insert(km);
+            } else {
+                shard.counts.insert(km, c);
+            }
         }
         sketch
     }
@@ -365,9 +226,8 @@ impl Sketch {
             for &count in shard.counts.values() {
                 *hist.entry(count).or_insert(0) += 1;
             }
-            let in_map = shard.counts.len() as u64;
-            if shard.distinct_seen > in_map {
-                *hist.entry(1).or_insert(0) += shard.distinct_seen - in_map;
+            if !shard.singles.is_empty() {
+                *hist.entry(1).or_insert(0) += shard.singles.len() as u64;
             }
         }
         hist
@@ -485,7 +345,6 @@ fn build_sketch(batches: Batches, p: &DiscoverParams, threshold: u64) -> Result<
     }
     drop(rx); // stops the reader early; its send error is an expected shutdown
     let _ = reader.join();
-    sketch.finalize();
     Ok(sketch)
 }
 
@@ -516,13 +375,13 @@ fn context_supported_keys(keys: Vec<u64>, sketch: &Sketch) -> Vec<u64> {
     if keys.is_empty() {
         return Vec::new();
     }
-    let mut depths: Vec<u32> = keys.iter().map(|&key| sketch.count_ge2(key).max(1)).collect();
+    let mut depths: Vec<u32> = keys.iter().map(|&key| sketch.count(key)).collect();
     depths.sort_unstable();
     let q = |f: f64| depths[((depths.len() - 1) as f64 * f).round() as usize];
     let (lo, hi) = (q(0.25), q(0.75));
     keys.into_iter()
         .filter(|&key| {
-            let count = sketch.count_ge2(key);
+            let count = sketch.count(key);
             count >= 2 && count >= lo && count <= hi
         })
         .collect()
@@ -620,7 +479,7 @@ fn features_of(kmers: &[u64], sketch: &Sketch, organelle_min: f64) -> Option<Fea
     // Nuclear flanks still count as low depth: their k-mers recur at the nuclear depth (>= 2).
     let mut depths: Vec<u32> = kmers
         .iter()
-        .map(|km| sketch.count_ge2(*km))
+        .map(|km| sketch.count(*km))
         .filter(|&d| d >= 2)
         .collect();
     if depths.is_empty() {
@@ -976,7 +835,7 @@ fn detailed_features(
     let distinct_frac = distinct.len() as f64 / sampled_n as f64;
     let mut all_depths: Vec<u32> = kmers
         .iter()
-        .map(|km| sketch.counts.get(km).copied().unwrap_or(0))
+        .map(|km| sketch.count(*km))
         .collect();
     let mut depths: Vec<u32> = all_depths.iter().copied().filter(|&d| d >= 2).collect();
     if depths.is_empty() {
@@ -1063,10 +922,7 @@ impl DepthGate {
         let params = long_read_gate_params();
         let threshold = u64::MAX / params.scale;
         let sketch = match sketch {
-            Some(mut sketch) => {
-                sketch.finalize();
-                sketch
-            }
+            Some(sketch) => sketch,
             None => build_sketch(source(), &params, threshold)?,
         };
         let (kmers, medians) = nuclear_pass(source(), &sketch, &params, threshold)?;
@@ -1232,7 +1088,7 @@ impl DepthGate {
         }
         let judged = copies
             .keys()
-            .filter(|km| self.sketch.count_ge2(**km) >= 2)
+            .filter(|km| self.sketch.count(**km) >= 2)
             .count();
         if judged < MIN_COPY_KMERS {
             return None;
@@ -1240,7 +1096,7 @@ impl DepthGate {
         let mut ratios: Vec<f64> = kmers
             .iter()
             .filter_map(|km| {
-                let d = self.sketch.count_ge2(*km);
+                let d = self.sketch.count(*km);
                 (d >= 2).then(|| d as f64 / copies[km] as f64)
             })
             .collect();
@@ -1593,161 +1449,54 @@ mod tests {
     }
 
     #[test]
-    fn sharded_bloom_sketch_preserves_exact_recurrent_counts_and_drops_singletons() {
-        let mut shard = Shard::with_bloom_threshold(128);
-        let mut exact_recurrent: FxHashMap<u64, u32> = FxHashMap::default();
-        let mut post_recurrent: FxHashMap<u64, u32> = FxHashMap::default();
-        let key_of = |idx: u64| mix64(idx.wrapping_add(1) ^ 0x5555_AAAA_3333_CCCC);
-
-        // Pre-threshold recurrent keys (depths 2..=15) + singletons that later become recurrent.
-        for i in 0..40u64 {
-            let k = key_of(i);
-            let mult = 2 + (i % 14) as u32;
-            exact_recurrent.insert(k, mult);
-            for _ in 0..mult {
-                shard.insert_key(k);
-            }
-        }
-        // Pre-threshold singletons (evicted to Bloom on activation), 20 of which recur later.
-        for i in 40..100u64 {
-            shard.insert_key(key_of(i));
-        }
-        // Singletons across threshold (128) and past slice 0 capacity (65,536) into multi-slice Bloom.
-        let n_singletons = 80_000u64;
-        for i in 100..(100 + n_singletons) {
-            shard.insert_key(key_of(i));
-            if i == 20_000 || i == 70_000 {
-                for j in 0..500u64 {
-                    let rk = key_of(1_000_000 + i + j);
-                    let mult = if i == 20_000 { 3 } else { 7 };
-                    *post_recurrent.entry(rk).or_insert(0) += mult;
-                    for _ in 0..mult {
-                        shard.insert_key(rk);
-                    }
-                }
-            }
-        }
-        // Reinforce a pre-threshold recurrent key AND promote 20 pre-threshold singletons post-growth.
-        let boosted = key_of(0);
-        for _ in 0..10 {
-            shard.insert_key(boosted);
-        }
-        *exact_recurrent.get_mut(&boosted).unwrap() += 10;
-        for i in 40..60u64 {
-            let k = key_of(i);
-            shard.insert_key(k);
-            shard.insert_key(k);
-            exact_recurrent.insert(k, 3);
-        }
-
-        let bloom = shard.bloom.as_ref().expect("bloom should be active");
-        assert!(
-            bloom.slices.len() >= 2,
-            "expected multi-slice bloom growth, got {} slices",
-            bloom.slices.len()
-        );
-        // Zero false negatives & 100% exact counts for all pre-activation keys.
-        for (&k, &expected) in &exact_recurrent {
-            assert_eq!(shard.counts.get(&k).copied(), Some(expected));
-        }
-        // Post-activation recurrent keys are always retained with count in {expected, expected + 1},
-        // and >99% have exact count (only Bloom FPs on 1st insertion add +1).
-        let mut post_plus_one = 0usize;
-        for (&k, &expected) in &post_recurrent {
-            let got = shard.counts.get(&k).copied().expect("recurrent key missing");
-            assert!(
-                got == expected || got == expected + 1,
-                "post-activation count out of range: got={got}, expected={expected}"
-            );
-            if got == expected + 1 {
-                post_plus_one += 1;
-            }
-        }
-        assert!(
-            (post_plus_one as f64) < (post_recurrent.len() as f64) * 0.01,
-            "too many +1 FP promotions among post-activation keys: {post_plus_one}"
-        );
-        let total_recurrent = exact_recurrent.len() + post_recurrent.len();
-        let fp_singletons = shard.counts.len() - total_recurrent;
-        assert!(
-            (fp_singletons as f64) < (n_singletons as f64) * 0.01,
-            "too many false positives: {fp_singletons} / {n_singletons}"
-        );
-        let expected_total = (n_singletons as usize + 40 + total_recurrent) as f64;
-        let rel_err = ((shard.distinct_seen as f64) - expected_total).abs() / expected_total;
-        assert!(
-            rel_err < 0.01,
-            "distinct_seen={} expected={}",
-            shard.distinct_seen,
-            expected_total
-        );
-
-        shard.finalize();
-        assert!(shard.bloom.is_none());
-        for (&k, &expected) in &exact_recurrent {
-            assert_eq!(shard.counts.get(&k).copied(), Some(expected));
-        }
-        for (&k, &expected) in &post_recurrent {
-            let got = shard.counts.get(&k).copied().unwrap();
-            assert!(got == expected || got == expected + 1);
-        }
-    }
-
-    #[test]
-    fn context_supported_keys_matches_with_bloom_dropped_singletons() {
-        let mut exact = Sketch::new();
-        let mut bloomed = Sketch::new();
-        for s in &mut bloomed.shards {
-            s.bloom_threshold = 32;
-        }
-        let key_of = |i: u64| mix64(i.wrapping_add(1) ^ 0xCAFE_BABE_1234_5678);
-
-        // Build 60 reads: each has 20 shared nuclear k-mers (depth 15), 2 recurrent error k-mers
-        // (depth 2), and 8 unique singleton sequencing errors (depth 1). Plus 4000 extra singletons
-        // across shards so Bloom activates in every shard of `bloomed`.
+    fn sharded_sketch_counts_exactly_like_one_map() {
+        // Reference: one FxHashMap over the same k-mers, as the sketch was before sharding. Keys
+        // recur or not (most once, like read errors) and arrive through both insertion paths.
+        let key_of = |i: u64| mix64(i.wrapping_add(1) ^ 0x5555_AAAA_3333_CCCC);
         let mut reads: Vec<Vec<u64>> = Vec::new();
-        for r in 0..60u64 {
-            let mut keys = Vec::new();
-            for j in 0..20u64 {
-                keys.push(key_of((r * 7 + j) % 80)); // nuclear k-mers -> depth ~15
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        for r in 0..3_000u64 {
+            let mut read = Vec::new();
+            for j in 0..40u64 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // a third from a small pool (recurrent), the rest unique to this read (singletons)
+                let km = if x % 3 == 0 { key_of(x % 5_000) } else { key_of(1_000_000 + r * 40 + j) };
+                read.push(km);
             }
-            for e in 0..2u64 {
-                let rk = key_of(10_000 + (r / 2) * 2 + e); // depth 2 recurrent errors
-                keys.push(rk);
-            }
-            for s in 0..8u64 {
-                keys.push(key_of(20_000 + r * 8 + s)); // singleton errors -> depth 1
-            }
-            reads.push(keys);
+            reads.push(read);
         }
-        let mut extra_singletons = Vec::new();
-        for i in 0..4_000u64 {
-            extra_singletons.push(key_of(100_000 + i));
+        let mut gate = GateSketch::default();
+        for (i, batch) in reads.chunks(250).enumerate() {
+            // small batches take the serial path, large ones the parallel sharded one
+            let batch: Vec<Vec<u64>> = if i % 2 == 0 { batch.to_vec() } else { batch[..50].to_vec() };
+            gate.add(batch, 0);
         }
-
-        let insert_all = |sketch: &mut Sketch| {
-            for r in &reads {
-                for &k in r {
-                    sketch.shards[shard_of(k)].insert_key(k);
+        let mut expected: FxHashMap<u64, u32> = FxHashMap::default();
+        for (i, batch) in reads.chunks(250).enumerate() {
+            let batch = if i % 2 == 0 { batch } else { &batch[..50] };
+            for read in batch {
+                for &km in read {
+                    *expected.entry(km).or_insert(0) += 1;
                 }
             }
-            for &k in &extra_singletons {
-                sketch.shards[shard_of(k)].insert_key(k);
-            }
-        };
-        insert_all(&mut exact);
-        insert_all(&mut bloomed);
-        assert!(exact.shards.iter().all(|s| s.bloom.is_none()));
-        assert!(bloomed.shards.iter().any(|s| s.bloom.is_some()));
-        bloomed.finalize();
-        assert!(bloomed.shards.iter().all(|s| s.bloom.is_none()));
-
-        for r in &reads {
-            assert_eq!(
-                context_supported_keys(r.clone(), &exact),
-                context_supported_keys(r.clone(), &bloomed),
-            );
         }
+        let sketch = &gate.sketch;
+        assert_eq!(sketch.distinct_sampled(), expected.len());
+        for (&km, &c) in &expected {
+            assert_eq!(sketch.count(km), c, "count of {km:#x}");
+        }
+        assert!(expected.values().any(|&c| c == 1) && expected.values().any(|&c| c >= 3));
+        for i in 0..1_000u64 {
+            let unseen = key_of(9_000_000 + i);
+            assert_eq!(sketch.count(unseen), expected.get(&unseen).copied().unwrap_or(0));
+        }
+        let mut hist = std::collections::BTreeMap::new();
+        for &c in expected.values() {
+            *hist.entry(c).or_insert(0u64) += 1;
+        }
+        assert_eq!(sketch.raw_histogram(), hist);
     }
 
     #[test]
