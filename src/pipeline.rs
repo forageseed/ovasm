@@ -4232,6 +4232,29 @@ fn assemble_organelle(
     } else {
         None
     };
+    // stretches most of the reads hold otherwise (`tile_polish`): a low-count path through a short
+    // repeat at a fallback k or node threshold, which neither of the above sees
+    let tile_polish = if cfg.read_type == ReadType::Hifi && dir.join("molecules.fasta").exists() {
+        let molecules_fa = dir.join("molecules.fasta");
+        let before = dir.join("molecules.pretile.fasta");
+        fs::rename(&molecules_fa, &before)?;
+        let rep = crate::tile_polish::polish(&before, &reads_used, &molecules_fa)?;
+        log(&format!(
+            "tile polish: {} of {} tiles read, {} edit(s){}",
+            rep.tiles_read,
+            rep.tiles,
+            rep.edits.len(),
+            rep.edits.iter().map(|e| format!("; {} {} {}->{} ({}/{} reads)", e.molecule, e.at, e.from, e.to, e.holding_new, e.reads)).collect::<String>()
+        ));
+        if rep.edits.is_empty() {
+            fs::rename(&before, &molecules_fa)?;
+        } else {
+            files.insert("pretile_molecules".into(), path_str(&before));
+        }
+        Some(serde_json::to_value(&rep)?)
+    } else {
+        None
+    };
     log("calling chromosomes and conformations");
     // a short-read run does not deliver free fragments without seed sequence
     // (`chromosomes::WITHHOLD_READS` read lengths)
@@ -4472,6 +4495,9 @@ fn assemble_organelle(
     }
     if let Some(f) = span_fill {
         report["span_fill"] = f;
+    }
+    if let Some(t) = tile_polish {
+        report["tile_polish"] = t;
     }
     if let Some(h) = homopolymer_polish {
         report["homopolymer_polish"] = h;

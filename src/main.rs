@@ -15,6 +15,7 @@ mod gpu;
 mod genotype;
 mod hp_polish;
 mod span_fill;
+mod tile_polish;
 mod hpc;
 mod identify;
 mod junction_support;
@@ -163,6 +164,9 @@ enum AssembleCommand {
     /// Set the homopolymer run lengths of assembled molecules (FASTA) to the most frequent call
     /// of the uncorrected noisy reads (`run ont` and `run hybrid` do it to their molecules).
     Polish(PolishArgs),
+    /// Set the short stretches of HiFi molecules (FASTA) that most of the reads hold otherwise to
+    /// what they hold, tile by tile (`run hifi` does it after the homopolymer polish).
+    TilePolish(TilePolishArgs),
     /// Assemble HiFi organelle reads on a closed-syncmer sparse de Bruijn graph (GFA out).
     Graph(AssembleArgs),
     /// Keep the connected components of an assembly graph that are the target organelle (by
@@ -190,6 +194,30 @@ struct PolishArgs {
     out: PathBuf,
     #[arg(long)]
     out_json: PathBuf,
+}
+
+#[derive(clap::Args)]
+struct TilePolishArgs {
+    /// Molecules (FASTA; `circular=true` in a header marks a circle).
+    #[arg(long)]
+    molecules: PathBuf,
+    /// The organelle's HiFi reads (repeat the flag for several files).
+    #[arg(long = "reads", required = true)]
+    reads: Vec<PathBuf>,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long)]
+    out_json: PathBuf,
+}
+
+fn tile_polish_cmd(args: TilePolishArgs) -> Result<()> {
+    let r = tile_polish::polish(&args.molecules, &args.reads, &args.out)?;
+    eprintln!("[ovasm] tile polish: {} of {} tiles read, {} edits", r.tiles_read, r.tiles, r.edits.len());
+    for e in &r.edits {
+        eprintln!("[ovasm]   {} {}: {:?} -> {:?} ({} of {} reads; {} the old)", e.molecule, e.at, e.from, e.to, e.holding_new, e.reads, e.holding_old);
+    }
+    std::fs::write(&args.out_json, serde_json::to_string_pretty(&r)?)?;
+    Ok(())
 }
 
 fn polish(args: PolishArgs) -> Result<()> {
@@ -3057,6 +3085,7 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Find(FindCommand::Label(args)) => label(args),
         Command::Assemble(AssembleCommand::Correct(args)) => correct(args),
         Command::Assemble(AssembleCommand::Polish(args)) => polish(args),
+        Command::Assemble(AssembleCommand::TilePolish(args)) => tile_polish_cmd(args),
         Command::Assemble(AssembleCommand::Graph(args)) => assemble(args),
         Command::Assemble(AssembleCommand::Filter(args)) => components(args),
         Command::Assemble(AssembleCommand::Unify(args)) => unify(args),

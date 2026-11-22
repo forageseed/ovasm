@@ -571,15 +571,34 @@ pub fn fill(fasta: &Path, anchors: &[(String, Vec<u8>)], reads: &[PathBuf], out:
         rep.reason = "gap longer than the longest rebuilt".into();
         return Ok(Some(rep));
     }
+    // A laid gap of about the reads' length is still checked against them when no read across it
+    // has its length (within 1 bp): a short tandem repeat laid a few units short is within the
+    // tolerance. Bibio marci (real first 0.9 Gbp): laid 4,093 bp, the two reads across 4,096 and
+    // 4,097, PMAT2 and the random draw two (AT)n units longer.
+    let (lo, hi) = (agree.iter().map(Vec::len).min().unwrap_or(0), agree.iter().map(Vec::len).max().unwrap_or(0));
+    let mut laid_seq: Option<Vec<u8>> = None;
     if let Some(laid) = rep.laid_gap {
         if (laid as f64 - median as f64).abs() <= tol(median) {
-            rep.reason = "the laid gap has the reads' length".into();
-            return Ok(Some(rep));
+            if laid + 1 >= lo && laid <= hi + 1 {
+                rep.reason = "the laid gap has the reads' length".into();
+                return Ok(Some(rep));
+            }
+            // the molecule's own bases between the anchor's end and its start
+            let pos = hay.windows(anchor.len()).position(|w| w == anchor.as_slice());
+            laid_seq = pos.map(|p| hay[p + anchor.len()..p + anchor.len() + laid].to_vec());
+            if laid_seq.is_none() {
+                rep.reason = "the trimmed anchor is not in the molecule".into();
+                return Ok(Some(rep));
+            }
         }
     }
     let gap = consensus(&agree, &left, &right);
     if (gap.len() as f64 - median as f64).abs() > tol(median) {
         rep.reason = format!("consensus of {} bp off the reads' {} bp", gap.len(), median);
+        return Ok(Some(rep));
+    }
+    if laid_seq.as_ref().is_some_and(|l| *l == gap) {
+        rep.reason = "the reads' consensus is the laid gap".into();
         return Ok(Some(rep));
     }
     rep.filled_gap = Some(gap.len());

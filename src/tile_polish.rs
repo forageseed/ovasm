@@ -1,0 +1,332 @@
+//! Short stretches of a HiFi molecule that most of the reads hold otherwise, set to what they hold.
+//!
+//! The molecule is read in tiles of `TILE` bp every `STEP` bp; a tile's two boundary words must be
+//! unique in the molecule (both strands), and each read that holds both, once each and in order,
+//! gives the exact bases between them. Where the most common of those is held by at least
+//! `TOP_SHARE` of at least `MIN_READS` reads (and `TOP_OVER_NEXT` times the next) and the
+//! molecule's own by at most `OWN_SHARE`, the tile is replaced. HiFi reads hold a correct tile identically about three times in four (one read in
+//! four has an error somewhere in 500 bp), so a tile no read in five holds is the assembly's error.
+//! Rhizosphaera kalkhoffii (PMAT2 panel, the run's first 0.3 Gbp): the k 101 graph, at node
+//! threshold 3 against a depth of ~218, took a low-count path through a short repeat at 23,323
+//! (GCCCAATGTATTAATTAATT for TCCCCATAGTTAAATTAATTATAA, which 63 of 101 reads hold and none the
+//! assembly's): the 44,377 bp circle 11 edits from PMAT2's. Tiles are compared base for base, not
+//! by alignment: no read is placed by score, and the result does not depend on read order.
+//!
+//! Tiles that overlap one replaced in a round wait for the next, so every edit is judged against
+//! the molecule as it then is; a tile across a circle's start is judged in the rounds that read the
+//! circle from half its length on. Words in repeats are not unique and their tiles are left alone,
+//! as are reads that hold a boundary word twice.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use rustc_hash::FxHashMap;
+use serde::Serialize;
+
+use crate::evidence::revcomp;
+use crate::recruit::for_each_rec;
+
+const TILE: usize = 500;
+const STEP: usize = 250;
+const K: usize = 25;
+pub const MIN_READS: u32 = 5;
+/// The reads' tile must be held by this share and this many times as often as the next; the
+/// molecule's by at most `OWN_SHARE` (which leaves a stretch two versions share alone: the
+/// molecule's is then about half the reads'). A short repeat's reads scatter over error variants:
+/// Rhizosphaera's 23,323 tile was held by 63 of 100 reads, none the molecule's, the rest in ones
+/// and twos.
+const TOP_SHARE: f64 = 0.4;
+const TOP_OVER_NEXT: u32 = 2;
+const OWN_SHARE: f64 = 0.2;
+/// Reads counted per tile (enough to judge; bounds memory on deep plant libraries).
+const MAX_READS_PER_TILE: u32 = 100;
+/// Rounds: as read, from half a circle on, as read again.
+const ROUNDS: usize = 3;
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Edit {
+    pub molecule: String,
+    pub at: usize,
+    pub from: String,
+    pub to: String,
+    pub reads: u32,
+    pub holding_new: u32,
+    pub holding_old: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TileReport {
+    pub tiles: usize,
+    pub tiles_read: usize,
+    pub edits: Vec<Edit>,
+}
+
+type Mol = (String, Vec<u8>, bool);
+/// (molecule, tile start, the reads' tile, reads, holding it, holding the molecule's)
+type Todo = (usize, usize, Vec<u8>, u32, u32, u32);
+
+fn judge(mols: &[Mol], reads: &[PathBuf]) -> Result<(usize, usize, Vec<Todo>)> {
+    let mut exts = Vec::new();
+    let mut starts: Vec<Vec<usize>> = Vec::new();
+    // boundary word -> (molecule, position in the molecule's extended sequence)
+    let mut bound: FxHashMap<Vec<u8>, (usize, usize)> = FxHashMap::default();
+    for (mi, (_, seq, circ)) in mols.iter().enumerate() {
+        let wraps = *circ && seq.len() >= TILE;
+        let ext: Vec<u8> = if wraps { [seq.as_slice(), &seq[..TILE]].concat() } else { seq.clone() };
+        let st: Vec<usize> = if seq.len() < TILE {
+            Vec::new()
+        } else if wraps {
+            (0..seq.len()).step_by(STEP).collect()
+        } else {
+            (0..=seq.len() - TILE).step_by(STEP).collect()
+        };
+        // words of the molecule, both strands (a circle's words across its start included)
+        let mut count: FxHashMap<&[u8], u32> = FxHashMap::default();
+        let n_words = if wraps { seq.len() } else { seq.len().saturating_sub(K - 1) };
+        for w in ext.windows(K).take(n_words) {
+            *count.entry(w).or_default() += 1;
+        }
+        let rc_ext = revcomp(&ext);
+        for w in rc_ext.windows(K).skip(rc_ext.len().saturating_sub(K - 1).saturating_sub(n_words)).take(n_words) {
+            *count.entry(w).or_default() += 1;
+        }
+        let mut words = Vec::new();
+        for &a in &st {
+            for p in [a, a + TILE - K] {
+                let w = &ext[p..p + K];
+                if count.get(w).copied() == Some(1) {
+                    words.push((w.to_vec(), p));
+                }
+            }
+        }
+        for (w, p) in words {
+            bound.insert(w, (mi, p));
+        }
+        exts.push(ext);
+        starts.push(st);
+    }
+    let is_start: Vec<rustc_hash::FxHashSet<usize>> = starts.iter().map(|s| s.iter().copied().collect()).collect();
+    let mut seen: Vec<FxHashMap<usize, FxHashMap<Vec<u8>, u32>>> = vec![FxHashMap::default(); mols.len()];
+    for path in reads {
+        for_each_rec(path, |r| {
+            let fw = r.seq.to_ascii_uppercase();
+            let rc = revcomp(&fw);
+            for read in [fw, rc] {
+                // (molecule, boundary position) -> read positions
+                let mut hits: FxHashMap<(usize, usize), Vec<usize>> = FxHashMap::default();
+                for (j, w) in read.windows(K).enumerate() {
+                    if let Some(&b) = bound.get(w) {
+                        hits.entry(b).or_default().push(j);
+                    }
+                }
+                for (&(mi, a), ja) in &hits {
+                    if ja.len() != 1 || !is_start[mi].contains(&a) {
+                        continue;
+                    }
+                    let Some(jb) = hits.get(&(mi, a + TILE - K)) else { continue };
+                    if jb.len() != 1 || jb[0] <= ja[0] {
+                        continue;
+                    }
+                    let tile = seen[mi].entry(a).or_default();
+                    let n: u32 = tile.values().sum();
+                    if n < MAX_READS_PER_TILE {
+                        *tile.entry(read[ja[0]..jb[0] + K].to_vec()).or_default() += 1;
+                    }
+                }
+            }
+        })?;
+    }
+    let tiles: usize = starts.iter().map(Vec::len).sum();
+    let mut read = 0;
+    let mut out = Vec::new();
+    for (mi, per) in seen.iter().enumerate() {
+        let mut keys: Vec<usize> = per.keys().copied().collect();
+        keys.sort_unstable();
+        for a in keys {
+            read += 1;
+            let c = &per[&a];
+            let n: u32 = c.values().sum();
+            let mine = &exts[mi][a..a + TILE];
+            let own = c.get(mine).copied().unwrap_or(0);
+            // the most common, ties by sequence (the counts do not depend on read order), and the next
+            let mut ranked: Vec<(&Vec<u8>, u32)> = c.iter().map(|(s, &k)| (s, k)).collect();
+            ranked.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(y.0)));
+            let (top, tn) = ranked[0];
+            let second = ranked.get(1).map_or(0, |x| x.1);
+            if n >= MIN_READS
+                && f64::from(tn) >= TOP_SHARE * f64::from(n)
+                && tn >= TOP_OVER_NEXT * second
+                && f64::from(own) <= OWN_SHARE * f64::from(n)
+                && top.as_slice() != mine
+            {
+                out.push((mi, a, top.clone(), n, tn, own));
+            }
+        }
+    }
+    Ok((tiles, read, out))
+}
+
+fn turn(m: &mut Mol, back: bool) {
+    if m.2 && m.1.len() >= 2 * TILE {
+        let h = m.1.len() / 2;
+        let l = m.1.len();
+        m.1.rotate_left(if back { l - h } else { h });
+    }
+}
+
+/// Apply the tile edits of `fasta`'s molecules from `reads`; writes `out` (always) and reports.
+pub fn polish(fasta: &Path, reads: &[PathBuf], out: &Path) -> Result<TileReport> {
+    let mut mols: Vec<Mol> = Vec::new();
+    for line in std::fs::read_to_string(fasta)?.lines() {
+        if let Some(h) = line.strip_prefix('>') {
+            mols.push((h.to_string(), Vec::new(), h.split(' ').any(|f| f == "circular=true")));
+        } else if let Some(m) = mols.last_mut() {
+            m.1.extend(line.trim().bytes().map(|b| b.to_ascii_uppercase()));
+        }
+    }
+    let mut rep = TileReport::default();
+    for round in 0..ROUNDS {
+        let odd = round % 2 == 1;
+        if odd {
+            mols.iter_mut().for_each(|m| turn(m, false));
+        }
+        let (tiles, read, todo) = judge(&mols, reads)?;
+        if round == 0 {
+            rep.tiles = tiles;
+            rep.tiles_read = read;
+        }
+        let mut by_mol: FxHashMap<usize, Vec<Todo>> = FxHashMap::default();
+        for t in todo {
+            // a tile across the circle's start waits for a turned round
+            if t.1 + TILE <= mols[t.0].1.len() {
+                by_mol.entry(t.0).or_default().push(t);
+            }
+        }
+        let mut mis: Vec<usize> = by_mol.keys().copied().collect();
+        mis.sort_unstable();
+        for mi in mis {
+            let mut edits = by_mol.remove(&mi).unwrap();
+            edits.sort_by_key(|e| e.1);
+            // left to right, skipping tiles that overlap one taken: they wait for the next round
+            let mut taken: Vec<Todo> = Vec::new();
+            for e in edits {
+                if taken.last().is_none_or(|l| e.1 >= l.1 + TILE) {
+                    taken.push(e);
+                }
+            }
+            let name = mols[mi].0.split(' ').next().unwrap_or("").to_string();
+            let len = mols[mi].1.len();
+            let shift = if odd && mols[mi].2 && len >= 2 * TILE { len / 2 } else { 0 };
+            let seq = &mut mols[mi].1;
+            // right to left, so the coordinates of the ones before hold
+            for (_, a, t, n, tn, own) in taken.into_iter().rev() {
+                let old = seq[a..a + TILE].to_vec();
+                let (mut p, mut q) = (0, 0);
+                while p < old.len().min(t.len()) && old[p] == t[p] {
+                    p += 1;
+                }
+                while q < old.len().min(t.len()) - p && old[old.len() - 1 - q] == t[t.len() - 1 - q] {
+                    q += 1;
+                }
+                rep.edits.push(Edit {
+                    molecule: name.clone(),
+                    at: (a + p + shift) % len,
+                    from: String::from_utf8_lossy(&old[p..old.len() - q]).into_owned(),
+                    to: String::from_utf8_lossy(&t[p..t.len() - q]).into_owned(),
+                    reads: n,
+                    holding_new: tn,
+                    holding_old: own,
+                });
+                seq.splice(a..a + TILE, t);
+            }
+        }
+        if odd {
+            mols.iter_mut().for_each(|m| turn(m, true));
+        }
+    }
+    let mut text = String::new();
+    for (h, s, _) in &mols {
+        let h = h
+            .split(' ')
+            .map(|f| if f.starts_with("length=") { format!("length={}", s.len()) } else { f.to_string() })
+            .collect::<Vec<_>>()
+            .join(" ");
+        text.push_str(&format!(">{h}\n"));
+        for c in s.chunks(80) {
+            text.push_str(std::str::from_utf8(c)?);
+            text.push('\n');
+        }
+    }
+    std::fs::write(out, text)?;
+    Ok(rep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn random(n: usize, seed: &mut u64) -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                b"ACGT"[((*seed >> 33) % 4) as usize]
+            })
+            .collect()
+    }
+
+    fn circle_reads(truth: &[u8], n: usize, step: usize, len: usize) -> String {
+        let twice = [truth, truth].concat();
+        let mut fq = String::new();
+        for i in 0..n {
+            let s = &twice[(i * step) % truth.len()..(i * step) % truth.len() + len];
+            let s = if i % 2 == 0 { s.to_vec() } else { revcomp(s) };
+            fq.push_str(&format!("@r{i}\n{}\n+\n{}\n", String::from_utf8(s.clone()).unwrap(), "I".repeat(s.len())));
+        }
+        fq
+    }
+
+    fn rotation_of(seq: &[u8], truth: &[u8]) -> bool {
+        seq.len() == truth.len() && [seq, seq].concat().windows(truth.len()).any(|w| w == truth)
+    }
+
+    /// A circle with one 4 bp deletion the reads do not share, and one across the circle's start:
+    /// both come back to the reads' bases; a molecule the reads agree with is left as it is.
+    #[test]
+    fn a_stretch_the_reads_hold_otherwise_is_set_to_theirs() {
+        let mut seed = 5;
+        let truth = random(6000, &mut seed);
+        let mut wrong = truth.clone();
+        wrong.drain(3010..3014);
+        wrong.remove(10); // a base the reads hold, 10 bp after the circle's start
+        let dir = std::env::temp_dir().join(format!("ovasm-tile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("r.fq"), circle_reads(&truth, 16, 700, 5000)).unwrap();
+        std::fs::write(dir.join("m.fa"), format!(">m circular=true length={}\n{}\n", wrong.len(), String::from_utf8(wrong).unwrap())).unwrap();
+        let rep = polish(&dir.join("m.fa"), &[dir.join("r.fq")], &dir.join("o.fa")).unwrap();
+        assert_eq!(rep.edits.len(), 2, "{rep:?}");
+        let out = std::fs::read_to_string(dir.join("o.fa")).unwrap();
+        assert!(out.starts_with(">m circular=true length=6000"));
+        let seq: String = out.lines().skip(1).collect();
+        assert!(rotation_of(seq.as_bytes(), &truth));
+        let again = polish(&dir.join("o.fa"), &[dir.join("r.fq")], &dir.join("o2.fa")).unwrap();
+        assert!(again.edits.is_empty(), "{again:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Reads split between two versions of a stretch (heteroplasmy) do not move the molecule.
+    #[test]
+    fn a_stretch_the_reads_split_on_is_left_alone() {
+        let mut seed = 9;
+        let truth = random(6000, &mut seed);
+        let mut other = truth.clone();
+        other.drain(3010..3014);
+        let dir = std::env::temp_dir().join(format!("ovasm-tile-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fq = circle_reads(&truth, 8, 700, 5000) + &circle_reads(&other, 8, 700, 5000).replace("@r", "@s");
+        std::fs::write(dir.join("r.fq"), fq).unwrap();
+        std::fs::write(dir.join("m.fa"), format!(">m circular=true length=6000\n{}\n", String::from_utf8(truth.clone()).unwrap())).unwrap();
+        let rep = polish(&dir.join("m.fa"), &[dir.join("r.fq")], &dir.join("o.fa")).unwrap();
+        assert!(rep.edits.is_empty(), "{rep:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
