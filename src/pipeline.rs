@@ -3305,6 +3305,18 @@ fn sync_linearization_with_closed_molecules(
     }
 }
 
+/// Deletes every `.fastq` / `.fq` file under its folders when dropped, so read files a later
+/// step may still read (`reads_used`) go only once their last reader is done, on any return.
+struct RemoveFastqOnDrop(Vec<PathBuf>);
+
+impl Drop for RemoveFastqOnDrop {
+    fn drop(&mut self) {
+        for root in &self.0 {
+            remove_fastq_files(root);
+        }
+    }
+}
+
 /// Delete every `.fastq` / `.fq` file under `root` (missing folders are fine).
 fn remove_fastq_files(root: &Path) {
     let Ok(entries) = fs::read_dir(root) else { return };
@@ -3858,10 +3870,12 @@ fn assemble_organelle(
         )?;
     }
     drop(mt_vet_storage);
-    // the rescues' read files are spent once the graph is final (Carex laevigata v3 kept 1.36 GB)
-    for sub in [AUTONOMOUS_CIRCLE_RESCUE_DIR, LOCAL_OPEN_CLOSE_DIR] {
-        remove_fastq_files(&dir.join(sub));
-    }
+    // the rescues' read files (Carex laevigata v3 kept 1.36 GB) are deleted when this function
+    // returns, not here: a merged rescue leaves its `verified.fastq` in `reads_used`, which the
+    // steps below still read (oat SAMEA111508737 stopped on "cannot read .../verified.fastq")
+    let _spent_rescue_reads = RemoveFastqOnDrop(
+        [AUTONOMOUS_CIRCLE_RESCUE_DIR, LOCAL_OPEN_CLOSE_DIR].map(|sub| dir.join(sub)).to_vec(),
+    );
     if let Some(floor) = sr_min_graph_bases {
         write_json(&dir.join("pan_retry_floor.json"), &json!({
             "floor_bases": floor, "chosen": ladder.chosen, "accepted": ladder.accepted,
@@ -4446,6 +4460,36 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
 
 #[cfg(test)]
 mod tests {
+    /// A merged rescue's `verified.fastq` stays readable for every later reader of `reads_used`
+    /// and is deleted only when the guard goes (oat SAMEA111508737); other files stay.
+    #[test]
+    fn rescue_reads_outlive_their_last_reader() {
+        use super::{RemoveFastqOnDrop, AUTONOMOUS_CIRCLE_RESCUE_DIR, LOCAL_OPEN_CLOSE_DIR};
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("ovasm-spent-rescue-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let verified = dir.join(AUTONOMOUS_CIRCLE_RESCUE_DIR).join("verified.fastq");
+        let nested = dir.join(LOCAL_OPEN_CLOSE_DIR).join("c1").join("base.fq");
+        let kept = dir.join(AUTONOMOUS_CIRCLE_RESCUE_DIR).join("merged").join("molecules.fasta");
+        for f in [&verified, &nested, &kept] {
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, "@r\nACGT\n+\nIIII\n").unwrap();
+        }
+        let reads_used = vec![verified.clone()];
+        {
+            let _spent = RemoveFastqOnDrop(
+                [AUTONOMOUS_CIRCLE_RESCUE_DIR, LOCAL_OPEN_CLOSE_DIR].map(|s| dir.join(s)).to_vec(),
+            );
+            // the steps after the graph is final still open every read file
+            for r in &reads_used {
+                assert!(fs::read_to_string(r).unwrap().starts_with("@r"));
+            }
+        }
+        assert!(!verified.exists() && !nested.exists());
+        assert!(kept.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn recruitment_summary_preserves_depth_uncertainty() {
         let report = serde_json::json!({
