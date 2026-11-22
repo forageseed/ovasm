@@ -229,6 +229,11 @@ pub struct AssembleReport {
     /// Automatic k found no k deep enough on the reads given, so it self-corrected them and
     /// assembled these (see `run_auto_k`); `k_tried` then lists both ladders.
     pub corrected_reads: Option<String>,
+    /// Automatic k was too shallow and self-correction kept too little: the graph is of the reads
+    /// as they are, so a homopolymer run's length is whichever call its few reads' k-mers kept
+    /// (`run` polishes such molecules' runs, `hp_polish`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub uncorrected_shallow: bool,
     pub s: usize,
     pub reads: u64,
     pub bases: u64,
@@ -1929,9 +1934,11 @@ fn run_auto_k_cleaning(
                     "[ovasm] correction kept under half of the bases (too shallow to correct); assembling the reads as they are"
                 );
                 r = ladder(&inputs, &mut tried)?;
+                r.uncorrected_shallow = true;
             }
             None => {
                 eprintln!("[ovasm] correction kept no reads; retaining the original read graph");
+                r.uncorrected_shallow = true;
             }
         }
     }
@@ -2673,6 +2680,7 @@ fn run_backbone_layout_guard(
         k_tried: Vec::new(),
         k_filter_depths: Vec::new(),
         corrected_reads: None,
+        uncorrected_shallow: false,
     };
     fs::create_dir_all(out_json.parent().unwrap_or(Path::new(".")))?;
     fs::write(out_json, serde_json::to_string_pretty(&report)?)
