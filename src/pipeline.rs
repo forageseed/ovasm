@@ -656,6 +656,16 @@ struct GraphAttempts<'a> {
     /// `assemble graph --depth-reference` (`RunConfig::depth_reference`).
     depth_reference: Option<&'a Path>,
     experimental_deep_bubble_fraction: Option<f64>,
+    /// `solve linearize --master-circle` (`master_circle_rule`).
+    master_circle: bool,
+}
+
+/// The plant mitochondrion output rule (`master` module, `linearize::promote_master_circle`):
+/// land-plant HiFi mitochondria only; animals, fungi, plastids and other read types as before.
+fn master_circle_rule(cfg: &RunConfig, organelle: &str) -> bool {
+    cfg.read_type == ReadType::Hifi
+        && organelle == "mitochondrion"
+        && cfg.seed_lineage == crate::seeddb::Lineage::Landplants
 }
 
 /// The median length of the first reads of `reads` (up to 100,000 of the first file).
@@ -798,13 +808,16 @@ impl Attempts for GraphAttempts<'_> {
         log("evaluating read support and repeat pairings");
         evidence_argv(&graph, self.reads, &d.join("evidence.json"), self.read_type).run()?;
         log("generating representative sequences and retaining configuration uncertainty");
-        Argv::new("solve linearize")
+        let mut linearize = Argv::new("solve linearize")
             .opt("--gfa", &graph)
             .opt("--evidence", d.join("evidence.json"))
             .opt("--out-fasta", &fasta)
             .opt("--out-json", d.join("linearization.json"))
-            .opt("--min-reads", "2")
-            .run()?;
+            .opt("--min-reads", "2");
+        if self.master_circle {
+            linearize = linearize.arg("--master-circle");
+        }
+        linearize.run()?;
         let linearization = read_json(&d.join("linearization.json"))?;
         let molecules = molecules_of(&linearization);
         let o = Outcome {
@@ -2658,6 +2671,7 @@ fn try_local_k_stepdown_close(
             nuclear_share: None,
             depth_reference: None,
             experimental_deep_bubble_fraction: None,
+            master_circle: false,
         };
         let Ok(o) = ga.attempt(Some(k_try)) else {
             continue;
@@ -2875,6 +2889,7 @@ fn rescue_autonomous_closed_circles(
         nuclear_share: None,
         depth_reference: None,
         experimental_deep_bubble_fraction: None,
+        master_circle: false,
     };
     let sub_ladder = k_ladder(&mut sub_attempts, true, None)?;
     let mol_path = asm_dir.join("molecules.fasta");
@@ -3239,13 +3254,16 @@ fn prune_contaminant_mt_components(
         }
     }
     evidence_argv(&graph_path, reads_used, &dir.join("evidence.json"), cfg.read_type).run()?;
-    Argv::new("solve linearize")
+    let mut linearize = Argv::new("solve linearize")
         .opt("--gfa", &graph_path)
         .opt("--evidence", dir.join("evidence.json"))
         .opt("--out-fasta", &mol_fasta)
         .opt("--out-json", dir.join("linearization.json"))
-        .opt("--min-reads", "2")
-        .run()?;
+        .opt("--min-reads", "2");
+    if master_circle_rule(cfg, "mitochondrion") {
+        linearize = linearize.arg("--master-circle");
+    }
+    linearize.run()?;
 
     let linearization = read_json(&dir.join("linearization.json"))?;
     let molecules = molecules_of(&linearization);
@@ -3822,6 +3840,7 @@ fn assemble_organelle(
             .or_else(|| cfg.seeds.get(organelle).and_then(|v| v.first()))
             .map(PathBuf::as_path),
         experimental_deep_bubble_fraction,
+        master_circle: master_circle_rule(cfg, organelle),
     };
     let mut ladder = match cfg.read_type {
         ReadType::Hifi => k_ladder(&mut attempts, true, start)?,
@@ -4258,6 +4277,15 @@ fn assemble_organelle(
     } else {
         None
     };
+    // plant mitochondrion: the master circle from its anchor gene, isoforms appended (`master`);
+    // like the plastid layout, before methylation projects coordinates onto molecules.fasta
+    let master_circle_summary = if master_circle_rule(cfg, organelle) {
+        let panel = Panel::embedded(6, &[])?;
+        Some(crate::master::finish(dir, &panel)?)
+    } else {
+        fs::remove_file(crate::linearize::isoform_fasta_path(&fasta)).ok();
+        None
+    };
     let meth_bams: Vec<PathBuf> = if !cfg.methylation_bam.is_empty() {
         cfg.methylation_bam.clone()
     } else {
@@ -4426,6 +4454,9 @@ fn assemble_organelle(
     });
     if let Some(pl) = plastid_layout_summary {
         report["plastid_layout"] = pl;
+    }
+    if let Some(mc) = master_circle_summary {
+        report["master_circle"] = mc;
     }
     if let Some(h) = homopolymer_polish {
         report["homopolymer_polish"] = h;
@@ -5033,7 +5064,7 @@ mod tests {
         let dir=tmpdir("configuration-family-restore");
         let reads=Vec::new();
         let mut attempts=GraphAttempts {reads:&reads,read_context:None,dir:&dir,
-            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None};
+            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,master_circle:false};
         // Restoring a retry must restore its family, including the absence of one.
         let family=dir.join("molecules.configurations.fasta");
         fs::write(&family,"best family").unwrap();

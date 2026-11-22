@@ -1041,7 +1041,7 @@ fn configurations(
         adaptive_steps: true,
         max_molecules: 0,
         max_alternatives: MAX_CONFIGURATIONS,
-        optional_below: 0.5,
+        optional_below: 0.5, master_circle: false,
     })?;
     // For compact graphs, attempt every possible cover size after the automatic envelope.
     // Keep the same hard per-size search budget and expose any truncation; a 12-anchor cap
@@ -1053,7 +1053,7 @@ fn configurations(
     {
         eprintln!("[ovasm] reconstruct {organelle}: expanding compact-graph cover search to {max_anchors} molecules");
         rep = solve(crate::linearize::LinearizeParams { min_reads: 2, max_steps: 5_000_000, adaptive_steps: false,
-            max_molecules: max_anchors, max_alternatives: MAX_CONFIGURATIONS, optional_below: 0.5 })?;
+            max_molecules: max_anchors, max_alternatives: MAX_CONFIGURATIONS, optional_below: 0.5, master_circle: false })?;
     }
     let repeats: BTreeSet<String> = rep.repeats.iter().cloned().collect();
     // the component holding most of the organelle
@@ -1238,7 +1238,7 @@ fn configurations(
             &de_novo_graph(&d), &path,
             crate::linearize::LinearizeParams { min_reads: 2, max_steps: 5_000_000,
                 adaptive_steps: true, max_molecules: 0, max_alternatives: MAX_CONFIGURATIONS,
-                optional_below: 0.5 },
+                optional_below: 0.5, master_circle: false },
             &native_fasta, Some(&native_partial), &native_json,
         )?;
         Some(json!({"inputs": target_hifi, "report": path, "reads_scanned": report.reads_scanned,
@@ -2998,7 +2998,7 @@ pub fn choose_configuration(cfg: &ChooseConfig) -> Result<Value> {
     let rep = crate::linearize::run_with_prior(
         &cfg.gfa,
         &cfg.evidence,
-        crate::linearize::LinearizeParams { min_reads: 2, max_steps: 200_000, adaptive_steps: false, max_molecules: 0, max_alternatives: 0, optional_below: 0.5 },
+        crate::linearize::LinearizeParams { min_reads: 2, max_steps: 200_000, adaptive_steps: false, max_molecules: 0, max_alternatives: 0, optional_below: 0.5, master_circle: false },
         &beside("search.fasta"),
         Some(&beside("search.partial.fasta")),
         &beside("search.json"),

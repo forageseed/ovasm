@@ -166,6 +166,39 @@ pub struct LinearizeParams {
     /// component is itself below the fraction (see `run`). Without depth in the evidence,
     /// anchors below half this fraction of the median bridge support are optional.
     pub optional_below: f64,
+    /// Plant mitochondrion output rule (`--master-circle`, see `promote_master_circle`): a
+    /// component whose candidate covers include one circle through every anchor reports that
+    /// master circle; the sub-circles of the best multi-molecule cover become isoforms.
+    pub master_circle: bool,
+}
+
+/// Spanning reads a junction needs for the master circle and for an isoform's own junctions;
+/// fewer leaves the junction `unresolved` on the master circle.
+pub const MASTER_MIN_JUNCTION_READS: u64 = 3;
+/// Share of the reads leaving a repeat that an isoform's own path must take there.
+pub const MASTER_MIN_ISOFORM_SHARE: f64 = 0.2;
+
+/// What `promote_master_circle` did for one component.
+#[derive(Clone, Serialize)]
+pub struct MasterCircle {
+    /// Rank of the master circle among the covers before promotion (0: it was already first).
+    pub promoted_from_rank: usize,
+    /// Junctions of the master circle with fewer than `MASTER_MIN_JUNCTION_READS` spanning
+    /// reads ("a -> b (n reads)"): reads do not decide them; the master circle keeps them.
+    pub unresolved: Vec<String>,
+    /// Sub-circles of the best multi-molecule cover that pass the isoform rule.
+    pub isoforms: Vec<Isoform>,
+    /// Sub-circles left out, with the reason.
+    pub isoforms_rejected: Vec<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Isoform {
+    pub path: String,
+    pub length: usize,
+    pub bridge_reads: Vec<u64>,
+    /// Lowest share of the reads leaving a repeat that take this circle's path there.
+    pub share: f64,
 }
 
 /// A bridge as `bridges` builds it, for a caller that weighs bridges from outside the reads
@@ -2549,6 +2582,64 @@ pub(crate) fn lay_read_copies(
 /// their synthetic weights cannot resolve molecule count: choose the smallest feasible
 /// representative, while retaining the larger covers as ambiguous alternatives. Fully
 /// read-supported covers compete by score across molecule counts.
+/// Plant mitochondrion output rule (`--master-circle`). Among a component's ranked covers, the
+/// best-ranked one that is a single circle visits every anchor exactly once: the master circle.
+/// It goes first when every junction it passes has at least one spanning read; junctions with
+/// fewer than `MASTER_MIN_JUNCTION_READS` stay on it, listed `unresolved` (the reads do not
+/// decide them). A circle that needs a junction no read spans (a topological bridge) is not
+/// taken: those parts have no read connection and stay separate molecules, as before.
+/// The sub-circles of the best-ranked cover of two or more circles are the isoforms: kept when
+/// each of their junctions has `MASTER_MIN_JUNCTION_READS` reads and the lowest share of reads
+/// leaving a repeat their way is at least `MASTER_MIN_ISOFORM_SHARE`. Covers and their sequence
+/// are not changed; only which one is reported first.
+fn promote_master_circle(
+    ranked: &mut Vec<(Vec<Vec<Oriented>>, CoverReport, Vec<Found>)>,
+    br: &[Bridge],
+    label: &dyn Fn(&[Oriented]) -> String,
+) -> Option<MasterCircle> {
+    let single_circle = |c: &CoverReport, f: &[Found]| {
+        c.molecules.len() == 1 && c.molecules[0].circular && f.len() == 1
+    };
+    let idx = ranked.iter().position(|(_, c, f)| {
+        single_circle(c, f) && f[0].bridges.iter().all(|&i| !br[i].topological && br[i].reads > 0)
+    })?;
+    let unresolved = ranked[idx].2[0]
+        .bridges
+        .iter()
+        .filter(|&&i| br[i].reads < MASTER_MIN_JUNCTION_READS || br[i].weak)
+        .map(|&i| format!("{} ({} reads{})", label(&br[i].walk), br[i].reads, if br[i].weak { ", weak" } else { "" }))
+        .collect();
+    let (mut isoforms, mut isoforms_rejected) = (Vec::new(), Vec::new());
+    if let Some((_, c, cover)) = ranked
+        .iter()
+        .find(|(_, c, _)| c.molecules.len() >= 2 && c.molecules.iter().all(|m| m.circular))
+    {
+        for f in cover {
+            let reads: Vec<u64> = f.bridges.iter().map(|&i| br[i].reads).collect();
+            let path = label(&candidate_walk(br, f));
+            let Some(m) = c.molecules.iter().find(|m| m.path == path) else { continue };
+            let share = m.exit_fractions.iter().copied().fold(f64::INFINITY, f64::min);
+            let share = if share.is_finite() { share } else { 0.0 };
+            let synthetic = f.bridges.iter().any(|&i| br[i].topological || br[i].weak);
+            if synthetic || reads.iter().any(|&r| r < MASTER_MIN_JUNCTION_READS) {
+                isoforms_rejected.push(format!("{path}: junction reads {reads:?} (need {MASTER_MIN_JUNCTION_READS} each{})", if synthetic { ", has a weak/topological junction" } else { "" }));
+            } else if share < MASTER_MIN_ISOFORM_SHARE {
+                isoforms_rejected.push(format!("{path}: share {share:.3} under {MASTER_MIN_ISOFORM_SHARE}"));
+            } else {
+                isoforms.push(Isoform { path: m.path.clone(), length: m.length, bridge_reads: reads, share });
+            }
+        }
+        // longest first, then path: one order whatever order the cover was found in
+        isoforms.sort_by(|a, b| b.length.cmp(&a.length).then_with(|| a.path.cmp(&b.path)));
+        isoforms_rejected.sort();
+    }
+    if idx > 0 {
+        let master = ranked.remove(idx);
+        ranked.insert(0, master);
+    }
+    Some(MasterCircle { promoted_from_rank: idx, unresolved, isoforms, isoforms_rejected })
+}
+
 fn cover_order(a: &CoverReport, b: &CoverReport) -> Ordering {
     if let (Some(x),Some(y))=(&a.read_support,&b.read_support) {
         let linear_bases = |c: &CoverReport| -> usize {
@@ -2643,6 +2734,10 @@ pub struct ComponentReport {
     /// among `candidates`: it is built, not searched, so a truncated search does not miss it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prior_cover: Option<PriorCover>,
+    /// With `--master-circle`: the master circle chosen for this component (see
+    /// `promote_master_circle`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub master_circle: Option<MasterCircle>,
 }
 
 /// Summarize only ranked components; unplaced/skipped fragments have no ranking.
@@ -2779,6 +2874,12 @@ fn partial_fasta_path(out_fasta: &Path) -> std::path::PathBuf {
         None => format!("{stem}.partial"),
     };
     out_fasta.with_file_name(name)
+}
+
+/// `--master-circle` isoforms: `molecules.fasta` -> `molecules.isoforms.fasta`.
+pub(crate) fn isoform_fasta_path(out_fasta: &Path) -> PathBuf {
+    let stem = out_fasta.file_stem().unwrap_or_default().to_string_lossy();
+    out_fasta.with_file_name(format!("{stem}.isoforms.fasta"))
 }
 
 fn configuration_fasta_path(out_fasta: &Path) -> PathBuf {
@@ -3231,6 +3332,7 @@ fn run_inner(
             tails_cut: Vec::new(),
             read_copies_added: Vec::new(),
             prior_cover: None,
+            master_circle: None,
             alternatives: Vec::new(),
         };
         if rep.skipped {
@@ -3605,6 +3707,9 @@ fn run_inner(
             }
         }
         ranked.sort_by(|(wa, a, _), (wb, b, _)| cover_order(a, b).then_with(|| wa.cmp(wb)));
+        if p.master_circle {
+            rep.master_circle = promote_master_circle(&mut ranked, &br, &label);
+        }
         rep.candidates = ranked.len();
         rep.margin_ln = ranked.first().and_then(|(_, best, _)| {
             ranked
@@ -3834,6 +3939,7 @@ fn run_inner(
             tails_cut: Vec::new(),
             read_copies_added: Vec::new(),
             prior_cover: None,
+            master_circle: None,
             alternatives: Vec::new(),
         });
     }
@@ -3889,6 +3995,31 @@ fn run_inner(
     let has_configurations=!configuration_fasta.is_empty();
     if !has_configurations {fs::remove_file(&configuration_path).ok();}
     else {fs::write(&configuration_path,configuration_fasta)?;}
+    // `--master-circle`: the isoforms, beside the molecules (`master::finish` appends them to
+    // molecules.fasta once the run's other steps, which number molecules 1:1, are done)
+    let isoform_path = isoform_fasta_path(out_fasta);
+    let mut isoform_fasta = String::new();
+    if p.master_circle {
+        for (ci, component) in comps.iter().enumerate() {
+            let Some(mc) = &component.master_circle else { continue };
+            for (ii, iso) in mc.isoforms.iter().enumerate() {
+                let walk = iso.path.split_whitespace()
+                    .map(|l| parse_label(&label_index, l))
+                    .collect::<Result<Vec<_>>>()?;
+                let seq = spell(&g, &walk, true)?;
+                isoform_fasta.push_str(&format!(
+                    ">isoform.{}.{} circular=true length={} path={} conformation=isoform share={:.3} junction_reads={}\n",
+                    ci + 1, ii + 1, seq.len(), iso.path.replace(' ', ","), iso.share,
+                    iso.bridge_reads.iter().map(u64::to_string).collect::<Vec<_>>().join(",")));
+                for chunk in seq.chunks(80) {
+                    isoform_fasta.push_str(std::str::from_utf8(chunk)?);
+                    isoform_fasta.push('\n');
+                }
+            }
+        }
+    }
+    if isoform_fasta.is_empty() { fs::remove_file(&isoform_path).ok(); }
+    else { fs::write(&isoform_path, isoform_fasta)?; }
     if let Some(path) = out_candidate {
         write_candidate_fasta(&g, &comps, &label_index, path)?;
     }
@@ -4523,7 +4654,7 @@ mod tests {
             max_steps: 1_000_000, adaptive_steps: false,
             max_molecules: 4,
             max_alternatives: 10,
-            optional_below: 0.5,
+            optional_below: 0.5, master_circle: false,
         };
         let r = run(
             &dir.join("g.gfa"),
@@ -4622,7 +4753,7 @@ mod tests {
             max_steps: 1_000_000, adaptive_steps: false,
             max_molecules,
             max_alternatives: 10,
-            optional_below: 0.5,
+            optional_below: 0.5, master_circle: false,
         };
         let r = run(
             &dir.join("g.gfa"),
@@ -5345,7 +5476,7 @@ mod tests {
                 .map(|(labels, p)| (labels.split(' ').map(|l| parse_label(&index, l).unwrap()).collect(), *p))
                 .collect(),
         };
-        let params = LinearizeParams { min_reads: 2, max_steps: 1_000_000, adaptive_steps: false, max_molecules: 4, max_alternatives: 10, optional_below: 0.5 };
+        let params = LinearizeParams { min_reads: 2, max_steps: 1_000_000, adaptive_steps: false, max_molecules: 4, max_alternatives: 10, optional_below: 0.5, master_circle: false };
         let r = run_with_prior(&dir.join("g.gfa"), &dir.join("e.json"), params, &dir.join("m.fa"), None, &dir.join("l.json"), &prior).unwrap();
         // the bridges a caller weighs are the solver's own
         let (_, repeat, views) = open_bridges(&dir.join("g.gfa"), &dir.join("e.json"), 2).unwrap();
@@ -5412,7 +5543,7 @@ mod tests {
     #[test]
     fn a_tail_the_reads_mostly_bypass_does_not_open_a_circle() {
         let s = |n, seed| String::from_utf8(seq(n, seed)).unwrap();
-        let params = LinearizeParams { min_reads: 2, max_steps: 1_000_000, adaptive_steps: false, max_molecules: 4, max_alternatives: 10, optional_below: 0.5 };
+        let params = LinearizeParams { min_reads: 2, max_steps: 1_000_000, adaptive_steps: false, max_molecules: 4, max_alternatives: 10, optional_below: 0.5, master_circle: false };
         let solve = |tail_reads: u64, loop_reads: u64, name: &str| {
             // Ulmus glabra's rDNA component: u4 closes on itself, the tail u3 (0.53 of its depth)
             // hangs from the end the circle closes at
@@ -5441,7 +5572,7 @@ mod tests {
     #[test]
     fn a_prior_cover_leaves_a_shallow_anchor_out_and_ends_where_the_graph_stops() {
         let s = |n, seed| String::from_utf8(seq(n, seed)).unwrap();
-        let params = LinearizeParams { min_reads: 2, max_steps: 1_000_000, adaptive_steps: false, max_molecules: 4, max_alternatives: 10, optional_below: 0.5 };
+        let params = LinearizeParams { min_reads: 2, max_steps: 1_000_000, adaptive_steps: false, max_molecules: 4, max_alternatives: 10, optional_below: 0.5, master_circle: false };
         let solve = |gfa: &str, ev: Value, name: &str| {
             let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
@@ -5493,7 +5624,7 @@ mod tests {
             max_steps: 1_000_000, adaptive_steps: false,
             max_molecules: 4,
             max_alternatives: 10,
-            optional_below: 0.5,
+            optional_below: 0.5, master_circle: false,
         };
         let r = run(
             &dir.join("g.gfa"),
@@ -5829,7 +5960,7 @@ mod tests {
         ]});
         std::fs::write(dir.join("e.json"), ev.to_string()).unwrap();
         let params = LinearizeParams { min_reads: 2, max_steps: 0, adaptive_steps: false, max_molecules: 0,
-            max_alternatives: 10, optional_below: 0.5 };
+            max_alternatives: 10, optional_below: 0.5, master_circle: false };
         let report = run(&dir.join("g.gfa"), &dir.join("e.json"), params,
             &dir.join("m.fa"), None, &dir.join("l.json")).unwrap();
         assert!(report.search_truncated);
@@ -5865,7 +5996,7 @@ mod tests {
         std::fs::write(dir.join("e.json"), ev.to_string()).unwrap();
         let invoke = |steps, adaptive| run(&dir.join("g.gfa"), &dir.join("e.json"),
             LinearizeParams { min_reads: 2, max_steps: steps, adaptive_steps: adaptive,
-                max_molecules: 1, max_alternatives: 10, optional_below: 0.5 },
+                max_molecules: 1, max_alternatives: 10, optional_below: 0.5, master_circle: false },
             &dir.join("m.fa"), None, &dir.join("l.json")).unwrap();
         let mut checked = false;
         for steps in 1..100 {
@@ -5897,7 +6028,7 @@ mod tests {
             max_steps: 1000, adaptive_steps: false,
             max_molecules: 4,
             max_alternatives: 10,
-            optional_below: 0.5,
+            optional_below: 0.5, master_circle: false,
         };
         let err = run(
             &dir.join("g.gfa"),
@@ -6145,7 +6276,7 @@ mod tests {
             adaptive_steps: false,
             max_molecules: 1,
             max_alternatives: 5,
-            optional_below: 0.5,
+            optional_below: 0.5, master_circle: false,
         };
         let r = run(
             &dir.join("g.gfa"),
@@ -6203,7 +6334,7 @@ mod tests {
             adaptive_steps: false,
             max_molecules: 0,
             max_alternatives: 5,
-            optional_below: 0.5,
+            optional_below: 0.5, master_circle: false,
         };
         let rep = run(&gp, &ep, params, &mp, None, &lp).unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -6311,7 +6442,7 @@ mod tests {
         std::fs::write(&ep, ev_ok.to_string()).unwrap();
         let params = LinearizeParams {
             min_reads: 2, max_steps: 5000, adaptive_steps: false,
-            max_molecules: 1, max_alternatives: 5, optional_below: 0.5,
+            max_molecules: 1, max_alternatives: 5, optional_below: 0.5, master_circle: false,
         };
         let r_ok = run(&gp, &ep, params, &dir.join("m.fa"), None, &dir.join("l.json")).unwrap();
         assert_eq!(r_ok.components[0].tails_cut.len(), 1);
