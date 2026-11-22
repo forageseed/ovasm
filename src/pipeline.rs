@@ -3412,7 +3412,8 @@ fn close_remaining_open_mt_components(
     let work = dir.join(LOCAL_OPEN_CLOSE_DIR);
     fs::create_dir_all(&work)?;
 
-    let pool_fq = match recruited.recruitment["numt_pool"].as_str().map(PathBuf::from).filter(|p| p.exists()) {
+    // an empty pool (no read partly covered) is no FASTQ to parse
+    let pool_fq = match recruited.recruitment["numt_pool"].as_str().map(PathBuf::from).filter(|p| fs::metadata(p).is_ok_and(|m| m.len() > 0)) {
         Some(p) => p,
         None => return Ok(None),
     };
@@ -3568,6 +3569,14 @@ fn close_remaining_open_mt_components(
 /// Fewest reads of a homopolymer run for the shallow uncorrected HiFi polish to judge it (the
 /// noisy-read default, `hp_polish::MIN_OBSERVATIONS`, is 10: more than such a run's reads).
 const SHALLOW_POLISH_MIN_OBS: u32 = 3;
+
+/// Node depth under which a graph of self-corrected HiFi reads is polished like an uncorrected
+/// shallow one: correction at a few reads keeps its solid k-mers from those reads, and a
+/// homopolymer run's length is then whatever the few reads that set it held. Limnoperna fortunei
+/// (PMAT2 panel, the run's first 0.13 Gbp): 9 mitochondrial reads, correction kept all 6 it
+/// assembled at node depth 5 (k 101), and two runs came out short (T x6 for 7, G x12 for 13);
+/// the recruited reads' majority gives the 18,516 bp of PMAT2 and HiMT, base for base.
+const SHALLOW_CORRECTED_MAX_DEPTH: f64 = 10.0;
 
 /// The depth gate's organelle threshold for `shallow_gate_retry`, in multiples of the nuclear
 /// peak: half the default 3, still above the nucleus.
@@ -3833,7 +3842,7 @@ fn assemble_organelle(
     let pool = recruited.recruitment["numt_pool"]
         .as_str()
         .map(PathBuf::from)
-        .filter(|p| p.exists());
+        .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() > 0));
     if let (ReadType::Hifi, "mitochondrion", true, Some(pool), Some((_, bases))) =
         (cfg.read_type, organelle, ladder.accepted, pool, recruited.kept)
     {
@@ -4167,8 +4176,42 @@ fn assemble_organelle(
     // recruited reads (`hp_polish`, its error model learned from them) where a run is read
     // `SHALLOW_POLISH_MIN_OBS` times: four of the five came back to the reads' majority; the
     // A x10 at 342, read 16 x 9 and 11 x 10, stays 10. Deep HiFi runs, which correct, are not polished.
+    // a single molecule's gap between the ends of its longest anchor, from the reads across it
+    // where the graph laid it otherwise (`span_fill`); before the polish, which then sees it
+    let span_fill = if cfg.read_type == ReadType::Hifi && dir.join("molecules.fasta").exists() {
+        let anchors = crate::span_fill::anchors_of(&graph, &linear)?;
+        let molecules_fa = dir.join("molecules.fasta");
+        let filled = dir.join("molecules.span_fill.fasta");
+        match crate::span_fill::fill(&molecules_fa, &anchors, &reads_used, &filled)? {
+            Some(rep) => {
+                if rep.filled {
+                    let prefill = dir.join("molecules.prefill.fasta");
+                    fs::rename(&molecules_fa, &prefill)?;
+                    fs::rename(&filled, &molecules_fa)?;
+                    files.insert("prefill_molecules".into(), path_str(&prefill));
+                }
+                log(&format!(
+                    "span fill: {} (anchor {} {} bp; {} reads across, majority {}, laid {}; {} and {} reads entering)",
+                    rep.reason,
+                    rep.anchor,
+                    rep.anchor_length,
+                    rep.spanning_gaps.len(),
+                    rep.majority_gap.map_or("-".into(), |x| format!("{x} bp")),
+                    rep.laid_gap.map_or("- (linear)".into(), |x| format!("{x} bp")),
+                    rep.entering_left,
+                    rep.entering_right
+                ));
+                Some(serde_json::to_value(&rep)?)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     let homopolymer_polish = if cfg.read_type == ReadType::Hifi
-        && assembly["uncorrected_shallow"].as_bool() == Some(true)
+        && (assembly["uncorrected_shallow"].as_bool() == Some(true)
+            || (assembly["corrected_reads"].is_string()
+                && assembly["node_depth"].as_f64().is_some_and(|d| d < SHALLOW_CORRECTED_MAX_DEPTH)))
         && dir.join("molecules.fasta").exists()
     {
         let molecules_fa = dir.join("molecules.fasta");
@@ -4426,6 +4469,9 @@ fn assemble_organelle(
     });
     if let Some(pl) = plastid_layout_summary {
         report["plastid_layout"] = pl;
+    }
+    if let Some(f) = span_fill {
+        report["span_fill"] = f;
     }
     if let Some(h) = homopolymer_polish {
         report["homopolymer_polish"] = h;

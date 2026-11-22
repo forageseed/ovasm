@@ -14,6 +14,7 @@ mod frontier;
 mod gpu;
 mod genotype;
 mod hp_polish;
+mod span_fill;
 mod hpc;
 mod identify;
 mod junction_support;
@@ -298,6 +299,41 @@ enum SolveCommand {
     /// those the reads rank alike, as `pan reconstruct` takes it, from files a reconstruction
     /// left (no reads): its molecules and the panel's support of every junction.
     PanConfiguration(PanConfigurationArgs),
+    /// The gap of a single molecule between the ends of its longest anchor, rebuilt from the HiFi
+    /// reads across it where the graph laid it at another length or left the molecule linear
+    /// (as `run hifi` does before the homopolymer polish). Writes `--out` only when it is rebuilt.
+    SpanFill(SpanFillArgs),
+}
+
+#[derive(clap::Args)]
+struct SpanFillArgs {
+    /// Molecules (FASTA) of `solve linearize`.
+    #[arg(long)]
+    molecules: PathBuf,
+    /// The graph the molecules were laid through.
+    #[arg(long)]
+    gfa: PathBuf,
+    /// The `solve linearize` report (its anchors).
+    #[arg(long)]
+    linearization: PathBuf,
+    /// The organelle's HiFi reads (repeat the flag for several files).
+    #[arg(long = "reads", required = true)]
+    reads: Vec<PathBuf>,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long)]
+    out_json: PathBuf,
+}
+
+fn span_fill_cmd(args: SpanFillArgs) -> Result<()> {
+    let lin: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args.linearization)?)?;
+    let anchors = span_fill::anchors_of(&args.gfa, &lin)?;
+    let r = span_fill::fill(&args.molecules, &anchors, &args.reads, &args.out)?;
+    if let Some(r) = &r {
+        eprintln!("[ovasm] span fill: {} (anchor {} {} bp, trimmed {}; reads across {:?})", r.reason, r.anchor, r.anchor_length, r.anchor_trimmed, r.spanning_gaps);
+    }
+    std::fs::write(&args.out_json, serde_json::to_string_pretty(&r)?)?;
+    Ok(())
 }
 
 #[derive(clap::Args)]
@@ -3032,6 +3068,7 @@ fn dispatch(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Solve(SolveCommand::Linearize(args)) => linearize(args),
+        Command::Solve(SolveCommand::SpanFill(args)) => span_fill_cmd(args),
         Command::Solve(SolveCommand::PlastidLayout(args)) => {
             if args.fasta != args.out {
                 std::fs::copy(&args.fasta, &args.out)?;
