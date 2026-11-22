@@ -755,15 +755,31 @@ pub fn write_withheld_segments(gfa: &Path, to: &Path, report: &ChromosomeReport)
 
 /// Move the withheld molecules (`withhold`) from `path` to `to`, in their order.
 pub fn split_withheld(path: &Path, to: &Path, report: &ChromosomeReport) -> Result<()> {
-    let gone: BTreeSet<usize> = report.withheld.iter().map(|w| w.molecule).collect();
+    let gone_idx: BTreeSet<usize> = report.withheld.iter().map(|w| w.molecule).collect();
+    let gone_segs: BTreeSet<&str> = report
+        .withheld
+        .iter()
+        .flat_map(|w| w.segments.iter().map(String::as_str))
+        .collect();
     let text = fs::read_to_string(path)?;
     let (mut kept, mut moved) = (String::with_capacity(text.len()), String::new());
-    let mut n = 0;
+    let mut n = 0usize;
+    let mut drop_cur = false;
     for line in text.lines() {
-        if line.starts_with('>') {
+        if let Some(hdr) = line.strip_prefix('>') {
             n += 1;
+            if let Some(p_tok) = hdr.split_whitespace().find_map(|f| f.strip_prefix("path=")) {
+                let segs: Vec<&str> = p_tok
+                    .split(',')
+                    .map(|s| s.trim_end_matches(['+', '-']))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                drop_cur = !segs.is_empty() && segs.iter().all(|s| gone_segs.contains(s));
+            } else {
+                drop_cur = gone_idx.contains(&n);
+            }
         }
-        let out = if gone.contains(&n) { &mut moved } else { &mut kept };
+        let out = if drop_cur { &mut moved } else { &mut kept };
         out.push_str(line);
         out.push('\n');
     }
@@ -1079,6 +1095,25 @@ TT
 ");
         assert_eq!(fs::read_to_string(d.join("molecules.withheld.fasta")).unwrap(), ">linear.2
 GT
+");
+        // by their paths where the headers give them: JN-L (`run short`), its report's molecule 4
+        // a 150 bp fragment, the file's fourth record a 13.8 kb stretch of the molecule, withheld
+        // in its place
+        fs::write(&fa, ">linear.1 path=m+
+AC
+>linear.2 path=y+
+GT
+>linear.3 path=x+
+TT
+").unwrap();
+        split_withheld(&fa, &d.join("molecules.withheld.fasta"), &r).unwrap();
+        assert_eq!(fs::read_to_string(&fa).unwrap(), ">linear.1 path=m+
+AC
+>linear.2 path=y+
+GT
+");
+        assert_eq!(fs::read_to_string(d.join("molecules.withheld.fasta")).unwrap(), ">linear.3 path=x+
+TT
 ");
         // the organelle graph loses the fragment, its link and its path; the free circle stays
         let og = d.join("organelle.gfa");
