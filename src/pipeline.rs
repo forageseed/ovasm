@@ -603,6 +603,22 @@ impl ComponentFilter {
         })
     }
 
+    /// The filter of every other run (`ComponentParams::gene_free_safety_net`): components
+    /// without target genes are judged, those with target genes always stay.
+    fn safety_net(organelle: &str, lineage: &str, judge_depth: bool) -> Result<Self> {
+        let k = ComponentParams::default().k;
+        Ok(Self {
+            organelle: organelle.to_string(),
+            panel: Panel::for_lineage(lineage, k, &[])?,
+            params: ComponentParams {
+                gene_free_safety_net: true,
+                judge_depth,
+                min_hits: Panel::lineage_min_hits(lineage),
+                ..ComponentParams::default()
+            },
+        })
+    }
+
     /// `graph` without the components that are not the target organelle, written to `kept`;
     /// the full report to `json`.
     fn keep_target(&self, graph: &Path, kept: &Path, json: &Path) -> Result<ComponentsReport> {
@@ -3672,7 +3688,7 @@ fn assemble_organelle(
     } else if cfg.prune_gene_free && organelle == "mitochondrion" {
         Some(ComponentFilter::gene_free(organelle, cfg.seed_lineage.name(), !cfg.shallow_seeds)?)
     } else {
-        None
+        Some(ComponentFilter::safety_net(organelle, cfg.seed_lineage.name(), !cfg.shallow_seeds)?)
     };
     let start = match cfg.read_type {
         ReadType::Hifi => cfg.assemble_k.or_else(|| start_k(&recruited.recruitment)),
@@ -4085,6 +4101,26 @@ fn assemble_organelle(
         .flatten()
         .filter_map(|w| w["molecule"].as_u64())
         .collect();
+    // low-copy components beside the organelle: where their reads go past their ends
+    // (`low_copy::judge`); a NUMT-like one without genes leaves molecules.fasta
+    let low_copy = if cfg.read_type == ReadType::Hifi {
+        let t = Instant::now();
+        let judged = crate::low_copy::judge(dir, &graph, &reads_used, &recruited.recruitment)?;
+        if let Some(j) = &judged {
+            log(&format!(
+                "low-copy components: {} judged, {} low confidence ({} bp, {}), {} reads scanned in {:.1}s",
+                j.summary["components"].as_array().map_or(0, Vec::len),
+                j.summary["low_confidence"]["count"],
+                j.summary["low_confidence"]["length"],
+                crate::low_copy::LOW_CONFIDENCE_FASTA,
+                j.summary["reads_scanned"],
+                t.elapsed().as_secs_f64()
+            ));
+        }
+        judged
+    } else {
+        None
+    };
     // what the run's own files say about the result, no other tool (`ovasm check assess`)
     log("assessing the assembly from its own evidence");
     Argv::new("check assess")
@@ -4158,6 +4194,7 @@ fn assemble_organelle(
         .enumerate()
         .filter(|(i, _)| !withheld.contains(&(*i as u64 + 1)))
         .map(|(_, m)| m)
+        .filter(|m| !low_copy.as_ref().is_some_and(|j| j.moved_paths.contains(m["path"].as_str().unwrap_or_default())))
         .collect();
     let n_links = evidence["links"].as_array().map_or(0, Vec::len);
     for (key, name) in [
@@ -4197,6 +4234,9 @@ fn assemble_organelle(
     }
     if let Some(f) = linear["configurations_fasta"].as_str() {
         files.insert("configurations_fasta".into(), f.to_string());
+    }
+    if low_copy.as_ref().is_some_and(|j| j.summary["low_confidence"]["count"].as_u64() > Some(0)) {
+        files.insert("low_confidence_fasta".into(), path_str(&dir.join(crate::low_copy::LOW_CONFIDENCE_FASTA)));
     }
     let mut report = json!({
         "backend": "ovasm",
@@ -4252,6 +4292,8 @@ fn assemble_organelle(
         // how many chromosomes the molecules are (a range when the reads cannot tell), each with
         // its conformations and their shares, and the evidence (`ovasm solve chromosomes`)
         "chromosomes": chromosomes,
+        // low-copy components and where their reads go past their ends (`low_copy::judge`)
+        "low_copy": low_copy.as_ref().map(|j| j.summary.clone()),
         // copy number, junction reads, complexity, genes, plastid structure (assessment.json)
         "assessment": assessment,
         "scope": SCOPE,
@@ -4403,8 +4445,17 @@ fn component_filter_summary(report: &Value) -> Value {
             })
         })
         .collect();
+    let gene_free: Vec<Value> = report["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["reason"] == "gene_free" || c["reason"] == "gene_free_shallow")
+        .map(|c| json!({"segments": c["segments"], "length": c["length"], "depth": c["depth"], "shallow": c["reason"] == "gene_free_shallow"}))
+        .collect();
     json!({
         "reference_depth": report["reference_depth"],
+        "gene_free": gene_free,
+        "excluded_gfa": report["excluded_gfa"],
         "kept_components": report["kept_components"],
         "kept_length": report["kept_length"],
         "removed_components": report["removed_components"],
@@ -5318,9 +5369,8 @@ mod tests {
             assert_eq!(s["k_tried"][0]["accepted"], json!(true));
             assert!(s["k_tried"][0]["explained"].as_f64().unwrap() >= MIN_EXPLAINED);
             assert_eq!(s["mode"], "fast");
-            // seed-recruited reads: no component filter, the graph is the assembly graph
-            assert_eq!(s["component_filter"], Value::Null, "{organelle}");
-            assert!(!d.join("assembly.filtered.gfa").exists());
+            // seed-recruited reads: the gene-free safety net only, which removes nothing here
+            assert_eq!(s["component_filter"]["removed_components"], json!(0), "{organelle}");
             assert!(is_rotation(&molecule(&d), genome), "{organelle}");
             let unified = fs::read_to_string(d.join("organelle.gfa")).unwrap();
             assert!(unified.contains("\nP\tdesktop#1#"), "a PanSN path");

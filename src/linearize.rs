@@ -54,6 +54,86 @@ struct Bridge {
     weak: bool,
 }
 
+/// Dead-end anchors outread by a closed structure: an anchor with links at one end only (a tip of
+/// the graph), in a bridge component whose other anchors close without tips (both ends of each
+/// bridged to an anchor that is no tip: a circle, or circles), and whose bridges reach anchor ends
+/// where another bridge, not through the tip, has more reads than the tip's there. Such a tip is
+/// optional (`optional_below`'s treatment, whatever its depth): the reads mostly close the circle
+/// at that end, so the tip is a minor configuration and must not turn the representative into a
+/// linear molecule ending in it; molecules still take it where the cover needs it, and it stays in
+/// the configurations. A branch towards another open path is no such case: there the tip may be
+/// the end of a linear molecule as well as the other way. Ulmus glabra (HiFi, a725d5b, the nuclear rDNA component beside the plastid):
+/// the 10,363 bp unit closes on itself through 144 reads at its right end, where a 1,221 bp tail
+/// at 0.53 of its depth (above `optional_below`) comes in with 54; the representative was the
+/// 11,584 bp linear tail-and-unit. An end of a linear chromosome is a tip too, but no bridge with
+/// more reads leaves the anchor end it hangs from.
+fn dead_end_tips_outread(g: &Graph, anchors: &[usize], br: &[Bridge]) -> Vec<usize> {
+    // linked[s][end]: end 0 the left one, 1 the right one
+    let mut linked = vec![[false; 2]; g.names.len()];
+    for &((a, fa), (b, fb)) in &g.links {
+        linked[a][usize::from(fa)] = true;
+        linked[b][usize::from(!fb)] = true;
+    }
+    // the two anchor ends a bridge joins: (anchor, right end?)
+    let ends = |b: &Bridge| -> [(usize, bool); 2] {
+        let ((a, fa), (z, fz)) = (b.walk[0], b.walk[b.walk.len() - 1]);
+        [(a, fa), (z, !fz)]
+    };
+    let mut is_anchor = vec![false; g.names.len()];
+    anchors.iter().for_each(|&a| is_anchor[a] = true);
+    let tip: Vec<bool> = (0..g.names.len()).map(|s| is_anchor[s] && linked[s][0] != linked[s][1]).collect();
+    // anchor ends bridged to an anchor that is no tip
+    let mut closing: FxHashSet<(usize, bool)> = FxHashSet::default();
+    for b in br {
+        let [e0, e1] = ends(b);
+        if !tip[e1.0] {
+            closing.insert(e0);
+        }
+        if !tip[e0.0] {
+            closing.insert(e1);
+        }
+    }
+    let mut closed = vec![false; g.names.len()];
+    for comp in components(g.names.len(), br) {
+        let inner: Vec<usize> = comp.iter().copied().filter(|&a| is_anchor[a] && !tip[a]).collect();
+        let shut = !inner.is_empty() && inner.iter().all(|&a| closing.contains(&(a, false)) && closing.contains(&(a, true)));
+        comp.iter().for_each(|&a| closed[a] = shut);
+    }
+    let mut out = Vec::new();
+    for &t in anchors {
+        if !tip[t] || !closed[t] {
+            continue;
+        }
+        // reads of the tip's bridges at each anchor end they reach
+        let mut at: Vec<((usize, bool), u64)> = Vec::new();
+        for b in br {
+            let [e0, e1] = ends(b);
+            let other = if e0.0 == t && e1.0 != t {
+                e1
+            } else if e1.0 == t && e0.0 != t {
+                e0
+            } else {
+                continue;
+            };
+            match at.iter_mut().find(|x| x.0 == other) {
+                Some(x) => x.1 += b.reads,
+                None => at.push((other, b.reads)),
+            }
+        }
+        let outread = !at.is_empty()
+            && at.iter().all(|&(end, tip_reads)| {
+                br.iter().any(|b| {
+                    let e = ends(b);
+                    e.contains(&end) && e[0].0 != t && e[1].0 != t && b.reads > tip_reads
+                })
+            });
+        if outread {
+            out.push(t);
+        }
+    }
+    out
+}
+
 /// Reads a topological bridge counts as: all pairings through an uncrossed repeat alike.
 const TOPO_READS: u64 = 1;
 /// Longest run of uncrossed repeats a topological bridge passes.
@@ -3007,6 +3087,9 @@ fn run_inner(
             }
         }
     }
+    for t in dead_end_tips_outread(&g, &anchors, &br) {
+        optional[t] = true;
+    }
     if anchors.iter().all(|&a| optional[a]) {
         optional.iter_mut().for_each(|o| *o = false);
     }
@@ -5324,6 +5407,35 @@ mod tests {
         let r = prior_run_with(&[], &[("A+ R+ B+", 1)], &two_circles, "ovasm-prior-thread-one");
         let p = r.components[0].prior_cover.as_ref().unwrap();
         assert_eq!((p.cover.molecules.len(), p.thread_records_explained), (2, 0));
+    }
+
+    #[test]
+    fn a_tail_the_reads_mostly_bypass_does_not_open_a_circle() {
+        let s = |n, seed| String::from_utf8(seq(n, seed)).unwrap();
+        let params = LinearizeParams { min_reads: 2, max_steps: 1_000_000, adaptive_steps: false, max_molecules: 4, max_alternatives: 10, optional_below: 0.5 };
+        let solve = |tail_reads: u64, loop_reads: u64, name: &str| {
+            // Ulmus glabra's rDNA component: u4 closes on itself, the tail u3 (0.53 of its depth)
+            // hangs from the end the circle closes at
+            let gfa = format!("H\tVN:Z:1.0\nS\tu3\t{}\nS\tu4\t{}\nL\tu3\t+\tu4\t-\t0M\nL\tu4\t-\tu4\t-\t0M\n", s(1221, 31), s(10363, 32));
+            let ev = json!({"repeat_segments": [], "segment_depths": {"u3": 56.8, "u4": 106.2}, "median_depth": 106.2, "phased_paths": [],
+                "links": [{"from": "u3+", "to": "u4-", "reads": tail_reads}, {"from": "u4-", "to": "u4-", "reads": loop_reads}]});
+            let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("g.gfa"), gfa).unwrap();
+            std::fs::write(dir.join("e.json"), ev.to_string()).unwrap();
+            let prior = BridgePrior { probability: FxHashMap::default() };
+            let r = run_with_prior(&dir.join("g.gfa"), &dir.join("e.json"), params, &dir.join("m.fa"), None, &dir.join("l.json"), &prior).unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+            r
+        };
+        let r = solve(54, 144, "ovasm-tip-outread");
+        assert_eq!(r.optional_anchors, vec!["u3".to_string()]);
+        let best = r.best.as_ref().unwrap();
+        assert_eq!((best.circular, best.length), (true, 10363), "{}", best.path);
+        // the tail with more reads than the closing: the reads go on into it, it stays required
+        let r = solve(150, 144, "ovasm-tip-not-outread");
+        assert!(r.optional_anchors.is_empty(), "{:?}", r.optional_anchors);
+        assert!(!r.best.as_ref().unwrap().circular);
     }
 
     #[test]
