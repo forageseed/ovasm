@@ -13,6 +13,7 @@ mod exact_placements;
 mod frontier;
 mod gpu;
 mod genotype;
+mod graph_end_addback;
 mod hp_polish;
 mod hpc;
 mod identify;
@@ -2815,6 +2816,7 @@ impl Preset {
 pub(crate) fn run_recruit_with_gate(
     argv: &[std::ffi::OsString],
     precomputed_gate: Option<crate::seedfree::DepthGate>,
+    retain_assembly_pools: bool,
 ) -> Result<Option<crate::seedfree::DepthGate>> {
     let name = argv[1..3]
         .iter()
@@ -2824,7 +2826,7 @@ pub(crate) fn run_recruit_with_gate(
     let cli = Cli::try_parse_from(argv)
         .map_err(|e| anyhow::anyhow!("internal: bad arguments for `ovasm {name}`: {e}"))?;
     match cli.command {
-        Command::Find(FindCommand::Recruit(args)) => recruit_with_gate(args, precomputed_gate)
+        Command::Find(FindCommand::Recruit(args)) => recruit_with_gate(args, precomputed_gate, retain_assembly_pools)
             .with_context(|| format!("`ovasm {name}` failed")),
         other => dispatch(other)
             .with_context(|| format!("`ovasm {name}` failed"))
@@ -2833,12 +2835,13 @@ pub(crate) fn run_recruit_with_gate(
 }
 
 fn recruit(args: RecruitArgs) -> Result<()> {
-    recruit_with_gate(args, None).map(|_| ())
+    recruit_with_gate(args, None, false).map(|_| ())
 }
 
 fn recruit_with_gate(
     args: RecruitArgs,
     precomputed_gate: Option<crate::seedfree::DepthGate>,
+    retain_assembly_pools: bool,
 ) -> Result<Option<crate::seedfree::DepthGate>> {
     if let Some(m) = args.max_read_methylation {
         anyhow::ensure!((0.0..=1.0).contains(&m), "--max-read-methylation must be in [0, 1]");
@@ -2958,6 +2961,7 @@ fn recruit_with_gate(
         args.frontier_audit,
         args.read_admission_manifest.as_deref(),
         args.read_source_exclusions.as_deref(),
+        retain_assembly_pools,
     )?;
     for o in &report.outputs {
         let depth = match (o.read_depth, o.implied_size) {

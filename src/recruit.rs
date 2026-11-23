@@ -723,6 +723,10 @@ enum Keep {
 }
 
 /// A target's recruited reads of the current pass, in input order.
+pub(crate) fn pre_downsample_path(out_dir: &Path, target: &str) -> PathBuf {
+    out_dir.join(format!("pre-downsample-{target}.fastq"))
+}
+
 fn pass_path(out_dir: &Path, target: &str) -> PathBuf {
     out_dir.join(format!(".pass.{target}.fastq"))
 }
@@ -1379,7 +1383,7 @@ fn name_key(id: &[u8]) -> u64 {
 const EXTEND_SALT: u64 = 0xB417_E87E;
 
 /// Downsample mates by the first name token without an optional terminal /1 or /2.
-fn sample_name(id: &[u8], mates_together: bool) -> &[u8] {
+pub(crate) fn sample_name(id: &[u8], mates_together: bool) -> &[u8] {
     if mates_together {
         let name = id.split(|b| b.is_ascii_whitespace()).next().unwrap_or(id);
         if name.len() > 2 {
@@ -3089,7 +3093,7 @@ pub(crate) fn run_with_options(
     admission_manifest: Option<&Path>,
     exclusion_manifest: Option<&Path>,
 ) -> Result<RecruitReport> {
-    run_with_options_and_gate(bait, cfg, audit_frontier, admission_manifest, exclusion_manifest)
+    run_with_options_and_gate(bait, cfg, audit_frontier, admission_manifest, exclusion_manifest, false)
         .map(|(r, _)| r)
 }
 
@@ -3097,6 +3101,7 @@ pub(crate) fn run_with_options_and_gate(
     mut bait: BaitSet, mut cfg: RecruitConfig, audit_frontier: bool,
     admission_manifest: Option<&Path>,
     exclusion_manifest: Option<&Path>,
+    retain_assembly_pools: bool,
 ) -> Result<(RecruitReport, Option<DepthGate>)> {
     use crate::retained::{FrontierAudit, FrontierReason};
 
@@ -4430,7 +4435,11 @@ pub(crate) fn run_with_options_and_gate(
         kept_reads += added.reads;
         kept_bases += added.bases;
         w.flush()?;
-        std::fs::remove_file(&pass)?;
+        if retain_assembly_pools && matches!(target.name.as_str(), "mitochondrion" | "plastid") {
+            std::fs::rename(&pass, pre_downsample_path(&cfg.out_dir, &target.name))?;
+        } else {
+            std::fs::remove_file(&pass)?;
+        }
         let stop_reason = stopped[t].unwrap_or("bait_complete");
         // The last permitted scan skips extension. A budget stop with no previous bait gain
         // can still have the legacy bait_complete reason without observing a fixed point.

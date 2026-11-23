@@ -43,13 +43,9 @@ impl<'a> CanonicalKmers<'a> {
             pos: 0,
         }
     }
-}
-
-impl Iterator for CanonicalKmers<'_> {
-    type Item = (usize, u64);
-
+    /// Next canonical word, with the strand on which its canonical encoding occurs.
     #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
+    pub(crate) fn next_oriented(&mut self) -> Option<(usize, u64, bool)> {
         while self.pos < self.seq.len() {
             let base = self.seq[self.pos];
             self.pos += 1;
@@ -59,7 +55,7 @@ impl Iterator for CanonicalKmers<'_> {
                     self.rev = (self.rev >> 2) | ((3 - code) << self.shift);
                     self.valid += 1;
                     if self.valid >= self.k {
-                        return Some((self.pos - self.k, self.fwd.min(self.rev)));
+                        return Some((self.pos - self.k, self.fwd.min(self.rev), self.fwd <= self.rev));
                     }
                 }
                 None => {
@@ -70,6 +66,15 @@ impl Iterator for CanonicalKmers<'_> {
             }
         }
         None
+    }
+}
+
+impl Iterator for CanonicalKmers<'_> {
+    type Item = (usize, u64);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_oriented().map(|(pos, word, _)| (pos, word))
     }
 }
 

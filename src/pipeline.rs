@@ -1189,6 +1189,37 @@ pub const GATED_RECRUIT_PASSES: usize = 60;
 /// Recruit the reads of every requested organelle from whole-genome reads: one `find recruit` pass
 /// for all seeded organelles and one `find discover` + `find classify` for all, whichever are asked for.
 /// Per organelle, the reads or why there are none.
+/// Preserve prior routing without a finalized plastid competitor or with an explicit read manifest.
+fn post_plastid_addback(cfg: &RunConfig) -> bool {
+    cfg.read_type == ReadType::Hifi
+        && matches!(cfg.organelle, OrganelleChoice::Both)
+        && matches!(cfg.read_set, ReadSet::WholeGenome)
+        && cfg.recruit != RecruitBy::Discover
+        && cfg.seeds.contains_key("plastid")
+        && cfg.seeds.contains_key("mitochondrion")
+        && cfg.read_admission_manifest.is_none()
+        && cfg.read_source_exclusions.is_none()
+}
+
+struct UndownsampledPools(Vec<PathBuf>);
+
+impl Drop for UndownsampledPools {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            if let Err(e) = fs::remove_file(path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log(&format!("could not clean {}: {e}", path.display()));
+                }
+            }
+        }
+    }
+}
+
+struct FinishedPlastid<'a> {
+    words: crate::graph_end_addback::Words,
+    pools: &'a [PathBuf],
+}
+
 fn recruit_all(
     cfg: &RunConfig,
     organelles: &[&'static str],
@@ -1304,7 +1335,9 @@ fn recruit_all(
         {
             argv = argv.opt("--iterations", n.to_string());
         }
-        let built_gate = crate::run_recruit_with_gate(&argv.0, shared_gate.as_deref().cloned())?;
+        let built_gate = crate::run_recruit_with_gate(
+            &argv.0, shared_gate.as_deref().cloned(), post_plastid_addback(cfg),
+        )?;
         if shared_gate.is_none() {
             *shared_gate = built_gate.map(std::sync::Arc::new);
         }
@@ -3518,6 +3551,110 @@ fn close_remaining_open_mt_components(
     Ok(None)
 }
 
+const GRAPH_END_ADDBACK_DIR: &str = "graph-end-addback";
+
+fn addback_graph(dir: &Path, filtered: bool) -> Result<(crate::evidence::Graph, Vec<crate::evidence::Oriented>)> {
+    let name = if filtered { "assembly.filtered.gfa" } else { "assembly.gfa" };
+    let g = parse_gfa(&dir.join(name))?;
+    let linear = read_json(&dir.join("linearization.json"))?;
+    let index: BTreeMap<_, _> = g.names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+    let oriented = |s: &str| {
+        let name = s.strip_suffix(['+', '-'])?;
+        Some((*index.get(name)?, s.ends_with('+')))
+    };
+    let paths = molecules_of(&linear).into_iter().filter_map(|m| {
+        if m["circular"].as_bool() != Some(false) { return None; }
+        let mut path = m["path"].as_str()?.split_whitespace();
+        let first = path.next()?;
+        let last = path.next_back().unwrap_or(first);
+        Some((oriented(first)?, oriented(last)?))
+    });
+    let ends = crate::graph_end_addback::ends(&g, paths);
+    Ok((g, ends))
+}
+
+fn add_back_at_graph_ends(
+    cfg: &RunConfig,
+    attempts: &GraphAttempts<'_>,
+    initial: &Outcome,
+    plastid: &FinishedPlastid<'_>,
+    partial: Option<&Path>,
+    bases: u64,
+) -> Result<Option<(Outcome, Vec<PathBuf>)>> {
+    let (graph, ends) = addback_graph(attempts.dir, attempts.filter.is_some())?;
+    if ends.is_empty() { return Ok(None); }
+    let mut pools = plastid.pools.to_vec();
+    pools.extend(partial.map(Path::to_path_buf));
+    let depth = (bases as f64 / initial.total_length.max(1) as f64)
+        .min(cfg.recruit_max_depth.unwrap_or(f64::INFINITY))
+        .min(cfg.recruit_depth.unwrap_or(f64::INFINITY));
+    let sub = attempts.dir.join(GRAPH_END_ADDBACK_DIR);
+    fs::create_dir_all(&sub)?;
+    let rescued = sub.join("reads.fastq");
+    let report = crate::graph_end_addback::collect(
+        &graph, &ends, &plastid.words, &pools, attempts.reads, depth, bases, &rescued,
+    )?;
+    let mut audit = json!({"selection": report, "target_depth": depth, "rounds": 0, "kept": false});
+    log(&format!(
+        "graph-end add-back: {} ends, {} anchored reads, {} concordant reads; {} reads ({} bp, cap {} bp) retained at {} ends",
+        report.open_ends, report.anchored_reads, report.supported_reads, report.reads,
+        report.bases, report.cap_bases, report.supported_ends,
+    ));
+    if report.reads == 0 {
+        write_json(&sub.join("rescue.json"), &audit)?;
+        return Ok(None);
+    }
+    let mut with = attempts.reads.to_vec();
+    with.push(rescued);
+    let mut retry = GraphAttempts { reads: &with, dir: &sub, ..*attempts };
+    audit["rounds"] = 1.into();
+    let outcome = match retry.attempt(Some(initial.k)) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            log(&format!("graph-end add-back retry failed; initial assembly retained: {err:#}"));
+            audit["error"] = format!("{err:#}").into();
+            write_json(&sub.join("rescue.json"), &audit)?;
+            return Ok(None);
+        }
+    };
+    let mut kept = false;
+    if outcome.accepted() && outcome.open_ends <= initial.open_ends {
+        let (_, after_ends) = addback_graph(&sub, attempts.filter.is_some())?;
+        if after_ends.len() < ends.len() || outcome.circular_bases > initial.circular_bases {
+            let before = parse_fasta_records(&attempts.dir.join("molecules.fasta"))?;
+            let after = parse_fasta_records(&sub.join("molecules.fasta"))?;
+            kept = crate::graph_end_addback::preserves_mitochondrion(&before, &after, &plastid.words);
+        }
+        audit["endpoints_after"] = after_ends.len().into();
+    }
+    log(&format!("graph-end add-back retry: {} GFA dead ends, {} circular bp; {}",
+        outcome.open_ends, outcome.circular_bases,
+        if kept { "kept" } else { "initial assembly retained" }));
+    audit["dead_ends_after"] = outcome.open_ends.into();
+    audit["circular_bases_after"] = outcome.circular_bases.into();
+    audit["kept"] = kept.into();
+    write_json(&sub.join("rescue.json"), &audit)?;
+    if !kept { return Ok(None); }
+    // Linearization stores absolute FASTA paths; update them before installation.
+    let linear_path = sub.join("linearization.json");
+    let mut linear = read_json(&linear_path)?;
+    for (key, file) in [
+        ("configurations_fasta", "molecules.configurations.fasta"),
+        ("partial_fasta", "molecules.partial.fasta"),
+    ] {
+        if linear[key].is_string() {
+            linear[key] = json!(path_str(&attempts.dir.join(file)));
+        }
+    }
+    write_json(&linear_path, &linear)?;
+    for f in ATTEMPT_FILES {
+        let (from, to) = (sub.join(f), attempts.dir.join(f));
+        if from.exists() { fs::rename(&from, &to)?; }
+        else if to.exists() { fs::remove_file(&to)?; }
+    }
+    Ok(Some((outcome, with)))
+}
+
 fn assemble_organelle(
     cfg: &RunConfig,
     organelle: &str,
@@ -3528,6 +3665,7 @@ fn assemble_organelle(
     experimental_deep_bubble_fraction: Option<f64>,
     other_reads: &[PathBuf],
     shared_gate: Option<&crate::seedfree::DepthGate>,
+    finished_plastid: Option<&FinishedPlastid<'_>>,
 ) -> Result<Value> {
     let t0 = Instant::now();
     fs::create_dir_all(dir)?;
@@ -3579,7 +3717,17 @@ fn assemble_organelle(
         .as_str()
         .map(PathBuf::from)
         .filter(|p| p.exists());
-    if let (ReadType::Hifi, "mitochondrion", true, Some(pool), Some((_, bases))) =
+    if let ("mitochondrion", true, Some(plastid), Some((_, bases))) =
+        (organelle, ladder.accepted, finished_plastid, recruited.kept)
+    {
+        if let Some((outcome, with)) = add_back_at_graph_ends(
+            cfg, &attempts, ladder.result(), plastid, pool.as_deref(), bases,
+        )? {
+            ladder.chosen = ladder.tried.len();
+            ladder.tried.push(outcome);
+            reads_used = with;
+        }
+    } else if let (ReadType::Hifi, "mitochondrion", true, Some(pool), Some((_, bases))) =
         (cfg.read_type, organelle, ladder.accepted, pool, recruited.kept)
     {
         let open = ladder.result().open_ends;
@@ -3858,7 +4006,7 @@ fn assemble_organelle(
     }
     drop(mt_vet_storage);
     // the rescues' read files are spent once the graph is final (Carex laevigata v3 kept 1.36 GB)
-    for sub in [AUTONOMOUS_CIRCLE_RESCUE_DIR, LOCAL_OPEN_CLOSE_DIR] {
+    for sub in [AUTONOMOUS_CIRCLE_RESCUE_DIR, LOCAL_OPEN_CLOSE_DIR, GRAPH_END_ADDBACK_DIR] {
         remove_fastq_files(&dir.join(sub));
     }
     if let Some(floor) = sr_min_graph_bases {
@@ -4357,6 +4505,10 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
         OrganelleChoice::Plastid => &["plastid"],
         OrganelleChoice::Both => &["mitochondrion", "plastid"],
     };
+    let preserve_pools = post_plastid_addback(cfg);
+    let pools = UndownsampledPools(if preserve_pools {
+        organelles.iter().map(|o| crate::recruit::pre_downsample_path(&cfg.out.join("recruit"), o)).collect()
+    } else { Vec::new() });
     let mut files = BTreeMap::new();
     let mut shared_gate = cfg.shared_depth_gate.clone();
     let mut recruited: BTreeMap<&'static str, Result<Recruited>> = match cfg.read_set {
@@ -4392,7 +4544,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
         let r = recruited
             .remove(organelle)
             .expect("one entry per organelle")?;
-        return assemble_organelle(cfg, organelle, &r, &cfg.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, &[], shared_gate.as_deref());
+        return assemble_organelle(cfg, organelle, &r, &cfg.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, &[], shared_gate.as_deref(), None);
     }
     let mut results = Map::new();
     let mut failed = Vec::new();
@@ -4401,7 +4553,9 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
         .iter()
         .filter_map(|(o, r)| r.as_ref().ok().map(|r| (*o, r.reads.clone())))
         .collect();
-    for &organelle in organelles {
+    let mut finished_plastid = None;
+    let ordered = if preserve_pools { &["plastid", "mitochondrion"][..] } else { organelles };
+    for &organelle in ordered {
         let other_reads = reads_of
             .get(other_organelle(organelle))
             .cloned()
@@ -4410,10 +4564,18 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
             .remove(organelle)
             .expect("one entry per organelle")
             .and_then(|r| {
-                assemble_organelle(cfg, organelle, &r, &cfg.out.join(organelle), files.clone(), sr_min_graph_bases, experimental_deep_bubble_fraction, &other_reads, shared_gate.as_deref())
+                assemble_organelle(cfg, organelle, &r, &cfg.out.join(organelle), files.clone(), sr_min_graph_bases, experimental_deep_bubble_fraction, &other_reads, shared_gate.as_deref(), finished_plastid.as_ref())
             });
         match result {
             Ok(report) => {
+                if preserve_pools && organelle == "plastid" && report["status"] == "assembled" {
+                    if let Some(fasta) = report["files"]["assembly_fasta"].as_str() {
+                        let words = crate::graph_end_addback::plastid_words(&parse_fasta_records(Path::new(fasta))?);
+                        if !words.is_empty() {
+                            finished_plastid = Some(FinishedPlastid { words, pools: &pools.0 });
+                        }
+                    }
+                }
                 results.insert(organelle.into(), report);
             }
             Err(e) => {
@@ -5453,7 +5615,7 @@ mod tests {
             discovered: true,
             recruitment: Value::Null,
         };
-        let s = assemble_organelle(&cfg, "mitochondrion", &recruited, &cfg.out, BTreeMap::new(), None, None, &[], None)
+        let s = assemble_organelle(&cfg, "mitochondrion", &recruited, &cfg.out, BTreeMap::new(), None, None, &[], None, None)
             .unwrap();
         let filter = &s["component_filter"];
         assert_eq!(filter["kept_components"], json!(1), "{filter}");
