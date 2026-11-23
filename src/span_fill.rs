@@ -58,6 +58,8 @@ const SINGLE_COPY_SHARE: f64 = 0.8;
 /// it, is a repeat's (a read longer than the genome holds a single-copy word twice too).
 const MIN_RECURRING_READS: u32 = 2;
 const RECURRING_SHARE: f64 = 0.1;
+/// Bases at each end of the (trimmed) anchor rebuilt with the gap.
+const MARGIN: usize = 100;
 /// Most of the anchor trimmed at either end to reach single-copy flanks.
 const MAX_TRIM_SHARE: f64 = 0.25;
 
@@ -121,18 +123,31 @@ enum Op {
     Del(usize),
 }
 
-/// Banded edit-distance alignment of `a` (read) to `b` (backbone), both from their first base;
-/// `free_end`: it ends where either runs out (a read that stops inside the backbone, or a
-/// backbone shorter than the read), otherwise at both ends.
-fn align(a: &[u8], b: &[u8], free_end: bool) -> Option<Vec<Op>> {
+#[derive(Clone, Copy, PartialEq)]
+enum Ends {
+    /// both from their first base to their last
+    Global,
+    /// from both first bases to where either runs out (a read entering from the left)
+    FreeEnd,
+    /// from anywhere in the backbone to both last bases (a read entering from the right)
+    FreeStart,
+}
+
+/// Banded edit-distance alignment of `a` (read) to `b` (backbone). All three modes run forward
+/// and trace back alike (a match first, so an indel in a homopolymer run goes to the run's first
+/// base): every read puts a run's indel in the same column, and the votes do not split. (Reads
+/// entering from the right were once aligned reversed, which put their indels at the runs' other
+/// end: Sarcophaga caerulescens' rebuilt array came out with five T runs a base long and two A
+/// runs short against the reads, HiMT and oatk.)
+fn align(a: &[u8], b: &[u8], ends: Ends) -> Option<Vec<Op>> {
     let (n, m) = (a.len() as i64, b.len() as i64);
     if n == 0 || m == 0 {
         return None;
     }
-    let (lo, hi) = if free_end {
-        (-BAND, BAND)
-    } else {
-        ((m - n).min(0) - BAND, (m - n).max(0) + BAND)
+    let (lo, hi) = match ends {
+        Ends::FreeEnd => (-BAND, BAND),
+        Ends::FreeStart => ((m - n) - BAND, (m - n) + BAND),
+        Ends::Global => ((m - n).min(0) - BAND, (m - n).max(0) + BAND),
     };
     let w = (hi - lo + 1) as usize;
     const INF: u32 = u32::MAX / 2;
@@ -149,7 +164,7 @@ fn align(a: &[u8], b: &[u8], free_end: bool) -> Option<Vec<Op>> {
                 continue;
             }
             let c = cell(i, j).unwrap();
-            if i == 0 && j == 0 {
+            if i == 0 && (j == 0 || ends == Ends::FreeStart) {
                 cost[c] = 0;
                 continue;
             }
@@ -180,7 +195,7 @@ fn align(a: &[u8], b: &[u8], free_end: bool) -> Option<Vec<Op>> {
             back[c] = best.1;
         }
     }
-    let (mut i, mut j) = if free_end {
+    let (mut i, mut j) = if ends == Ends::FreeEnd {
         let mut end = None;
         let mut best = INF;
         for jj in 0..=m {
@@ -208,7 +223,7 @@ fn align(a: &[u8], b: &[u8], free_end: bool) -> Option<Vec<Op>> {
         return None;
     }
     let mut ops = Vec::new();
-    while i > 0 || j > 0 {
+    while i > 0 || (j > 0 && ends != Ends::FreeStart) {
         let c = cell(i, j)?;
         match back[c] {
             0 if i > 0 && j > 0 => {
@@ -252,58 +267,50 @@ impl Votes {
         Votes { base: vec![[0; 5]; m], ins: vec![FxHashMap::default(); m + 1], ins_cover: vec![0; m + 1] }
     }
 
-    /// One read's alignment (`ops` from `align`); `rev`: read and backbone were both reversed.
-    fn add(&mut self, read: &[u8], ops: &[Op], m: usize, rev: bool) {
-        let jmap = |j: usize| if rev { m - 1 - j } else { j };
+    /// One read's alignment (`ops` from `align`, forward).
+    fn add(&mut self, read: &[u8], ops: &[Op], m: usize) {
         // insertion strings by slot: slot s lies before backbone base s (s = m: after the last)
         let mut slots: FxHashMap<usize, Vec<u8>> = FxHashMap::default();
         let (mut first, mut last) = (usize::MAX, 0usize);
         let mut pending: Vec<u8> = Vec::new();
-        let mut prev_j: Option<usize> = None;
         for op in ops {
-            match *op {
+            let j = match *op {
+                Op::Ins(i) => {
+                    pending.push(read[i]);
+                    continue;
+                }
                 Op::Pair(i, j) => {
-                    self.base[jmap(j)][code(read[i])] += 1;
-                    if prev_j.is_some() && !pending.is_empty() {
-                        slots.insert(j, std::mem::take(&mut pending));
-                    }
-                    pending.clear();
-                    prev_j = Some(j);
-                    first = first.min(j);
-                    last = last.max(j);
+                    self.base[j][code(read[i])] += 1;
+                    j
                 }
-                Op::Ins(i) => pending.push(read[i]),
                 Op::Del(j) => {
-                    self.base[jmap(j)][4] += 1;
-                    if prev_j.is_some() && !pending.is_empty() {
-                        slots.insert(j, std::mem::take(&mut pending));
-                    }
-                    pending.clear();
-                    prev_j = Some(j);
-                    first = first.min(j);
-                    last = last.max(j);
+                    self.base[j][4] += 1;
+                    j
                 }
+            };
+            if !pending.is_empty() {
+                slots.insert(j, std::mem::take(&mut pending));
             }
+            first = first.min(j);
+            last = last.max(j);
         }
         if first == usize::MAX {
             return;
         }
-        // slots strictly inside the aligned stretch are seen (empty or not) by this read
-        for s in first + 1..=last {
-            let (slot, ins) = match slots.remove(&s) {
-                Some(mut x) => {
-                    if rev {
-                        x.reverse();
-                        (m - s, x)
-                    } else {
-                        (s, x)
-                    }
-                }
-                None => (if rev { m - s } else { s }, Vec::new()),
-            };
-            self.ins_cover[slot] += 1;
+        if !pending.is_empty() {
+            slots.insert(last + 1, pending);
+        }
+        // the slots this read sees (empty or not): those inside its aligned stretch, and the one
+        // before the backbone's first base or after its last when the read starts or ends there
+        // (a homopolymer run that begins the gap: its extra bases go before base 0, the reads
+        // place an indel at a run's first base; Sarcophaga's gap began two A short of the reads)
+        let lo = if first == 0 { 0 } else { first + 1 };
+        let hi = if last + 1 == m { m } else { last };
+        for s in lo..=hi {
+            let ins = slots.remove(&s).unwrap_or_default();
+            self.ins_cover[s] += 1;
             if !ins.is_empty() {
-                *self.ins[slot].entry(ins).or_default() += 1;
+                *self.ins[s].entry(ins).or_default() += 1;
             }
         }
     }
@@ -342,27 +349,138 @@ fn consensus(spanning: &[Vec<u8>], left: &[Vec<u8>], right: &[Vec<u8>]) -> Vec<u
     for _ in 0..ROUNDS {
         let m = backbone.len();
         let mut v = Votes::new(m);
-        let rb: Vec<u8> = backbone.iter().rev().copied().collect();
         for s in spanning {
-            if let Some(ops) = align(s, &backbone, false) {
-                v.add(s, &ops, m, false);
+            if let Some(ops) = align(s, &backbone, Ends::Global) {
+                v.add(s, &ops, m);
             }
         }
         for s in left {
             let clip = &s[..s.len().min(m + BAND as usize)];
-            if let Some(ops) = align(clip, &backbone, true) {
-                v.add(clip, &ops, m, false);
+            if let Some(ops) = align(clip, &backbone, Ends::FreeEnd) {
+                v.add(clip, &ops, m);
             }
         }
         for s in right {
-            let clip: Vec<u8> = s.iter().rev().take(m + BAND as usize).copied().collect();
-            if let Some(ops) = align(&clip, &rb, true) {
-                v.add(&clip, &ops, m, true);
+            let clip = &s[s.len().saturating_sub(m + BAND as usize)..];
+            if let Some(ops) = align(clip, &backbone, Ends::FreeStart) {
+                v.add(clip, &ops, m);
             }
         }
         backbone = v.consensus(&backbone);
     }
-    backbone
+    vote_runs(backbone, spanning, left, right)
+}
+
+/// Shortest homopolymer run whose length is voted as a whole. Shorter runs are left to the column
+/// votes, which settle them; beside a short tandem repeat a short run's edge is not where reads
+/// agree to put it (Bibio marci: T x7 next to (AT)n became T x9 by a whole-run vote).
+const RUN_MIN: usize = 10;
+
+/// Homopolymer runs of the consensus set to the length most reads hold whole. A long run's
+/// lengths spread over several values in HiFi reads (A x22: reads of 21 to 25), so no column vote
+/// of the run reaches a majority and the backbone read's length stays; the run's most common
+/// length, among the reads that cover it from base before to base after, is the run's.
+/// Sarcophaga caerulescens' rebuilt array: A x22 for the A x23 of the reads, HiMT and oatk.
+fn vote_runs(backbone: Vec<u8>, spanning: &[Vec<u8>], left: &[Vec<u8>], right: &[Vec<u8>]) -> Vec<u8> {
+    let m = backbone.len();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut s = 0;
+    while s < m {
+        let mut e = s + 1;
+        while e < m && backbone[e] == backbone[s] {
+            e += 1;
+        }
+        if e - s >= RUN_MIN && backbone[s] != b'N' {
+            runs.push((s, e));
+        }
+        s = e;
+    }
+    if runs.is_empty() {
+        return backbone;
+    }
+    // column -> run index
+    let mut run_of = vec![usize::MAX; m + 1];
+    for (r, &(s, e)) in runs.iter().enumerate() {
+        for j in s..=e {
+            run_of[j] = r;
+        }
+    }
+    let mut counts: Vec<FxHashMap<usize, u32>> = vec![FxHashMap::default(); runs.len()];
+    let mut tally = |read: &[u8], ops: &[Op]| {
+        let mut len = vec![0usize; runs.len()];
+        let (mut first, mut last) = (usize::MAX, 0usize);
+        let mut pending: Vec<u8> = Vec::new();
+        for op in ops {
+            let j = match *op {
+                Op::Ins(i) => {
+                    pending.push(read[i]);
+                    continue;
+                }
+                Op::Pair(i, j) => {
+                    let r = run_of[j];
+                    if r != usize::MAX && j < runs[r].1 && read[i] == backbone[j] {
+                        len[r] += 1;
+                    }
+                    j
+                }
+                Op::Del(j) => j,
+            };
+            // inserted bases before column j: a run's own base where j is in the run or just after
+            let r = run_of[j];
+            if r != usize::MAX && !pending.is_empty() && pending.iter().all(|&b| b == backbone[runs[r].0]) {
+                len[r] += pending.len();
+            }
+            pending.clear();
+            first = first.min(j);
+            last = last.max(j);
+        }
+        if first == usize::MAX {
+            return;
+        }
+        for (r, &(s, e)) in runs.iter().enumerate() {
+            // the read holds the base before the run (or starts with the gap) and the one after
+            let covers_start = first < s || (s == 0 && first == 0);
+            let covers_end = last >= e || (e == m && last + 1 == m);
+            if covers_start && covers_end {
+                *counts[r].entry(len[r]).or_default() += 1;
+            }
+        }
+    };
+    for s in spanning {
+        if let Some(ops) = align(s, &backbone, Ends::Global) {
+            tally(s, &ops);
+        }
+    }
+    for s in left {
+        let clip = &s[..s.len().min(m + BAND as usize)];
+        if let Some(ops) = align(clip, &backbone, Ends::FreeEnd) {
+            tally(clip, &ops);
+        }
+    }
+    for s in right {
+        let clip = &s[s.len().saturating_sub(m + BAND as usize)..];
+        if let Some(ops) = align(clip, &backbone, Ends::FreeStart) {
+            tally(clip, &ops);
+        }
+    }
+    let mut out = Vec::with_capacity(m + 16);
+    let mut prev = 0;
+    for (r, &(s, e)) in runs.iter().enumerate() {
+        out.extend_from_slice(&backbone[prev..s]);
+        let own = e - s;
+        let c = &counts[r];
+        let own_n = c.get(&own).copied().unwrap_or(0);
+        // the most common length, ties by length; it must be held more often than the run's own
+        let best = c.iter().filter(|&(&l, _)| l > 0).max_by(|x, y| x.1.cmp(y.1).then_with(|| y.0.cmp(x.0)));
+        let l = match best {
+            Some((&l, &n)) if n > own_n => l,
+            _ => own,
+        };
+        out.extend(std::iter::repeat(backbone[s]).take(l));
+        prev = e;
+    }
+    out.extend_from_slice(&backbone[prev..]);
+    out
 }
 
 /// The linearization's anchors (`anchors`, names) with their sequences from `gfa`.
@@ -510,8 +628,12 @@ pub fn fill(fasta: &Path, anchors: &[(String, Vec<u8>)], reads: &[PathBuf], out:
         rep.reason = "the anchor's end is not single copy".into();
         return Ok(Some(rep));
     };
-    rep.anchor_trimmed = anchor.len() - (end - start);
-    let anchor: Vec<u8> = anchor[start..end].to_vec();
+    // The flanks place the reads; the anchor's last and first `MARGIN` bp are rebuilt with the gap
+    // (an assembly error at the anchor's very end is voted by the reads too: Sarcophaga
+    // caerulescens' anchor ended two A short in a run 11 bp from its end, read by every read across)
+    let flanked: Vec<u8> = anchor[start..end].to_vec();
+    let anchor: Vec<u8> = flanked[MARGIN..flanked.len() - MARGIN].to_vec();
+    rep.anchor_trimmed = rep.anchor_length - anchor.len();
     rep.laid_gap = circular.then(|| mol.len() - anchor.len());
     // words unique in the molecule, both strands (a flank's copy of a repeat places nothing)
     let mut count: FxHashMap<&[u8], u32> = FxHashMap::default();
@@ -525,8 +647,9 @@ pub fn fill(fasta: &Path, anchors: &[(String, Vec<u8>)], reads: &[PathBuf], out:
             *v = v.div_ceil(2);
         }
     }
-    let left_words = word_index(&anchor[anchor.len() - FLANK..], &count);
-    let right_words = word_index(&anchor[..FLANK], &count);
+    let left_words = word_index(&flanked[flanked.len() - FLANK..], &count);
+    let right_words = word_index(&flanked[..FLANK], &count);
+    let m = MARGIN as i64;
     let (mut spanning, mut left, mut right) = (Vec::new(), Vec::new(), Vec::new());
     for path in reads {
         for_each_rec(path, |r| {
@@ -536,12 +659,13 @@ pub fn fill(fasta: &Path, anchors: &[(String, Vec<u8>)], reads: &[PathBuf], out:
                 let l = place(&read, &left_words, true);
                 let rr = place(&read, &right_words, false);
                 let n = read.len() as i64;
+                // each read from MARGIN before the left flank's end to MARGIN after the right's start
                 match (l, rr) {
-                    (Some(l), Some(r)) if r >= l && l >= 0 && r <= n => {
-                        spanning.push(read[l as usize..r as usize].to_vec());
+                    (Some(l), Some(r)) if r >= l && l - m >= 0 && r + m <= n => {
+                        spanning.push(read[(l - m) as usize..(r + m) as usize].to_vec());
                     }
-                    (Some(l), None) if l >= 0 && n - l >= MIN_ENTRY as i64 => left.push(read[l as usize..].to_vec()),
-                    (None, Some(r)) if r <= n && r >= MIN_ENTRY as i64 => right.push(read[..r as usize].to_vec()),
+                    (Some(l), None) if l - m >= 0 && n - l >= MIN_ENTRY as i64 => left.push(read[(l - m) as usize..].to_vec()),
+                    (None, Some(r)) if r + m <= n && r >= MIN_ENTRY as i64 => right.push(read[..(r + m) as usize].to_vec()),
                     _ => {}
                 }
             }
@@ -631,7 +755,7 @@ mod tests {
     fn global_alignment_finds_one_insertion() {
         let b = b"ACGTACGTTTGCA".to_vec();
         let a = b"ACGTACGATTTGCA".to_vec();
-        let ops = align(&a, &b, false).unwrap();
+        let ops = align(&a, &b, Ends::Global).unwrap();
         assert_eq!(ops.iter().filter(|o| matches!(o, Op::Ins(_))).count(), 1);
         assert_eq!(ops.iter().filter(|o| matches!(o, Op::Del(_))).count(), 0);
     }
@@ -648,6 +772,58 @@ mod tests {
             reads.push(s);
         }
         assert_eq!(consensus(&reads, &[], &[]), truth);
+    }
+
+    /// A homopolymer run one base long in the backbone (two of three spanning reads), and right
+    /// in the reads entering from either side: the run comes back to the reads' length, because
+    /// reads from the right put the missing base in the same column as reads from the left.
+    #[test]
+    fn reads_from_both_sides_vote_a_homopolymer_run_in_one_column() {
+        let mut seed = 17;
+        let left_half = random(700, &mut seed);
+        let right_half = random(700, &mut seed);
+        let truth: Vec<u8> = [left_half.as_slice(), b"TTTTTTTT", &right_half].concat();
+        let long: Vec<u8> = [left_half.as_slice(), b"TTTTTTTTT", &right_half].concat();
+        let spanning = vec![long.clone(), long, truth.clone()];
+        let left: Vec<Vec<u8>> = (0..6).map(|i| truth[..900 + 20 * i].to_vec()).collect();
+        let right: Vec<Vec<u8>> = (0..6).map(|i| truth[500 - 20 * i..].to_vec()).collect();
+        assert_eq!(consensus(&spanning, &left, &right), truth);
+    }
+
+    /// A 22-base run read 21 to 25 times over: the most common length wins although no single
+    /// column has a majority.
+    #[test]
+    fn a_long_run_takes_the_reads_most_common_length() {
+        let mut seed = 41;
+        let a = random(600, &mut seed);
+        let b = random(600, &mut seed);
+        let with = |n: usize| -> Vec<u8> { [a.as_slice(), &vec![b'A'; n], &b].concat() };
+        // backbone (median by length): 22; reads 21, 22, 23 x4, 24, 25
+        let spanning: Vec<Vec<u8>> = [22, 22, 22, 21, 23, 23, 23, 23, 24, 25].iter().map(|&n| with(n)).collect();
+        assert_eq!(consensus(&spanning[..3], &[], &[]), with(22));
+        let mut s2 = spanning.clone();
+        s2.truncate(10);
+        // the backbone is the median read; with four reads at 23 and three at 22, 23 wins
+        let got = consensus(&s2, &[], &[]);
+        assert_eq!(got, with(23));
+    }
+
+    /// A gap that begins and ends inside homopolymer runs the backbone holds short: the reads'
+    /// extra bases before its first base and after its last are voted in too.
+    #[test]
+    fn runs_at_the_gap_ends_are_voted_too() {
+        let mut seed = 29;
+        let middle = random(1200, &mut seed);
+        let truth: Vec<u8> = [b"AAAAAA".as_slice(), &middle, b"TTTTTT"].concat();
+        let short: Vec<u8> = [b"AAAA".as_slice(), &middle, b"TTTTT"].concat();
+        let spanning = vec![short.clone(), short, truth.clone(), truth.clone(), truth.clone()];
+        let mut by_len = spanning.clone();
+        by_len.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        // the median read is a true one here; make the backbone the short one by length order
+        let spanning = vec![by_len[0].clone(), by_len[1].clone(), by_len[2].clone()];
+        let left: Vec<Vec<u8>> = (0..5).map(|i| truth[..800 + 30 * i].to_vec()).collect();
+        let right: Vec<Vec<u8>> = (0..5).map(|i| truth[400 - 30 * i..].to_vec()).collect();
+        assert_eq!(consensus(&spanning, &left, &right), truth);
     }
 
     /// Reads of one length that differ, in any order: the same consensus (no first-come backbone).
@@ -693,11 +869,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(rep.filled, "{rep:?}");
-        assert_eq!(rep.filled_gap, Some(1000));
+        // the gap and the anchor's last and first MARGIN bp
+        assert_eq!(rep.filled_gap, Some(1000 + 2 * MARGIN));
         let out = std::fs::read_to_string(dir.join("o.fa")).unwrap();
         assert!(out.starts_with(">linear circular=true length=7000"));
         let seq: String = out.lines().skip(1).collect();
-        assert_eq!(seq.as_bytes(), [anchor.as_slice(), gap.as_slice()].concat().as_slice());
+        let truth = [anchor.as_slice(), gap.as_slice()].concat();
+        assert_eq!(seq.len(), truth.len());
+        assert!([seq.as_bytes(), seq.as_bytes()].concat().windows(truth.len()).any(|w| w == truth.as_slice()));
         // the molecule already of the reads' length is left alone
         std::fs::copy(dir.join("o.fa"), dir.join("m2.fa")).unwrap();
         let again = fill(&dir.join("m2.fa"), &[("u0".into(), anchor)], &[dir.join("r.fq")], &dir.join("o2.fa"))

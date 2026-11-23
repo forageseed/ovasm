@@ -38,7 +38,9 @@ pub const MIN_READS: u32 = 5;
 const TOP_SHARE: f64 = 0.4;
 const TOP_OVER_NEXT: u32 = 2;
 const OWN_SHARE: f64 = 0.2;
-/// Reads counted per tile (enough to judge; bounds memory on deep plant libraries).
+/// Reads counted per tile (enough to judge; bounds memory on deep plant libraries): those with the
+/// smallest name hashes, so the sample is the same in any read order (a first-come cap let the
+/// order of a FASTQ decide which 100 of a deep library were counted).
 const MAX_READS_PER_TILE: u32 = 100;
 /// Rounds: as read, from half a circle on, as read again.
 const ROUNDS: usize = 3;
@@ -64,6 +66,11 @@ pub struct TileReport {
 type Mol = (String, Vec<u8>, bool);
 /// (molecule, tile start, the reads' tile, reads, holding it, holding the molecule's)
 type Todo = (usize, usize, Vec<u8>, u32, u32, u32);
+
+/// FNV-1a of a read's name: the order-free key of the per-tile read sample.
+fn name_hash(name: &[u8]) -> u64 {
+    name.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
+}
 
 fn judge(mols: &[Mol], reads: &[PathBuf]) -> Result<(usize, usize, Vec<Todo>)> {
     let mut exts = Vec::new();
@@ -106,9 +113,14 @@ fn judge(mols: &[Mol], reads: &[PathBuf]) -> Result<(usize, usize, Vec<Todo>)> {
         starts.push(st);
     }
     let is_start: Vec<rustc_hash::FxHashSet<usize>> = starts.iter().map(|s| s.iter().copied().collect()).collect();
-    let mut seen: Vec<FxHashMap<usize, FxHashMap<Vec<u8>, u32>>> = vec![FxHashMap::default(); mols.len()];
+    // per tile: (hash of the read's name, the read's tile), the MAX_READS_PER_TILE smallest hashes
+    // kept (a sample of the reads that does not depend on their order in the files)
+    type Sample = Vec<(u64, Vec<u8>)>;
+    let mut seen: Vec<FxHashMap<usize, Sample>> = vec![FxHashMap::default(); mols.len()];
     for path in reads {
         for_each_rec(path, |r| {
+            let name = r.id.split(|&b| b == b' ' || b == b'\t').next().unwrap_or(&r.id[..]);
+            let h = name_hash(name);
             let fw = r.seq.to_ascii_uppercase();
             let rc = revcomp(&fw);
             for read in [fw, rc] {
@@ -128,9 +140,10 @@ fn judge(mols: &[Mol], reads: &[PathBuf]) -> Result<(usize, usize, Vec<Todo>)> {
                         continue;
                     }
                     let tile = seen[mi].entry(a).or_default();
-                    let n: u32 = tile.values().sum();
-                    if n < MAX_READS_PER_TILE {
-                        *tile.entry(read[ja[0]..jb[0] + K].to_vec()).or_default() += 1;
+                    tile.push((h, read[ja[0]..jb[0] + K].to_vec()));
+                    if tile.len() >= 2 * MAX_READS_PER_TILE as usize {
+                        tile.sort_unstable();
+                        tile.truncate(MAX_READS_PER_TILE as usize);
                     }
                 }
             }
@@ -139,12 +152,19 @@ fn judge(mols: &[Mol], reads: &[PathBuf]) -> Result<(usize, usize, Vec<Todo>)> {
     let tiles: usize = starts.iter().map(Vec::len).sum();
     let mut read = 0;
     let mut out = Vec::new();
-    for (mi, per) in seen.iter().enumerate() {
+    for (mi, per) in seen.iter_mut().enumerate() {
         let mut keys: Vec<usize> = per.keys().copied().collect();
         keys.sort_unstable();
         for a in keys {
             read += 1;
-            let c = &per[&a];
+            let sample = per.get_mut(&a).expect("tile");
+            sample.sort_unstable();
+            sample.truncate(MAX_READS_PER_TILE as usize);
+            let mut c: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
+            for (_, s) in sample.iter() {
+                *c.entry(s.clone()).or_default() += 1;
+            }
+            let c = &c;
             let n: u32 = c.values().sum();
             let mine = &exts[mi][a..a + TILE];
             let own = c.get(mine).copied().unwrap_or(0);
@@ -153,7 +173,11 @@ fn judge(mols: &[Mol], reads: &[PathBuf]) -> Result<(usize, usize, Vec<Todo>)> {
             ranked.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(y.0)));
             let (top, tn) = ranked[0];
             let second = ranked.get(1).map_or(0, |x| x.1);
+            // the reads' version is held by MIN_READS reads itself: a short tandem repeat read ten
+            // times spreads over its lengths (Bibio marci's (AT)n: 4 of 10 one unit short, 2 the
+            // molecule's, PMAT2's and the random draw's), and four reads do not outvote that
             if n >= MIN_READS
+                && tn >= MIN_READS
                 && f64::from(tn) >= TOP_SHARE * f64::from(n)
                 && tn >= TOP_OVER_NEXT * second
                 && f64::from(own) <= OWN_SHARE * f64::from(n)
@@ -310,6 +334,32 @@ mod tests {
         assert!(rotation_of(seq.as_bytes(), &truth));
         let again = polish(&dir.join("o.fa"), &[dir.join("r.fq")], &dir.join("o2.fa")).unwrap();
         assert!(again.edits.is_empty(), "{again:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// More reads over a tile than are counted (150: 80 hold one version, 70 the molecule's): the
+    /// counted reads, and so the result, are the same whatever the order of the reads in the file.
+    #[test]
+    fn a_deep_tile_gives_the_same_result_in_any_read_order() {
+        let mut seed = 13;
+        let truth = random(4000, &mut seed);
+        let mut other = truth.clone();
+        other.drain(2010..2014);
+        let dir = std::env::temp_dir().join(format!("ovasm-tile-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = |i: usize, s: &[u8]| format!("@read{i}\n{}\n+\n{}\n", String::from_utf8(s.to_vec()).unwrap(), "I".repeat(s.len()));
+        let mut recs: Vec<String> = Vec::new();
+        for i in 0..150usize {
+            let src = if i < 80 { &truth } else { &other };
+            recs.push(rec(i, &src[500 + i % 7..3400 - i % 5]));
+        }
+        std::fs::write(dir.join("m.fa"), format!(">m circular=false length={}\n{}\n", other.len(), String::from_utf8(other.clone()).unwrap())).unwrap();
+        std::fs::write(dir.join("a.fq"), recs.concat()).unwrap();
+        recs.reverse();
+        std::fs::write(dir.join("b.fq"), recs.concat()).unwrap();
+        polish(&dir.join("m.fa"), &[dir.join("a.fq")], &dir.join("oa.fa")).unwrap();
+        polish(&dir.join("m.fa"), &[dir.join("b.fq")], &dir.join("ob.fa")).unwrap();
+        assert_eq!(std::fs::read(dir.join("oa.fa")).unwrap(), std::fs::read(dir.join("ob.fa")).unwrap());
         std::fs::remove_dir_all(&dir).ok();
     }
 

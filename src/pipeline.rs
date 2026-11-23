@@ -688,6 +688,41 @@ fn median_of_histogram(hist: &BTreeMap<usize, u64>) -> Option<usize> {
     None
 }
 
+/// Set each molecule entry of the linearization (components' best molecules, in molecules.fasta
+/// order) to its record's length and `circular=` topology; true when anything changed. Left alone
+/// when the counts differ (a step dropped or added molecules and keeps its own record).
+fn sync_molecules_with_fasta(linearization: &mut Value, fasta: &Path) -> Result<bool> {
+    if !fasta.exists() {
+        return Ok(false);
+    }
+    let mut recs: Vec<(bool, usize)> = Vec::new();
+    for line in fs::read_to_string(fasta)?.lines() {
+        if let Some(h) = line.strip_prefix('>') {
+            recs.push((h.split_whitespace().any(|f| f == "circular=true"), 0));
+        } else if let Some(r) = recs.last_mut() {
+            r.1 += line.trim().len();
+        }
+    }
+    let mut entries: Vec<&mut Value> = linearization["components"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .flat_map(|c| c["best"]["molecules"].as_array_mut().into_iter().flatten())
+        .collect();
+    if entries.len() != recs.len() {
+        return Ok(false);
+    }
+    let mut changed = false;
+    for (m, &(circ, len)) in entries.iter_mut().zip(&recs) {
+        if m["length"].as_u64() != Some(len as u64) || m["circular"].as_bool() != Some(circ) {
+            m["length"] = json!(len);
+            m["circular"] = json!(circ);
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 fn molecules_of(linearization: &Value) -> Vec<&Value> {
     linearization["components"]
         .as_array()
@@ -4141,7 +4176,7 @@ fn assemble_organelle(
     }
     let assembly = read_json(&dir.join("assembly.json"))?;
     let evidence = read_json(&dir.join("evidence.json"))?;
-    let linear = read_json(&dir.join("linearization.json"))?;
+    let mut linear = read_json(&dir.join("linearization.json"))?;
     // the graph evidence, molecules and the unified graph are about
     let graph = if filter.is_some() {
         dir.join("assembly.filtered.gfa")
@@ -4255,6 +4290,11 @@ fn assemble_organelle(
     } else {
         None
     };
+    // the molecules' lengths and topology after the steps above (a gap rebuilt into a circle,
+    // runs polished) into the linearization, which chromosomes and the summary read
+    if sync_molecules_with_fasta(&mut linear, &dir.join("molecules.fasta"))? {
+        write_json(&dir.join("linearization.json"), &linear)?;
+    }
     log("calling chromosomes and conformations");
     // a short-read run does not deliver free fragments without seed sequence
     // (`chromosomes::WITHHOLD_READS` read lengths)
@@ -5010,6 +5050,29 @@ mod tests {
         assert!(!verified.exists() && !nested.exists());
         assert!(kept.exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A molecule the span fill closed (and polished) gets its record's length and topology in the
+    /// linearization; one that agrees is left as it is.
+    #[test]
+    fn molecule_entries_follow_the_fasta_after_span_fill() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("ovasm-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("m.fa");
+        std::fs::write(&fa, ">linear circular=true length=6 gap_from_reads=3\nACGTAC\n>linear.2 circular=false length=4\nACGT\n").unwrap();
+        let mut lin = json!({"components": [
+            {"best": {"molecules": [{"path": "u0+", "length": 4, "circular": false}]}},
+            {"best": {"molecules": [{"path": "u1+", "length": 4, "circular": false}]}}
+        ]});
+        assert!(super::sync_molecules_with_fasta(&mut lin, &fa).unwrap());
+        assert_eq!(lin["components"][0]["best"]["molecules"][0]["length"], json!(6));
+        assert_eq!(lin["components"][0]["best"]["molecules"][0]["circular"], json!(true));
+        assert_eq!(lin["components"][1]["best"]["molecules"][0]["length"], json!(4));
+        assert!(!super::sync_molecules_with_fasta(&mut lin, &fa).unwrap());
+        let mut other = json!({"components": [{"best": {"molecules": [{"length": 4, "circular": false}]}}]});
+        assert!(!super::sync_molecules_with_fasta(&mut other, &fa).unwrap());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
