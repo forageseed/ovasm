@@ -177,6 +177,9 @@ pub struct LinearizeParams {
 pub const MASTER_MIN_JUNCTION_READS: u64 = 3;
 /// Share of the reads leaving a repeat that an isoform's own path must take there.
 pub const MASTER_MIN_ISOFORM_SHARE: f64 = 0.2;
+/// Share of the reads leaving a repeat that the master circle's way must take at every junction
+/// the reads decide; under it at any one, the reads' majority ways are the output instead.
+pub const MASTER_MIN_JUNCTION_SHARE: f64 = 0.5;
 
 /// What `promote_master_circle` did for one component.
 #[derive(Clone, Serialize)]
@@ -190,6 +193,15 @@ pub struct MasterCircle {
     pub isoforms: Vec<Isoform>,
     /// Sub-circles left out, with the reason.
     pub isoforms_rejected: Vec<String>,
+    /// Junctions the reads decide (`MASTER_MIN_JUNCTION_READS`, not weak) where under
+    /// `MASTER_MIN_JUNCTION_SHARE` of the reads leaving the repeat go the master circle's way
+    /// ("a -> b (share)").
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub minority_junctions: Vec<String>,
+    /// The master circle is not the output (a minority junction and another cover to report):
+    /// the covers keep the reads' order and the master circle is listed among the isoforms.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub demoted: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -2592,6 +2604,11 @@ pub(crate) fn lay_read_copies(
 /// each of their junctions has `MASTER_MIN_JUNCTION_READS` reads and the lowest share of reads
 /// leaving a repeat their way is at least `MASTER_MIN_ISOFORM_SHARE`. Covers and their sequence
 /// are not changed; only which one is reported first.
+/// The reads outvote the master circle: where, at any junction the reads decide, under half of
+/// the reads leaving the repeat go its way (`MASTER_MIN_JUNCTION_SHARE`), it is not the output.
+/// The best-ranked cover stays first (when the master circle was itself first, the best-ranked
+/// cover of two or more circles goes first), and the master circle is the isoform, with its
+/// lowest share. Junctions the reads do not decide do not count: there it stays the output.
 fn promote_master_circle(
     ranked: &mut Vec<(Vec<Vec<Oriented>>, CoverReport, Vec<Found>)>,
     br: &[Bridge],
@@ -2609,6 +2626,39 @@ fn promote_master_circle(
         .filter(|&&i| br[i].reads < MASTER_MIN_JUNCTION_READS || br[i].weak)
         .map(|&i| format!("{} ({} reads{})", label(&br[i].walk), br[i].reads, if br[i].weak { ", weak" } else { "" }))
         .collect();
+    let master = &ranked[idx].1.molecules[0];
+    let master_bridges = &ranked[idx].2[0].bridges;
+    debug_assert_eq!(master.exit_fractions.len(), master_bridges.len());
+    let minority_junctions: Vec<String> = master_bridges
+        .iter()
+        .zip(&master.exit_fractions)
+        .filter(|&(&i, &x)| br[i].reads >= MASTER_MIN_JUNCTION_READS && !br[i].weak && x < MASTER_MIN_JUNCTION_SHARE)
+        .map(|(&i, &x)| format!("{} ({x:.3})", label(&br[i].walk)))
+        .collect();
+    let multi_circle = |c: &CoverReport| c.molecules.len() >= 2 && c.molecules.iter().all(|m| m.circular);
+    let other_first = idx > 0 || ranked.iter().any(|(_, c, _)| multi_circle(c));
+    if !minority_junctions.is_empty() && other_first {
+        let share = master.exit_fractions.iter().copied().fold(f64::INFINITY, f64::min);
+        let isoform = Isoform {
+            path: master.path.clone(),
+            length: master.length,
+            bridge_reads: master.bridge_reads.clone(),
+            share: if share.is_finite() { share } else { 0.0 },
+        };
+        if idx == 0 {
+            let j = ranked.iter().position(|(_, c, _)| multi_circle(c)).expect("checked above");
+            let first = ranked.remove(j);
+            ranked.insert(0, first);
+        }
+        return Some(MasterCircle {
+            promoted_from_rank: idx,
+            unresolved: Vec::new(),
+            isoforms: vec![isoform],
+            isoforms_rejected: Vec::new(),
+            minority_junctions,
+            demoted: true,
+        });
+    }
     let (mut isoforms, mut isoforms_rejected) = (Vec::new(), Vec::new());
     if let Some((_, c, cover)) = ranked
         .iter()
@@ -2637,7 +2687,7 @@ fn promote_master_circle(
         let master = ranked.remove(idx);
         ranked.insert(0, master);
     }
-    Some(MasterCircle { promoted_from_rank: idx, unresolved, isoforms, isoforms_rejected })
+    Some(MasterCircle { promoted_from_rank: idx, unresolved, isoforms, isoforms_rejected, minority_junctions, demoted: false })
 }
 
 fn cover_order(a: &CoverReport, b: &CoverReport) -> Ordering {
@@ -4439,6 +4489,54 @@ mod tests {
         let mut r = best.2.clone();
         r.sort();
         assert_eq!(r, vec![20, 40, 50]);
+    }
+
+    #[test]
+    fn the_reads_majority_ways_outrank_a_minority_master_circle() {
+        // Trifolium dubium's shape: anchors u0, u2 and the repeat u3 between them. Each sub-circle
+        // closes through u3 (90 and 86 reads); the master circle u0 u3 u2 u3 takes the two cross
+        // junctions (10 and 12 reads), about 0.1 of the reads leaving u3 each way.
+        let bridge = |walk: Vec<Oriented>, reads| Bridge { walk, reads, topological: false, weak: false };
+        let mk = |cross: [u64; 2]| vec![
+            bridge(vec![(0, true), (3, true), (0, true)], 90),
+            bridge(vec![(2, true), (3, true), (2, true)], 86),
+            bridge(vec![(0, true), (3, true), (2, true)], cross[0]),
+            bridge(vec![(2, true), (3, true), (0, true)], cross[1]),
+        ];
+        let label = |w: &[Oriented]| w.iter().map(|&(s, f)| format!("u{s}{}", if f { '+' } else { '-' })).collect::<Vec<_>>().join(" ");
+        let lin = |path: &str, length, reads: Vec<u64>, exit: Vec<f64>| Linearization {
+            path: path.into(), circular: true, length, bridge_reads: reads, exit_fractions: exit, score: 0.0 };
+        let cover = |molecules| CoverReport { score: 0.0, molecules, weak_bridges: 0, topological_bridges: 0, copy_deviation: 0, read_support: None };
+        let ranked = |cross: [u64; 2], master_exit: Vec<f64>| -> Vec<(Vec<Vec<Oriented>>, CoverReport, Vec<Found>)> {
+            vec![
+                (vec![vec![(0, true)], vec![(2, true)]],
+                 cover(vec![lin("u0+ u3+", 82_250, vec![90], vec![0.9]), lin("u2+ u3+", 51_614, vec![86], vec![0.88])]),
+                 vec![Found { start: (0, true), bridges: vec![0], circular: true }, Found { start: (2, true), bridges: vec![1], circular: true }]),
+                (vec![vec![(0, true), (2, true)]],
+                 cover(vec![lin("u0+ u3+ u2+ u3+", 133_864, cross.to_vec(), master_exit)]),
+                 vec![Found { start: (0, true), bridges: vec![2, 3], circular: true }]),
+            ]
+        };
+        // the reads take the sub-circles' ways: they stay the output, the master circle is the isoform
+        let (br, mut r) = (mk([10, 12]), ranked([10, 12], vec![0.10, 0.12]));
+        let mc = promote_master_circle(&mut r, &br, &label).unwrap();
+        assert!(mc.demoted);
+        assert_eq!(mc.minority_junctions.len(), 2);
+        assert_eq!(r[0].1.molecules.len(), 2, "the two sub-circles are the output");
+        assert_eq!(mc.isoforms.len(), 1);
+        assert_eq!(mc.isoforms[0].path, "u0+ u3+ u2+ u3+");
+        assert!((mc.isoforms[0].share - 0.10).abs() < 1e-9);
+        // the reads take the master circle's way at every repeat: it is the output, as before
+        let (br, mut r) = (mk([60, 70]), ranked([60, 70], vec![0.6, 0.7]));
+        let mc = promote_master_circle(&mut r, &br, &label).unwrap();
+        assert!(!mc.demoted && mc.minority_junctions.is_empty());
+        assert_eq!(r[0].1.molecules[0].path, "u0+ u3+ u2+ u3+");
+        // junctions the reads do not decide (under 3 reads) do not outvote it: unresolved, as before
+        let (br, mut r) = (mk([2, 2]), ranked([2, 2], vec![0.02, 0.02]));
+        let mc = promote_master_circle(&mut r, &br, &label).unwrap();
+        assert!(!mc.demoted);
+        assert_eq!(mc.unresolved.len(), 2);
+        assert_eq!(r[0].1.molecules[0].path, "u0+ u3+ u2+ u3+");
     }
 
     #[test]

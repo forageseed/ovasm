@@ -129,7 +129,8 @@ pub fn finish(dir: &Path, panel: &Panel) -> Result<Value> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|c| !c["master_circle"].is_null())
+        // a master circle the reads outvoted (`demoted`) is not the output: only its isoform is
+        .filter(|c| !c["master_circle"].is_null() && c["master_circle"]["demoted"].as_bool() != Some(true))
         .filter_map(|c| {
             let path = c["best"]["molecules"].get(0)?["path"].as_str()?.replace(' ', ",");
             let unresolved = c["master_circle"]["unresolved"]
