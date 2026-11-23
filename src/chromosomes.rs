@@ -152,6 +152,18 @@ pub struct Excluded {
     pub reason: &'static str,
 }
 
+/// Length of the GFA segment record split into `f` (`S name seq tags...`): its `LN:i` tag when it
+/// has one, else its sequence's length; a sequence of `*` (not stored) without `LN` is 0, not 1.
+fn gfa_segment_length(f: &[&str]) -> usize {
+    if let Some(n) = f.iter().skip(3).find_map(|t| t.strip_prefix("LN:i:")?.parse::<usize>().ok()) {
+        return n;
+    }
+    match f.get(2) {
+        Some(&"*") | None => 0,
+        Some(s) => s.len(),
+    }
+}
+
 /// What a withheld circle shorter than a read is taken for (`withhold_subcircles`).
 #[derive(Debug, Clone, Serialize)]
 pub struct SubcircleNote {
@@ -717,7 +729,7 @@ pub fn withhold_subcircles(
     for line in fs::read_to_string(gfa).with_context(|| format!("cannot read {}", gfa.display()))?.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         if f.first() == Some(&"S") && f.len() >= 3 {
-            seg_len.insert(f[1].to_string(), f[2].len());
+            seg_len.insert(f[1].to_string(), gfa_segment_length(&f));
         }
     }
     let paths: Vec<Vec<(String, bool)>> = linearization["components"]
@@ -1298,6 +1310,31 @@ mod tests {
         fs::write(&og, "H\tVN:Z:1.0\nS\ta\tA\nS\tr\tA\nS\tx\tA\nL\tr\t+\tx\t+\t0M\n").unwrap();
         drop_withheld_gfa(&og, &r).unwrap();
         assert!(fs::read_to_string(&og).unwrap().contains("S\tx\t"));
+        fs::remove_dir_all(&d).ok();
+    }
+
+    /// A segment stored as `*` is as long as its `LN:i` tag, not 1 bp: the own-segment bases of a
+    /// withheld short circle, in chromosomes.json and its withheld header, count it in full.
+    #[test]
+    fn an_own_segment_stored_as_a_star_counts_its_ln_length() {
+        assert_eq!(gfa_segment_length(&["S", "x", "*", "LN:i:400"]), 400);
+        assert_eq!(gfa_segment_length(&["S", "x", "ACGT", "LN:i:400"]), 400);
+        assert_eq!(gfa_segment_length(&["S", "x", "ACGT"]), 4);
+        assert_eq!(gfa_segment_length(&["S", "x", "*"]), 0);
+        let (d, _, _, skips_x) = subcircle_case(40);
+        // the same graph with x stored as `*` and LN:i:400
+        let g = d.join("star.gfa");
+        fs::write(&g, "H\tVN:Z:1.0\nS\ta\tACGT\tLN:i:3000\tdp:f:130.0\nS\tr\t*\tLN:i:60\tdp:f:130.0\n\
+S\tx\t*\tLN:i:400\tdp:f:130.0\nS\ty\t*\tLN:i:100\tdp:f:125.0\n").unwrap();
+        let ev = subcircle_ev(20);
+        let mut r = call(&d.join("assembly.gfa"), &ev, &skips_x, None, None).unwrap();
+        withhold_subcircles(&mut r, &g, &ev, &skips_x, 150).unwrap();
+        let note = r.withheld[0].subcircle.as_ref().unwrap();
+        assert_eq!((note.own_segments.clone(), note.own_segment_bp), (vec!["x".to_string()], 400));
+        let fa = d.join("molecules.fasta");
+        fs::write(&fa, ">linear.1 circular=true path=a+,r+\nAC\n>linear.2 circular=true path=r+,x+\nGT\n>linear.3 circular=true path=y+\nTT\n").unwrap();
+        split_withheld(&fa, &d.join("molecules.withheld.fasta"), &r).unwrap();
+        assert!(fs::read_to_string(d.join("molecules.withheld.fasta")).unwrap().contains("own_segment_bp=400"));
         fs::remove_dir_all(&d).ok();
     }
 

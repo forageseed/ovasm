@@ -21,7 +21,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
@@ -659,44 +659,33 @@ struct GraphAttempts<'a> {
 }
 
 /// The median length of the first reads of `reads` (up to 100,000 of the first file).
-/// Reads taken from the start of every read file for `median_read_length`.
-const MEDIAN_SAMPLE_PER_FILE: usize = 50_000;
-
-/// Median length of the reads in `reads`, from the first `MEDIAN_SAMPLE_PER_FILE` records of every
-/// file: the same reads whatever order the files come in (it was the first file's alone, so a
-/// run's subcircle and fragment bounds followed the order of `--reads`). A file that cannot be
-/// read adds nothing; `None` when no file gives a read.
+/// Median length of every read in `reads`, streamed into a histogram of lengths: the same
+/// whatever order the files come in and whatever order the reads stand in within a file (it was
+/// the first 100,000 reads of the first file, then the first 50,000 of each, so a run's subcircle
+/// and fragment bounds followed the order of `--reads` or of the records). The upper median, as
+/// before; a file that cannot be read adds nothing; `None` when no file gives a read.
 fn median_read_length(reads: &[PathBuf]) -> Option<usize> {
-    let mut lens: Vec<usize> = reads.iter().flat_map(|p| first_read_lengths(p, MEDIAN_SAMPLE_PER_FILE)).collect();
-    lens.sort_unstable();
-    lens.get(lens.len() / 2).copied()
+    let mut hist: BTreeMap<usize, u64> = BTreeMap::new();
+    for p in reads {
+        let _ = crate::recruit::for_each_rec(p, |r| *hist.entry(r.seq.len()).or_default() += 1);
+    }
+    median_of_histogram(&hist)
 }
 
-/// The lengths of the first `n` reads of `path`, stopping there (FASTA/FASTQ, gzipped or not; BAM
-/// through `recruit::for_each_rec`, which reads the whole file).
-fn first_read_lengths(path: &Path, n: usize) -> Vec<usize> {
-    let mut out = Vec::new();
-    if crate::methylation::is_bam_path(path) {
-        let _ = crate::recruit::for_each_rec(path, |r| {
-            if out.len() < n {
-                out.push(r.seq.len());
-            }
-        });
-        return out;
+/// The upper median (the value at index n / 2 of the sorted lengths) of a length histogram.
+fn median_of_histogram(hist: &BTreeMap<usize, u64>) -> Option<usize> {
+    let n: u64 = hist.values().sum();
+    if n == 0 {
+        return None;
     }
-    if fs::metadata(path).map_or(true, |m| m.len() == 0) {
-        return out;
-    }
-    let Ok(mut parser) = needletail::parse_fastx_file(path) else {
-        return out;
-    };
-    while out.len() < n {
-        match parser.next() {
-            Some(Ok(r)) => out.push(r.seq().len()),
-            _ => break,
+    let mut seen = 0u64;
+    for (&len, &c) in hist {
+        seen += c;
+        if seen > n / 2 {
+            return Some(len);
         }
     }
-    out
+    None
 }
 
 fn molecules_of(linearization: &Value) -> Vec<&Value> {
@@ -3613,9 +3602,44 @@ const RUN_PRODUCTS: &[&str] = &[
     "reference.json",
 ];
 
-/// The `RUN_PRODUCTS` present in `dir`.
-fn run_products(dir: &Path) -> Vec<&'static str> {
-    RUN_PRODUCTS.iter().copied().filter(|n| fs::symlink_metadata(dir.join(n)).is_ok()).collect()
+/// The `RUN_PRODUCTS` in `dir` this run wrote: those of `organelle` only (an other organelle's
+/// folder or graph, from an earlier run, is not claimed), and only those last modified at or after
+/// `since` (the start of the run, or of the second attempt), so an older entry of the same name
+/// that this run did not write is left alone. One second of slack for coarse file times.
+fn run_products(dir: &Path, organelle: &str, since: SystemTime) -> Vec<&'static str> {
+    let since = since.checked_sub(Duration::from_secs(1)).unwrap_or(since);
+    let other = |n: &str| {
+        ["mitochondrion", "plastid"]
+            .iter()
+            .any(|o| *o != organelle && (n == *o || n == format!("{o}.gfa")))
+    };
+    RUN_PRODUCTS
+        .iter()
+        .copied()
+        .filter(|n| !other(n))
+        .filter(|n| {
+            fs::symlink_metadata(dir.join(n))
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t >= since)
+        })
+        .collect()
+}
+
+/// Put an existing `first_gate/` (an interrupted earlier retry's, or anything else of that name)
+/// aside under a new name instead of deleting it; the new name.
+fn keep_existing_aside(aside: &Path) -> Result<Option<PathBuf>> {
+    if fs::symlink_metadata(aside).is_err() {
+        return Ok(None);
+    }
+    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut to = aside.with_file_name(format!("{FIRST_GATE_DIR}.previous-{stamp}"));
+    let mut n = 1;
+    while fs::symlink_metadata(&to).is_ok() {
+        to = aside.with_file_name(format!("{FIRST_GATE_DIR}.previous-{stamp}-{n}"));
+        n += 1;
+    }
+    fs::rename(aside, &to)?;
+    Ok(Some(to))
 }
 
 /// Move the entries `names` of `from` that exist into `to`.
@@ -3680,6 +3704,7 @@ fn linear_molecules(report: &Value) -> Option<usize> {
 fn shallow_gate_retry(
     cfg: &RunConfig,
     organelle: &'static str,
+    run_started: SystemTime,
     first: &Value,
     files: BTreeMap<String, String>,
     sr_min_graph_bases: Option<u64>,
@@ -3700,14 +3725,16 @@ fn shallow_gate_retry(
         return Ok(None);
     }
     let aside = cfg.out.join(FIRST_GATE_DIR);
-    if aside.exists() {
-        fs::remove_dir_all(&aside)?;
+    // an existing first_gate/ is never deleted: it is renamed and kept
+    if let Some(kept) = keep_existing_aside(&aside)? {
+        log(&format!("{} was there already; kept as {}", aside.display(), kept.display()));
     }
-    // only the run's own products move (`RUN_PRODUCTS`); the user's files and `protein-seeds/`
-    // (made before the recruitment, which reads it) stay where they are
-    let first_products = run_products(&cfg.out);
+    // only what this run wrote moves (`run_products`); the user's files, an other organelle's
+    // folder and `protein-seeds/` (made before the recruitment, which reads it) stay where they are
+    let first_products = run_products(&cfg.out, organelle, run_started);
     fs::create_dir_all(&aside)?;
     move_products(&cfg.out, &aside, &first_products)?;
+    let retry_started = SystemTime::now();
     log(&format!(
         "{organelle}: {open} linear molecule(s) at the default gate: recruiting again at {SHALLOW_GATE_FOLD}x the nuclear peak"
     ));
@@ -3740,7 +3767,7 @@ fn shallow_gate_retry(
         return Ok(Some(s));
     }
     // the second attempt's products go, the first's come back; nothing else is touched
-    remove_products(&cfg.out, &run_products(&cfg.out))?;
+    remove_products(&cfg.out, &run_products(&cfg.out, organelle, retry_started))?;
     move_products(&aside, &cfg.out, &first_products)?;
     fs::remove_dir(&aside)?;
     Ok(None)
@@ -4660,6 +4687,8 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
         if cfg.read_type != ReadType::Sr || !(f > 0.0 && f <= 1.0) { bail!("experimental deep bubble fraction requires short reads and a value in (0, 1]"); }
     }
     let t0 = Instant::now();
+    // what this run writes is told from what was there before by this time (`run_products`)
+    let run_started = SystemTime::now();
     validate(cfg)?;
     fs::create_dir_all(&cfg.out)?;
     let organelles: &[&'static str] = match cfg.organelle {
@@ -4703,7 +4732,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
             .remove(organelle)
             .expect("one entry per organelle")?;
         let first = assemble_organelle(cfg, organelle, &r, &cfg.out, files.clone(), sr_min_graph_bases, experimental_deep_bubble_fraction, &[], shared_gate.as_deref())?;
-        if let Some(second) = shallow_gate_retry(cfg, organelle, &first, files, sr_min_graph_bases, experimental_deep_bubble_fraction)? {
+        if let Some(second) = shallow_gate_retry(cfg, organelle, run_started, &first, files, sr_min_graph_bases, experimental_deep_bubble_fraction)? {
             return Ok(second);
         }
         return Ok(first);
@@ -4759,46 +4788,67 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
 
 #[cfg(test)]
 mod tests {
-    /// The retry's bookkeeping moves, puts back and deletes only the run's own products
-    /// (`RUN_PRODUCTS`): a user's file, an earlier result under another name and `protein-seeds/`
-    /// are never moved or deleted, whichever attempt stays.
+    /// The retry's bookkeeping moves, puts back and deletes only what this run wrote: not a
+    /// user's file, not an earlier result under another name, not `protein-seeds/`, not an other
+    /// organelle's folder from an earlier run, and not an older entry of a product's name the
+    /// run did not write; an existing first_gate/ is renamed and kept, never deleted.
     #[test]
-    fn the_shallow_retry_moves_and_deletes_only_the_runs_own_products() {
-        use super::{move_products, remove_products, run_products};
+    fn the_shallow_retry_moves_and_deletes_only_what_this_run_wrote() {
+        use super::{keep_existing_aside, move_products, remove_products, run_products, FIRST_GATE_DIR};
         use std::fs;
+        use std::time::{Duration, SystemTime};
         let out = std::env::temp_dir().join(format!("ovasm-retry-products-{}", std::process::id()));
         let _ = fs::remove_dir_all(&out);
-        for d in ["mitochondrion", "recruit", "protein-seeds", "my_old_results"] {
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        let age = |p: &std::path::Path| fs::File::options().write(true).open(p).unwrap().set_modified(old).unwrap();
+        // before the run: the user's files, an earlier plastid run, an interrupted retry's first_gate/
+        // holding a user's file, and an old seeds/ this run will not write
+        for d in ["protein-seeds", "my_old_results", "plastid", "seeds", FIRST_GATE_DIR] {
+            fs::create_dir_all(out.join(d)).unwrap();
+            fs::write(out.join(d).join("f.txt"), d).unwrap();
+        }
+        fs::write(out.join("notes.txt"), "mine").unwrap();
+        for e in ["protein-seeds", "my_old_results", "plastid", "seeds", FIRST_GATE_DIR] {
+            age(&out.join(e).join("f.txt"));
+            fs::File::open(out.join(e)).unwrap().set_modified(old).unwrap();
+        }
+        age(&out.join("notes.txt"));
+        let run_started = SystemTime::now();
+        // the run (mitochondrion only) writes its products
+        for d in ["mitochondrion", "recruit"] {
             fs::create_dir_all(out.join(d)).unwrap();
             fs::write(out.join(d).join("f.txt"), d).unwrap();
         }
         fs::write(out.join("summary.json"), "{}").unwrap();
-        fs::write(out.join("notes.txt"), "mine").unwrap();
-        let aside = out.join(super::FIRST_GATE_DIR);
-        let first = run_products(&out);
+        let first = run_products(&out, "mitochondrion", run_started);
         assert_eq!(first, vec!["mitochondrion", "recruit", "summary.json"]);
+        // an existing first_gate/ is renamed, with the user's file in it
+        let aside = out.join(FIRST_GATE_DIR);
+        let kept = keep_existing_aside(&aside).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(kept.join("f.txt")).unwrap(), FIRST_GATE_DIR);
+        assert!(!aside.exists());
         fs::create_dir_all(&aside).unwrap();
         move_products(&out, &aside, &first).unwrap();
-        for kept in ["protein-seeds", "my_old_results", "notes.txt"] {
-            assert!(out.join(kept).exists(), "{kept} moved");
-        }
-        // the second attempt writes its own products; it does not stay
+        // the second attempt writes its own; it does not stay
+        let retry_started = SystemTime::now();
         fs::create_dir_all(out.join("mitochondrion")).unwrap();
         fs::write(out.join("summary.json"), "{\"second\": true}").unwrap();
-        remove_products(&out, &run_products(&out)).unwrap();
+        remove_products(&out, &run_products(&out, "mitochondrion", retry_started)).unwrap();
         move_products(&aside, &out, &first).unwrap();
         fs::remove_dir(&aside).unwrap();
         assert_eq!(fs::read_to_string(out.join("summary.json")).unwrap(), "{}");
         assert_eq!(fs::read_to_string(out.join("mitochondrion/f.txt")).unwrap(), "mitochondrion");
-        assert_eq!(fs::read_to_string(out.join("notes.txt")).unwrap(), "mine");
-        assert_eq!(fs::read_to_string(out.join("my_old_results/f.txt")).unwrap(), "my_old_results");
-        assert!(out.join("protein-seeds/f.txt").exists());
+        for (e, text) in [("notes.txt", "mine"), ("my_old_results/f.txt", "my_old_results"), ("plastid/f.txt", "plastid"),
+                          ("seeds/f.txt", "seeds"), ("protein-seeds/f.txt", "protein-seeds")] {
+            assert_eq!(fs::read_to_string(out.join(e)).unwrap(), text, "{e}");
+        }
+        assert_eq!(fs::read_to_string(kept.join("f.txt")).unwrap(), FIRST_GATE_DIR);
         // when the second stays, the first's products go from the aside folder and nothing else
         fs::create_dir_all(&aside).unwrap();
         move_products(&out, &aside, &first).unwrap();
         remove_products(&aside, &first).unwrap();
         fs::remove_dir(&aside).unwrap();
-        assert!(out.join("notes.txt").exists() && out.join("my_old_results/f.txt").exists());
+        assert!(out.join("plastid/f.txt").exists() && out.join("notes.txt").exists() && kept.join("f.txt").exists());
         fs::remove_dir_all(&out).unwrap();
     }
 
@@ -4825,29 +4875,38 @@ mod tests {
         assert!(!prefer_retry(&first, &none));
     }
 
-    /// The median read length takes reads from every file, so the order of the files does not
-    /// change it (it was the first file's alone).
+    /// The median read length is that of every read, so neither the order of the files nor the
+    /// order of the reads within a file changes it (it was the first reads of each file).
     #[test]
-    fn the_median_read_length_does_not_follow_the_order_of_the_files() {
+    fn the_median_read_length_does_not_follow_the_order_of_the_files_or_of_their_reads() {
         use super::median_read_length;
         use std::fs;
         let d = std::env::temp_dir().join(format!("ovasm-median-len-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        let fq = |name: &str, len: usize, n: usize| {
+        let rec = |len: usize| format!("@r\n{}\n+\n{}\n", "A".repeat(len), "I".repeat(len));
+        let fq = |name: &str, lens: &[usize]| {
             let p = d.join(name);
-            let rec = format!("@r\n{}\n+\n{}\n", "A".repeat(len), "I".repeat(len));
-            fs::write(&p, rec.repeat(n)).unwrap();
+            fs::write(&p, lens.iter().map(|&l| rec(l)).collect::<String>()).unwrap();
             p
         };
-        let (short, long) = (fq("short.fq", 100, 3), fq("long.fq", 200, 5));
-        let empty = d.join("empty.fq");
-        fs::write(&empty, "").unwrap();
+        // one file, the same reads in two orders: three short first, or five long first
+        let short_first = fq("short_first.fq", &[100, 100, 100, 200, 200, 200, 200, 200]);
+        let long_first = fq("long_first.fq", &[200, 200, 200, 200, 200, 100, 100, 100]);
+        assert_eq!(median_read_length(&[short_first.clone()]), Some(200));
+        assert_eq!(median_read_length(&[long_first.clone()]), Some(200));
+        // and across files, in either order
+        let (short, long) = (fq("short.fq", &[100; 3]), fq("long.fq", &[200; 5]));
         assert_eq!(median_read_length(&[short.clone(), long.clone()]), Some(200));
         assert_eq!(median_read_length(&[long.clone(), short.clone()]), Some(200));
+        let empty = d.join("empty.fq");
+        fs::write(&empty, "").unwrap();
         assert_eq!(median_read_length(&[empty.clone(), short.clone(), long.clone()]), Some(200));
         assert_eq!(median_read_length(&[empty.clone()]), None);
         assert_eq!(median_read_length(&[d.join("missing.fq")]), None);
+        // the upper median of an even count, as the sorted list's element n / 2
+        let even = fq("even.fq", &[100, 300]);
+        assert_eq!(median_read_length(&[even]), Some(300));
         fs::remove_dir_all(&d).unwrap();
     }
 
