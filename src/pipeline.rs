@@ -21,7 +21,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
@@ -3602,27 +3602,69 @@ const RUN_PRODUCTS: &[&str] = &[
     "reference.json",
 ];
 
-/// The `RUN_PRODUCTS` in `dir` this run wrote: those of `organelle` only (an other organelle's
-/// folder or graph, from an earlier run, is not claimed), and only those last modified at or after
-/// `since` (the start of the run, or of the second attempt), so an older entry of the same name
-/// that this run did not write is left alone. One second of slack for coarse file times.
-fn run_products(dir: &Path, organelle: &str, since: SystemTime) -> Vec<&'static str> {
-    let since = since.checked_sub(Duration::from_secs(1)).unwrap_or(since);
-    let other = |n: &str| {
-        ["mitochondrion", "plastid"]
-            .iter()
-            .any(|o| *o != organelle && (n == *o || n == format!("{o}.gfa")))
-    };
-    RUN_PRODUCTS
-        .iter()
-        .copied()
-        .filter(|n| !other(n))
-        .filter(|n| {
-            fs::symlink_metadata(dir.join(n))
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| t >= since)
-        })
-        .collect()
+/// What the `RUN_PRODUCTS` of a directory hold at one moment, by relative path: the entries'
+/// names, every file (or symlink) and every folder under them; of one organelle's when given
+/// (an other organelle's folder or graph is left out). `shallow_gate_retry` keeps its books with
+/// these, by path and never by file time: a file restored into a product folder just before the
+/// run, or one dated in the future, is never taken for the run's.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ProductSnapshot {
+    names: BTreeSet<String>,
+    files: BTreeSet<PathBuf>,
+    dirs: BTreeSet<PathBuf>,
+}
+
+fn snapshot_products(dir: &Path, organelle: Option<&str>) -> ProductSnapshot {
+    fn walk(root: &Path, rel: &Path, s: &mut ProductSnapshot) {
+        s.dirs.insert(rel.to_path_buf());
+        let Ok(entries) = fs::read_dir(root.join(rel)) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let r = rel.join(e.file_name());
+            match e.file_type() {
+                Ok(t) if t.is_dir() => walk(root, &r, s),
+                Ok(_) => {
+                    s.files.insert(r);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    let mut s = ProductSnapshot::default();
+    for n in RUN_PRODUCTS {
+        let other = organelle.is_some_and(|o| {
+            ["mitochondrion", "plastid"].iter().any(|x| *x != o && (*n == *x || *n == format!("{x}.gfa")))
+        });
+        if other {
+            continue;
+        }
+        let Ok(m) = fs::symlink_metadata(dir.join(n)) else {
+            continue;
+        };
+        s.names.insert(n.to_string());
+        if m.is_dir() {
+            walk(dir, Path::new(n), &mut s);
+        } else {
+            s.files.insert(PathBuf::from(n));
+        }
+    }
+    s
+}
+
+/// The first attempt's files for `shallow_gate_retry`: everything under its organelle's
+/// `RUN_PRODUCTS`, when none of those entries was there at the run's start (`before`); else the
+/// entries it found there, and the retry does not run: an earlier entry of the same name (a rerun
+/// into an earlier result, a folder restored with someone's files) cannot be told apart from this
+/// run's by path, and nothing this run did not write may be moved or deleted.
+fn first_attempt_files(dir: &Path, organelle: &str, before: &ProductSnapshot) -> std::result::Result<ProductSnapshot, Vec<String>> {
+    let now = snapshot_products(dir, Some(organelle));
+    let reused: Vec<String> = now.names.intersection(&before.names).cloned().collect();
+    if reused.is_empty() {
+        Ok(now)
+    } else {
+        Err(reused)
+    }
 }
 
 /// Put an existing `first_gate/` (an interrupted earlier retry's, or anything else of that name)
@@ -3642,26 +3684,59 @@ fn keep_existing_aside(aside: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(to))
 }
 
-/// Move the entries `names` of `from` that exist into `to`.
-fn move_products(from: &Path, to: &Path, names: &[&str]) -> Result<()> {
-    for n in names {
-        let p = from.join(n);
-        if fs::symlink_metadata(&p).is_ok() {
-            fs::rename(&p, to.join(n))?;
+/// Move the files `files` (relative paths) from `from` to `to`, making their folders, then remove
+/// the folders `dirs` of `from` where they are left empty (`remove_empty_dirs`).
+fn move_listed(from: &Path, to: &Path, files: &BTreeSet<PathBuf>, dirs: &BTreeSet<PathBuf>) -> Result<()> {
+    for f in files {
+        let src = from.join(f);
+        if fs::symlink_metadata(&src).is_err() {
+            continue;
         }
+        let dst = to.join(f);
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::rename(&src, &dst)?;
     }
+    remove_empty_dirs(from, dirs);
     Ok(())
 }
 
-/// Delete the entries `names` of `dir` that exist, and nothing else.
-fn remove_products(dir: &Path, names: &[&str]) -> Result<()> {
-    for n in names {
-        let p = dir.join(n);
-        match fs::symlink_metadata(&p) {
-            Ok(m) if m.is_dir() => fs::remove_dir_all(&p)?,
-            Ok(_) => fs::remove_file(&p)?,
-            Err(_) => {}
+/// Delete the files `files` (relative paths) of `dir`, then the folders `dirs` where they are left
+/// empty (`remove_empty_dirs`); nothing else.
+fn remove_listed(dir: &Path, files: &BTreeSet<PathBuf>, dirs: &BTreeSet<PathBuf>) -> Result<()> {
+    for f in files {
+        match fs::remove_file(dir.join(f)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
+    }
+    remove_empty_dirs(dir, dirs);
+    Ok(())
+}
+
+/// Remove the folders `dirs` (relative paths) of `dir`, deepest first, only where empty: a folder
+/// holding anything the books do not list is kept, and named in the log.
+fn remove_empty_dirs(dir: &Path, dirs: &BTreeSet<PathBuf>) {
+    let mut ds: Vec<&PathBuf> = dirs.iter().collect();
+    ds.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    for d in ds {
+        let p = dir.join(d);
+        if fs::symlink_metadata(&p).is_ok() && fs::remove_dir(&p).is_err() {
+            log(&format!("{} kept: it holds files this run did not write", p.display()));
+        }
+    }
+}
+
+/// Write the run's books for the retry (`.ovasm_run_<pid>/written.list`): one line per file,
+/// the attempt and its relative path.
+fn write_ledger(ledger: &Path, attempt: &str, files: &BTreeSet<PathBuf>) -> Result<()> {
+    use std::io::Write as _;
+    fs::create_dir_all(ledger)?;
+    let mut w = fs::OpenOptions::new().create(true).append(true).open(ledger.join("written.list"))?;
+    for f in files {
+        writeln!(w, "{attempt}\t{}", f.display())?;
     }
     Ok(())
 }
@@ -3698,13 +3773,17 @@ fn linear_molecules(report: &Value) -> Option<usize> {
 /// Nothing changes when the first assembly closes (no retry runs), when a fold was given
 /// (`--extend-gate-fold`), or for both organelles at once (the plastid's reads stand in the
 /// nucleus' depth range only as its insertions there, and a run of both keeps the default gate).
-/// The first attempt's files (`RUN_PRODUCTS`, nothing else in `--out`) are moved aside while the
-/// second runs in the same directory, and moved back when it stays, so every report's paths name
-/// the files of the attempt kept; which attempt stays is `prefer_retry`.
+/// The first attempt's files (those this run wrote under `RUN_PRODUCTS`, by path: the books of
+/// `first_attempt_files`; nothing else in `--out`) are moved aside while the second runs in the
+/// same directory, and moved back when it stays, so every report's paths name the files of the
+/// attempt kept; which attempt stays is `prefer_retry`. When an entry the run writes was there
+/// before it, the retry does not run. Within one --out, a file another process creates in a
+/// product folder this run made, while the second attempt runs, cannot be told from the second
+/// attempt's by path.
 fn shallow_gate_retry(
     cfg: &RunConfig,
     organelle: &'static str,
-    run_started: SystemTime,
+    before: &ProductSnapshot,
     first: &Value,
     files: BTreeMap<String, String>,
     sr_min_graph_bases: Option<u64>,
@@ -3724,17 +3803,37 @@ fn shallow_gate_retry(
     if open == 0 {
         return Ok(None);
     }
+    // the books: what this run wrote, by path (`first_attempt_files`); none of it there before
+    let first_files = match first_attempt_files(&cfg.out, organelle, before) {
+        Ok(f) => f,
+        Err(reused) => {
+            log(&format!(
+                "{organelle}: {open} linear molecule(s) at the default gate, but {} held {} before this run: the \
+                 lower-gate retry is not run, so nothing this run did not write is moved or deleted",
+                cfg.out.display(),
+                reused.join(", ")
+            ));
+            return Ok(None);
+        }
+    };
+    let ledger = cfg.out.join(format!(".ovasm_run_{}", std::process::id()));
+    let others: Vec<String> = fs::read_dir(&cfg.out)?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !first_files.names.contains(n) && Path::new(n) != ledger.file_name().map(Path::new).unwrap_or(Path::new("")))
+        .collect();
+    if !others.is_empty() {
+        log(&format!("left as they are, not in this run's books: {}", others.join(", ")));
+    }
     let aside = cfg.out.join(FIRST_GATE_DIR);
     // an existing first_gate/ is never deleted: it is renamed and kept
     if let Some(kept) = keep_existing_aside(&aside)? {
         log(&format!("{} was there already; kept as {}", aside.display(), kept.display()));
     }
-    // only what this run wrote moves (`run_products`); the user's files, an other organelle's
-    // folder and `protein-seeds/` (made before the recruitment, which reads it) stay where they are
-    let first_products = run_products(&cfg.out, organelle, run_started);
+    write_ledger(&ledger, "first", &first_files.files)?;
     fs::create_dir_all(&aside)?;
-    move_products(&cfg.out, &aside, &first_products)?;
-    let retry_started = SystemTime::now();
+    move_listed(&cfg.out, &aside, &first_files.files, &first_files.dirs)?;
+    let at_retry = snapshot_products(&cfg.out, Some(organelle));
     log(&format!(
         "{organelle}: {open} linear molecule(s) at the default gate: recruiting again at {SHALLOW_GATE_FOLD}x the nuclear peak"
     ));
@@ -3750,6 +3849,18 @@ fn shallow_gate_retry(
         Ok(s) => prefer_retry(first, s),
         Err(_) => false,
     };
+    // the second attempt's books: what is there now and was not when it started
+    let after = snapshot_products(&cfg.out, Some(organelle));
+    let second_files: BTreeSet<PathBuf> = after.files.difference(&at_retry.files).cloned().collect();
+    let second_dirs: BTreeSet<PathBuf> = after.dirs.difference(&at_retry.dirs).cloned().collect();
+    write_ledger(&ledger, "second", &second_files)?;
+    let close_books = |aside: &Path| {
+        if fs::remove_dir(aside).is_err() {
+            log(&format!("{} kept: it holds files this run did not write", aside.display()));
+        }
+        let _ = fs::remove_file(ledger.join("written.list"));
+        let _ = fs::remove_dir(&ledger);
+    };
     log(&format!(
         "{organelle}: at the lower gate {}; {}",
         match &second {
@@ -3759,17 +3870,17 @@ fn shallow_gate_retry(
         if kept { "kept" } else { "the first attempt stays" }
     ));
     if kept {
-        remove_products(&aside, &first_products)?;
-        fs::remove_dir(&aside)?;
+        remove_listed(&aside, &first_files.files, &first_files.dirs)?;
+        close_books(&aside);
         let mut s = second?;
         s["shallow_gate_retry"] = json!({"fold": SHALLOW_GATE_FOLD, "first_linear_molecules": open, "kept": true});
         write_json(&cfg.out.join("summary.json"), &s)?;
         return Ok(Some(s));
     }
-    // the second attempt's products go, the first's come back; nothing else is touched
-    remove_products(&cfg.out, &run_products(&cfg.out, organelle, retry_started))?;
-    move_products(&aside, &cfg.out, &first_products)?;
-    fs::remove_dir(&aside)?;
+    // the second attempt's files go, the first's come back; nothing else is touched
+    remove_listed(&cfg.out, &second_files, &second_dirs)?;
+    move_listed(&aside, &cfg.out, &first_files.files, &first_files.dirs)?;
+    close_books(&aside);
     Ok(None)
 }
 
@@ -4687,8 +4798,8 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
         if cfg.read_type != ReadType::Sr || !(f > 0.0 && f <= 1.0) { bail!("experimental deep bubble fraction requires short reads and a value in (0, 1]"); }
     }
     let t0 = Instant::now();
-    // what this run writes is told from what was there before by this time (`run_products`)
-    let run_started = SystemTime::now();
+    // what this run writes is told from what was there before by path (`first_attempt_files`)
+    let before = snapshot_products(&cfg.out, None);
     validate(cfg)?;
     fs::create_dir_all(&cfg.out)?;
     let organelles: &[&'static str] = match cfg.organelle {
@@ -4732,7 +4843,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
             .remove(organelle)
             .expect("one entry per organelle")?;
         let first = assemble_organelle(cfg, organelle, &r, &cfg.out, files.clone(), sr_min_graph_bases, experimental_deep_bubble_fraction, &[], shared_gate.as_deref())?;
-        if let Some(second) = shallow_gate_retry(cfg, organelle, run_started, &first, files, sr_min_graph_bases, experimental_deep_bubble_fraction)? {
+        if let Some(second) = shallow_gate_retry(cfg, organelle, &before, &first, files, sr_min_graph_bases, experimental_deep_bubble_fraction)? {
             return Ok(second);
         }
         return Ok(first);
@@ -4788,68 +4899,135 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
 
 #[cfg(test)]
 mod tests {
-    /// The retry's bookkeeping moves, puts back and deletes only what this run wrote: not a
-    /// user's file, not an earlier result under another name, not `protein-seeds/`, not an other
-    /// organelle's folder from an earlier run, and not an older entry of a product's name the
-    /// run did not write; an existing first_gate/ is renamed and kept, never deleted.
+    /// The retry's books are kept by path: it moves, puts back and deletes only the files this
+    /// run wrote; a user's file, an earlier result under another name, `protein-seeds/`, an other
+    /// organelle's folder and an existing first_gate/ (renamed, kept) are never touched, and a
+    /// folder that also holds a file the books do not list is kept.
     #[test]
-    fn the_shallow_retry_moves_and_deletes_only_what_this_run_wrote() {
-        use super::{keep_existing_aside, move_products, remove_products, run_products, FIRST_GATE_DIR};
+    fn the_shallow_retry_moves_and_deletes_only_the_files_in_its_books() {
+        use super::{first_attempt_files, keep_existing_aside, move_listed, remove_listed, snapshot_products, FIRST_GATE_DIR};
+        use std::collections::BTreeSet;
         use std::fs;
-        use std::time::{Duration, SystemTime};
-        let out = std::env::temp_dir().join(format!("ovasm-retry-products-{}", std::process::id()));
+        use std::path::PathBuf;
+        let out = std::env::temp_dir().join(format!("ovasm-retry-books-{}", std::process::id()));
         let _ = fs::remove_dir_all(&out);
-        let old = SystemTime::now() - Duration::from_secs(3600);
-        let age = |p: &std::path::Path| fs::File::options().write(true).open(p).unwrap().set_modified(old).unwrap();
-        // before the run: the user's files, an earlier plastid run, an interrupted retry's first_gate/
-        // holding a user's file, and an old seeds/ this run will not write
-        for d in ["protein-seeds", "my_old_results", "plastid", "seeds", FIRST_GATE_DIR] {
+        for d in ["protein-seeds", "my_old_results", "plastid", FIRST_GATE_DIR] {
             fs::create_dir_all(out.join(d)).unwrap();
             fs::write(out.join(d).join("f.txt"), d).unwrap();
         }
         fs::write(out.join("notes.txt"), "mine").unwrap();
-        for e in ["protein-seeds", "my_old_results", "plastid", "seeds", FIRST_GATE_DIR] {
-            age(&out.join(e).join("f.txt"));
-            fs::File::open(out.join(e)).unwrap().set_modified(old).unwrap();
-        }
-        age(&out.join("notes.txt"));
-        let run_started = SystemTime::now();
+        let before = snapshot_products(&out, None);
         // the run (mitochondrion only) writes its products
-        for d in ["mitochondrion", "recruit"] {
-            fs::create_dir_all(out.join(d)).unwrap();
-            fs::write(out.join(d).join("f.txt"), d).unwrap();
-        }
+        fs::create_dir_all(out.join("mitochondrion/sub")).unwrap();
+        fs::write(out.join("mitochondrion/sub/a.fa"), "first").unwrap();
+        fs::create_dir_all(out.join("recruit")).unwrap();
+        fs::write(out.join("recruit/r.fq"), "first").unwrap();
         fs::write(out.join("summary.json"), "{}").unwrap();
-        let first = run_products(&out, "mitochondrion", run_started);
-        assert_eq!(first, vec!["mitochondrion", "recruit", "summary.json"]);
-        // an existing first_gate/ is renamed, with the user's file in it
+        let first = first_attempt_files(&out, "mitochondrion", &before).unwrap();
+        assert_eq!(first.names.iter().map(String::as_str).collect::<Vec<_>>(), vec!["mitochondrion", "recruit", "summary.json"]);
+        assert_eq!(first.files.len(), 3);
         let aside = out.join(FIRST_GATE_DIR);
         let kept = keep_existing_aside(&aside).unwrap().unwrap();
-        assert_eq!(fs::read_to_string(kept.join("f.txt")).unwrap(), FIRST_GATE_DIR);
-        assert!(!aside.exists());
         fs::create_dir_all(&aside).unwrap();
-        move_products(&out, &aside, &first).unwrap();
-        // the second attempt writes its own; it does not stay
-        let retry_started = SystemTime::now();
+        move_listed(&out, &aside, &first.files, &first.dirs).unwrap();
+        assert!(!out.join("mitochondrion").exists() && !out.join("recruit").exists());
+        // the second attempt writes its own; a file the books do not list sits in a folder it made
+        let at_retry = snapshot_products(&out, Some("mitochondrion"));
         fs::create_dir_all(out.join("mitochondrion")).unwrap();
+        fs::write(out.join("mitochondrion/b.fa"), "second").unwrap();
         fs::write(out.join("summary.json"), "{\"second\": true}").unwrap();
-        remove_products(&out, &run_products(&out, "mitochondrion", retry_started)).unwrap();
-        move_products(&aside, &out, &first).unwrap();
+        let after = snapshot_products(&out, Some("mitochondrion"));
+        let second: BTreeSet<PathBuf> = after.files.difference(&at_retry.files).cloned().collect();
+        let second_dirs: BTreeSet<PathBuf> = after.dirs.difference(&at_retry.dirs).cloned().collect();
+        fs::create_dir_all(out.join("recruit")).unwrap();
+        fs::write(out.join("recruit/someone_elses.txt"), "theirs").unwrap();
+        // the first stays: the second's files go, the first's come back
+        remove_listed(&out, &second, &second_dirs).unwrap();
+        move_listed(&aside, &out, &first.files, &first.dirs).unwrap();
         fs::remove_dir(&aside).unwrap();
         assert_eq!(fs::read_to_string(out.join("summary.json")).unwrap(), "{}");
-        assert_eq!(fs::read_to_string(out.join("mitochondrion/f.txt")).unwrap(), "mitochondrion");
+        assert_eq!(fs::read_to_string(out.join("mitochondrion/sub/a.fa")).unwrap(), "first");
+        assert!(!out.join("mitochondrion/b.fa").exists());
+        assert_eq!(fs::read_to_string(out.join("recruit/r.fq")).unwrap(), "first");
+        assert_eq!(fs::read_to_string(out.join("recruit/someone_elses.txt")).unwrap(), "theirs");
         for (e, text) in [("notes.txt", "mine"), ("my_old_results/f.txt", "my_old_results"), ("plastid/f.txt", "plastid"),
-                          ("seeds/f.txt", "seeds"), ("protein-seeds/f.txt", "protein-seeds")] {
+                          ("protein-seeds/f.txt", "protein-seeds")] {
             assert_eq!(fs::read_to_string(out.join(e)).unwrap(), text, "{e}");
         }
         assert_eq!(fs::read_to_string(kept.join("f.txt")).unwrap(), FIRST_GATE_DIR);
-        // when the second stays, the first's products go from the aside folder and nothing else
+        // the second stays instead: the first's files go from the aside folder; a folder holding
+        // a file the books do not list is kept
         fs::create_dir_all(&aside).unwrap();
-        move_products(&out, &aside, &first).unwrap();
-        remove_products(&aside, &first).unwrap();
+        move_listed(&out, &aside, &first.files, &first.dirs).unwrap();
+        assert_eq!(fs::read_to_string(out.join("recruit/someone_elses.txt")).unwrap(), "theirs");
+        remove_listed(&aside, &first.files, &first.dirs).unwrap();
         fs::remove_dir(&aside).unwrap();
         assert!(out.join("plastid/f.txt").exists() && out.join("notes.txt").exists() && kept.join("f.txt").exists());
         fs::remove_dir_all(&out).unwrap();
+    }
+
+    /// A file restored into a product folder just before the run (seeds/ with someone's file,
+    /// new mtime) is not the run's: the folder was there at the start, so the retry does not run
+    /// and the file is not moved or deleted.
+    #[test]
+    fn a_product_folder_restored_just_before_the_run_keeps_the_retry_off_it() {
+        use super::{first_attempt_files, snapshot_products};
+        use std::fs;
+        let out = std::env::temp_dir().join(format!("ovasm-retry-restored-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir_all(out.join("seeds")).unwrap();
+        fs::write(out.join("seeds/theirs.fa"), "restored").unwrap();
+        let before = snapshot_products(&out, None);
+        // the run writes seeds/ too, and its organelle folder
+        fs::write(out.join("seeds/mine.fa"), "run").unwrap();
+        fs::create_dir_all(out.join("mitochondrion")).unwrap();
+        fs::write(out.join("mitochondrion/m.fa"), "run").unwrap();
+        assert_eq!(first_attempt_files(&out, "mitochondrion", &before), Err(vec!["seeds".to_string()]));
+        assert_eq!(fs::read_to_string(out.join("seeds/theirs.fa")).unwrap(), "restored");
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    /// File times play no part: an entry dated in the future that was there before the run is
+    /// still not the run's (the retry stays off it), and an other organelle's future-dated folder
+    /// is never in the books.
+    #[test]
+    fn a_future_file_time_does_not_make_an_entry_the_runs() {
+        use super::{first_attempt_files, snapshot_products};
+        use std::fs;
+        use std::time::{Duration, SystemTime};
+        let out = std::env::temp_dir().join(format!("ovasm-retry-future-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out);
+        let future = SystemTime::now() + Duration::from_secs(24 * 3600);
+        fs::create_dir_all(out.join("plastid")).unwrap();
+        fs::write(out.join("plastid/p.fa"), "old").unwrap();
+        fs::write(out.join("summary.json"), "{\"old\": true}").unwrap();
+        for p in ["plastid/p.fa", "summary.json"] {
+            fs::File::options().write(true).open(out.join(p)).unwrap().set_modified(future).unwrap();
+        }
+        fs::File::open(out.join("plastid")).unwrap().set_modified(future).unwrap();
+        let before = snapshot_products(&out, None);
+        fs::create_dir_all(out.join("mitochondrion")).unwrap();
+        fs::write(out.join("mitochondrion/m.fa"), "run").unwrap();
+        // summary.json was there before (dated in the future): not the run's, the retry stays off
+        assert_eq!(first_attempt_files(&out, "mitochondrion", &before), Err(vec!["summary.json".to_string()]));
+        // without it, the books hold the run's own folder only, never plastid/
+        fs::remove_file(out.join("summary.json")).unwrap();
+        let before = snapshot_products(&out, None);
+        let books = first_attempt_files(&out, "mitochondrion", &before).unwrap_or_default();
+        assert!(books.names.is_empty() || !books.names.contains("plastid"));
+        let fresh = std::env::temp_dir().join(format!("ovasm-retry-future2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&fresh);
+        fs::create_dir_all(fresh.join("plastid")).unwrap();
+        fs::write(fresh.join("plastid/p.fa"), "old").unwrap();
+        fs::File::options().write(true).open(fresh.join("plastid/p.fa")).unwrap().set_modified(future).unwrap();
+        let before = snapshot_products(&fresh, None);
+        fs::create_dir_all(fresh.join("mitochondrion")).unwrap();
+        fs::write(fresh.join("mitochondrion/m.fa"), "run").unwrap();
+        let books = first_attempt_files(&fresh, "mitochondrion", &before).unwrap();
+        assert_eq!(books.names.iter().map(String::as_str).collect::<Vec<_>>(), vec!["mitochondrion"]);
+        assert!(books.files.iter().all(|f| f.starts_with("mitochondrion")));
+        fs::remove_dir_all(&out).unwrap();
+        fs::remove_dir_all(&fresh).unwrap();
     }
 
     /// The lower-gate attempt stays only when it did not fail, its molecules add up to at least
@@ -4907,6 +5085,25 @@ mod tests {
         // the upper median of an even count, as the sorted list's element n / 2
         let even = fq("even.fq", &[100, 300]);
         assert_eq!(median_read_length(&[even]), Some(300));
+        // at a scale where the first 50,000 reads of a file would say otherwise: 60,000 reads of
+        // 10 bp, then 100,000 of 20 bp (every read: 20; the first 50,000: 10), and reversed
+        let many = |name: &str, first: (usize, usize), then: (usize, usize)| {
+            let p = d.join(name);
+            let mut s = String::with_capacity(5_000_000);
+            for (len, n) in [first, then] {
+                let r = rec(len);
+                for _ in 0..n {
+                    s.push_str(&r);
+                }
+            }
+            fs::write(&p, s).unwrap();
+            p
+        };
+        let short_first = many("short_first_many.fq", (10, 60_000), (20, 100_000));
+        let long_first = many("long_first_many.fq", (20, 100_000), (10, 60_000));
+        assert_eq!(median_read_length(&[short_first.clone()]), Some(20));
+        assert_eq!(median_read_length(&[long_first.clone()]), Some(20));
+        assert_eq!(median_read_length(&[short_first, long_first]), Some(20));
         fs::remove_dir_all(&d).unwrap();
     }
 

@@ -1321,7 +1321,7 @@ mod tests {
         assert_eq!(gfa_segment_length(&["S", "x", "ACGT", "LN:i:400"]), 400);
         assert_eq!(gfa_segment_length(&["S", "x", "ACGT"]), 4);
         assert_eq!(gfa_segment_length(&["S", "x", "*"]), 0);
-        let (d, _, _, skips_x) = subcircle_case(40);
+        let (d, _, _, skips_x) = subcircle_case(41);
         // the same graph with x stored as `*` and LN:i:400
         let g = d.join("star.gfa");
         fs::write(&g, "H\tVN:Z:1.0\nS\ta\tACGT\tLN:i:3000\tdp:f:130.0\nS\tr\t*\tLN:i:60\tdp:f:130.0\n\
