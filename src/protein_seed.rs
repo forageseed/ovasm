@@ -828,6 +828,25 @@ fn repeat_of_spread_mitochondrion(depth: f64, spread: bool, spread_depths: &[f64
     (!spread && depth > MITOCHONDRION_REPEAT_FOLD * anchor).then_some(anchor)
 }
 
+/// Pure seed calls that can veto the corresponding class in a mixed cluster.
+fn pure_seed_evidence<'a>(
+    clusters: impl Iterator<Item = (&'a [&'static str], usize, Option<f64>)>,
+) -> (Vec<&'static str>, Option<usize>) {
+    let mut alone = Vec::new();
+    let mut strongest_mt: Option<usize> = None;
+    for (calls, mt_genes, repeat_anchor) in clusters {
+        let &[organelle] = calls else { continue };
+        if organelle == "mitochondrion" {
+            if repeat_anchor.is_some() {
+                continue;
+            }
+            strongest_mt = Some(strongest_mt.map_or(mt_genes, |n| n.max(mt_genes)));
+        }
+        alone.push(organelle);
+    }
+    (alone, strongest_mt)
+}
+
 /// Drops from a cluster's `calls`, where both classes count in it, each class some other cluster
 /// seeds alone (`alone`), except the mitochondrial call in a reciprocal veto if the mixed
 /// cluster has strictly more mitochondrial gene families than every pure mitochondrial seed
@@ -1591,29 +1610,27 @@ pub fn run_with_gate(
         (mine, classes, gene_evidence, gene_set_evidence, mitochondrion, plastid, md, pd, call,
          cm, cp, ccall, span, n, legacy_calls, spread)
     }).collect();
-    let alone: Vec<&'static str> = judged.iter()
-        .filter(|j| j.14.len() == 1)
-        .map(|j| j.14[0])
-        .collect();
-    let strongest_pure_mt = judged.iter()
-        .filter(|j| j.14.as_slice() == ["mitochondrion"])
-        .map(|j| j.4.genes)
-        .max();
     let spread_depths: Vec<f64> = peaks.iter().zip(&judged)
         .filter(|(_, j)| j.15)
         .map(|(&peak, _)| 2f64.powf(peak))
         .collect();
+    // Resolve repeat status once, before comparing clusters, and reuse it at emission.
+    let repeat_anchors: Vec<_> = peaks.iter().zip(&judged)
+        .map(|(&peak, j)| repeat_of_spread_mitochondrion(2f64.powf(peak), j.15, &spread_depths))
+        .collect();
+    let (alone, strongest_pure_mt) = pure_seed_evidence(judged.iter().zip(&repeat_anchors)
+        .map(|(j, &anchor)| (j.14.as_slice(), j.4.genes, anchor)));
     let mut pending_clusters = Vec::with_capacity(peaks.len());
     for (c, (&peak, j)) in peaks.iter().zip(judged).enumerate() {
         let (mine, classes, gene_evidence, gene_set_evidence, mitochondrion, plastid, md, pd, call,
-             cm, cp, ccall, span, n, mut legacy_calls, spread) = j;
+             cm, cp, ccall, span, n, mut legacy_calls, _) = j;
         let dropped = insertion_calls(
             &mut legacy_calls, &alone, mitochondrion.genes, strongest_pure_mt,
         );
         if !dropped.is_empty() {
             eprintln!("[ovasm] protein seeds: cluster {} ({:.0}x) holds {:?} genes beside its other class, and a cluster of their own seeds them: insertions, not seeds", c + 1, 2f64.powf(peak), dropped);
         }
-        if let Some(anchor) = repeat_of_spread_mitochondrion(2f64.powf(peak), spread, &spread_depths).filter(|_| legacy_calls.contains(&"mitochondrion")) {
+        if let Some(anchor) = repeat_anchors[c].filter(|_| legacy_calls.contains(&"mitochondrion")) {
             legacy_calls.retain(|&o| o != "mitochondrion");
             eprintln!("[ovasm] protein seeds: cluster {} ({:.0}x) counts mitochondrial genes but is over {MITOCHONDRION_REPEAT_FOLD} times as deep as the mitochondrion its genes' spread seeds ({anchor:.0}x): a repeat, not a seed", c + 1, 2f64.powf(peak));
         }
@@ -2751,6 +2768,24 @@ mod tests {
             let mut mixed = both.to_vec();
             assert_eq!(insertion_calls(&mut mixed, pure, 38, Some(strongest_mt)), expected);
             assert_eq!(mixed, both.into_iter().filter(|o| !expected.contains(o)).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn rejected_repeat_cannot_veto_mixed_mitochondrial_seeds() {
+        let mt = "mitochondrion";
+        let pt = "plastid";
+        let rows = [(&[pt][..], 0, 400.0, false), (&[mt], 17, 100.0, true),
+                    (&[mt, pt], 25, 200.0, false), (&[mt], 30, 2000.0, false)];
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0]] {
+            let (alone, ceiling) = pure_seed_evidence(order.into_iter().map(|i| {
+                let (calls, genes, depth, spread) = rows[i];
+                (calls, genes, repeat_of_spread_mitochondrion(depth, spread, &[100.0]))
+            }));
+            let mut mixed = rows[2].0.to_vec();
+            insertion_calls(&mut mixed, &alone, rows[2].1, ceiling);
+            assert_eq!(mixed, [mt]);
+            assert_eq!(ceiling, Some(17));
         }
     }
 
