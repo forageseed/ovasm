@@ -75,7 +75,9 @@ fn name_hash(name: &[u8]) -> u64 {
 fn judge(mols: &[Mol], reads: &[PathBuf]) -> Result<(usize, usize, Vec<Todo>)> {
     let mut exts = Vec::new();
     let mut starts: Vec<Vec<usize>> = Vec::new();
-    let mut n_words_of = Vec::new();
+    // what words are counted from: a circle of any length goes once round and K - 1 bases on
+    // (its words across its start), a linear molecule as it is
+    let mut spells: Vec<Vec<u8>> = Vec::new();
     for (_, seq, circ) in mols {
         let wraps = *circ && seq.len() >= TILE;
         let ext: Vec<u8> = if wraps { [seq.as_slice(), &seq[..TILE]].concat() } else { seq.clone() };
@@ -86,7 +88,11 @@ fn judge(mols: &[Mol], reads: &[PathBuf]) -> Result<(usize, usize, Vec<Todo>)> {
         } else {
             (0..=seq.len() - TILE).step_by(STEP).collect()
         };
-        n_words_of.push(if wraps { seq.len() } else { seq.len().saturating_sub(K - 1) });
+        spells.push(if *circ && !seq.is_empty() {
+            seq.iter().cycle().take(seq.len() + K - 1).copied().collect()
+        } else {
+            seq.clone()
+        });
         exts.push(ext);
         starts.push(st);
     }
@@ -94,17 +100,11 @@ fn judge(mols: &[Mol], reads: &[PathBuf]) -> Result<(usize, usize, Vec<Todo>)> {
     // boundary word must be unique among all of them, or the reads of one molecule are placed on
     // another (two isoforms that share a tile's ends but not its inside: the commoner one's reads
     // would rewrite the rarer)
-    let rcs: Vec<Vec<u8>> = exts.iter().map(|e| revcomp(e)).collect();
+    // (a circle shorter than a tile has no tile of its own, but its words still count: review C24)
+    let rcs: Vec<Vec<u8>> = spells.iter().map(|e| revcomp(e)).collect();
     let mut count: FxHashMap<&[u8], u32> = FxHashMap::default();
-    for (mi, ext) in exts.iter().enumerate() {
-        let n_words = n_words_of[mi];
-        for w in ext.windows(K).take(n_words) {
-            *count.entry(w).or_default() += 1;
-        }
-        let rc = &rcs[mi];
-        for w in rc.windows(K).skip(rc.len().saturating_sub(K - 1).saturating_sub(n_words)).take(n_words) {
-            *count.entry(w).or_default() += 1;
-        }
+    for w in spells.iter().chain(rcs.iter()).flat_map(|e| e.windows(K)) {
+        *count.entry(w).or_default() += 1;
     }
     // boundary word -> (molecule, position in the molecule's extended sequence)
     let mut bound: FxHashMap<Vec<u8>, (usize, usize)> = FxHashMap::default();
@@ -313,6 +313,39 @@ mod tests {
             fq.push_str(&format!("@r{i}\n{}\n+\n{}\n", String::from_utf8(s.clone()).unwrap(), "I".repeat(s.len())));
         }
         fq
+    }
+
+    /// Review C24: a 490 bp circle (shorter than a tile) and a linear molecule holding one walk
+    /// round it with one base of its own, both ends of its tile across the circle's start. Five
+    /// reads of the circle do not rewrite the linear molecule's base: the circle's words across
+    /// its start count, so those ends are not unique and the tile is not judged.
+    #[test]
+    fn a_short_circles_words_across_its_start_count() {
+        let mut seed = 47;
+        let c = random(490, &mut seed);
+        // the walk from 485, once round and 10 bp on: both 25 bp ends cross the circle's start
+        let walk: Vec<u8> = [&c[485..], &c[..], &c[..5]].concat();
+        assert_eq!(walk.len(), 500);
+        let mut lin: Vec<u8> = [random(250, &mut seed), walk.clone(), random(350, &mut seed)].concat();
+        lin[500] = match lin[500] { b'A' => b'C', _ => b'A' };
+        let dir = std::env::temp_dir().join(format!("ovasm-tile-short-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read: Vec<u8> = [&c[480..], &c[..], &c[..15]].concat();
+        let fq: String = (0..5).map(|i| format!("@c{i}\n{}\n+\n{}\n", String::from_utf8(read.clone()).unwrap(), "I".repeat(read.len()))).collect();
+        std::fs::write(dir.join("r.fq"), fq).unwrap();
+        let fa = format!(
+            ">lin circular=false length={}\n{}\n>circ circular=true length=490\n{}\n",
+            lin.len(),
+            String::from_utf8(lin.clone()).unwrap(),
+            String::from_utf8(c.clone()).unwrap()
+        );
+        std::fs::write(dir.join("m.fa"), fa).unwrap();
+        let rep = polish(&dir.join("m.fa"), &[dir.join("r.fq")], &dir.join("o.fa")).unwrap();
+        assert!(rep.edits.is_empty(), "{rep:?}");
+        let out = std::fs::read_to_string(dir.join("o.fa")).unwrap();
+        let got: String = out.split(">circ").next().unwrap().lines().skip(1).collect();
+        assert_eq!(got.as_bytes(), &lin[..]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn rotation_of(seq: &[u8], truth: &[u8]) -> bool {

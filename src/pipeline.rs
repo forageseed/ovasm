@@ -691,8 +691,9 @@ fn median_of_histogram(hist: &BTreeMap<usize, u64>) -> Option<usize> {
 /// Set each molecule entry of the linearization (components' best molecules and the top-level
 /// `best`) to the length and `circular=` topology of its record in molecules.fasta, found by the
 /// entry's `name` (linearize writes it; molecules.fasta is ordered by length, the components are
-/// not), or failing that by `path=`; an entry no record matches is left as it is. True when
-/// anything changed.
+/// not), or failing that by `path=`; an entry no record matches is left as it is, and so is one
+/// whose name or path more than one record carries, or whose record has no sequence (a header
+/// alone is not a molecule of 0 bp). True when anything changed.
 fn sync_molecules_with_fasta(linearization: &mut Value, fasta: &Path) -> Result<bool> {
     if !fasta.exists() {
         return Ok(false);
@@ -711,12 +712,14 @@ fn sync_molecules_with_fasta(linearization: &mut Value, fasta: &Path) -> Result<
         }
     }
     let find = |m: &Value| -> Option<(bool, usize)> {
-        if let Some(n) = m["name"].as_str() {
-            return recs.iter().find(|r| r.0 == n).map(|r| (r.2, r.3));
-        }
-        let p = m["path"].as_str()?;
-        let hits: Vec<_> = recs.iter().filter(|r| r.1.as_deref() == Some(p)).collect();
-        (hits.len() == 1).then(|| (hits[0].2, hits[0].3))
+        let hits: Vec<_> = match m["name"].as_str() {
+            Some(n) => recs.iter().filter(|r| r.0 == n).collect(),
+            None => {
+                let p = m["path"].as_str()?;
+                recs.iter().filter(|r| r.1.as_deref() == Some(p)).collect()
+            }
+        };
+        (hits.len() == 1 && hits[0].3 > 0).then(|| (hits[0].2, hits[0].3))
     };
     let mut changed = false;
     let mut set = |m: &mut Value| {
@@ -5111,6 +5114,29 @@ mod tests {
         assert_eq!(old["best"]["length"], json!(10_050));
         assert_eq!(old["best"]["circular"], json!(true));
         assert_eq!(old["components"][0]["best"]["molecules"][0]["length"], json!(10_050));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Review C24: an entry whose name two records carry, or whose record is a header without
+    /// sequence, is left as it is (not the first record's values, not 0 bp); so is an entry
+    /// without a name whose path two records carry.
+    #[test]
+    fn ambiguous_or_empty_records_leave_entries_as_they_are() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("ovasm-sync-amb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("m.fa");
+        std::fs::write(&fa, ">linear.1 circular=true path=u1+\nAAAA\n>linear.1 circular=false path=u2+\nAAAAAA\n>linear.2 circular=true path=u3+\n>linear.3 circular=true path=u4+\nAA\n>linear.4 circular=true path=u4+\nAAA\n").unwrap();
+        let mut lin = json!({
+            "components": [{"best": {"molecules": [
+                {"name": "linear.1", "path": "u1+", "length": 3, "circular": false},
+                {"name": "linear.2", "path": "u3+", "length": 7, "circular": false},
+                {"path": "u4+", "length": 9, "circular": false}]}}],
+            "best": {"name": "linear.1", "path": "u1+", "length": 3, "circular": false}
+        });
+        let before = lin.clone();
+        assert!(!super::sync_molecules_with_fasta(&mut lin, &fa).unwrap());
+        assert_eq!(lin, before);
         std::fs::remove_dir_all(&dir).ok();
     }
 

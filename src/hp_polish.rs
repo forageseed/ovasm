@@ -622,6 +622,38 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// Review C24: above `MAX_DEPTH`. 600 reads over an 807 bp molecule (about 600x): the first
+    /// 200x hold its 7 A (180 reads) over 8 (20), the 400 after them 8. Budgeted, the run stops
+    /// within the first 200x and keeps 7; unbudgeted (the shallow HiFi polish) every read counts
+    /// and the run is 8.
+    #[test]
+    fn unbudgeted_polish_reads_past_200x() {
+        let mut seed = 91u64;
+        let mut base = |n: usize| -> Vec<u8> { (0..n).map(|_| b"ACGT"[(lcg(&mut seed) * 4.0) as usize % 4]).collect() };
+        let left = base(400);
+        let right = base(400);
+        let truth: Vec<u8> = [left.as_slice(), b"AAAAAAAA", &right].concat();
+        let short: Vec<u8> = [left.as_slice(), b"AAAAAAA", &right].concat();
+        let dir = std::env::temp_dir().join(format!("ovasm-hp-deep-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("m.fa"), format!(">m circular=false length={}\n{}\n", short.len(), String::from_utf8(short.clone()).unwrap())).unwrap();
+        let rec = |i: usize, s: &[u8]| format!("@r{i}\n{}\n+\n{}\n", String::from_utf8(s.to_vec()).unwrap(), "I".repeat(s.len()));
+        let mut fq = String::new();
+        for i in 0..600 {
+            let s = if i < 200 { if i % 10 == 0 { &truth } else { &short } } else { &truth };
+            fq.push_str(&rec(i, s));
+        }
+        fs::write(dir.join("r.fq"), fq).unwrap();
+        let seq_of = |p: &Path| -> Vec<u8> { fs::read_to_string(p).unwrap().lines().skip(1).collect::<String>().into_bytes() };
+        let capped = polish_with(&dir.join("m.fa"), &[dir.join("r.fq")], &dir.join("capped.fa"), 3, Some(MAX_DEPTH)).unwrap();
+        let all = polish_with(&dir.join("m.fa"), &[dir.join("r.fq")], &dir.join("all.fa"), 3, None).unwrap();
+        assert!(all.read_bases > (MAX_DEPTH * short.len() as f64) as u64, "{}", all.read_bases);
+        assert!(capped.read_bases < all.read_bases);
+        assert_eq!(seq_of(&dir.join("capped.fa")), short);
+        assert_eq!(seq_of(&dir.join("all.fa")), truth);
+        fs::remove_dir_all(&dir).ok();
+    }
+
     fn lcg(seed: &mut u64) -> f64 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (*seed >> 11) as f64 / (1u64 << 53) as f64
