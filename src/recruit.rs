@@ -2176,18 +2176,17 @@ fn gauge(d: Option<ReadDepth>, floor: Option<f64>, ceiling: Option<f64>) -> Gaug
 /// nine tenths of a read's k-mers to clear it. A nuclear read has about half of its k-mers above
 /// the nuclear depth, far from nine tenths.
 ///
-/// The nuclear depth is `extension_nuclear`'s.
+/// Use `extension_nuclear` unless both the copy-number spectrum and the measured target
+/// support a lower single-copy peak. Even then, do not relax into the high nuclear band.
 fn extension_deep(g: &DepthGate, core: Option<f64>) -> f64 {
     let organelle = g.organelle_min_depth;
     core.map_or(organelle, |c| {
-        // A measured core above the collapsed peak and the caller's bait coverage
-        // are independent evidence for extension; neither is available to blind bootstrap.
-        let nuclear = g.report.single_copy_peak_depth
-            .filter(|_| c > f64::from(g.nuclear_peak_depth))
-            .map_or_else(|| extension_nuclear(g), f64::from);
-        organelle
-            .min((nuclear * c).sqrt())
-            .min((EXTEND_NEAR_CORE * c).max(nuclear))
+        let target_low = EXTEND_NEAR_CORE * c;
+        if let Some((single, high_band_edge)) = g.single_copy_for_extension(target_low) {
+            return organelle.min((single * c).sqrt().max(high_band_edge).min(target_low));
+        }
+        let nuclear = extension_nuclear(g);
+        organelle.min((nuclear * c).sqrt()).min(target_low.max(nuclear))
     })
 }
 
@@ -2220,7 +2219,7 @@ fn extension_nuclear(g: &DepthGate) -> f64 {
 /// Upper end of the read peak over the k-mer peak taken for two copies (`extension_nuclear`).
 const TWO_COPY_RATIO: f64 = 2.5;
 
-/// Blind leftover bootstrap always uses the conservative gate for a verified high-ratio
+/// Blind leftover bootstrap always uses the conservative gate for a supported high-ratio
 /// spectrum. Preserve the existing behavior for ordinary and two-copy spectra.
 fn leftover_bootstrap_deep(g: &DepthGate, own: f64) -> f64 {
     if g.report.single_copy_peak_depth.is_some() {
@@ -2521,7 +2520,7 @@ fn nuclear_depth_doubt(r: &crate::seedfree::GateReport, core: &[Option<f64>]) ->
     let under = core.iter().flatten().filter(|&&c| c < r.organelle_min_depth).count();
     if let Some(single) = r.single_copy_peak_depth {
         return (under > 0).then(|| format!(
-            "the depth gate retained the collapsed nuclear peak ({nuclear}x) and global              threshold ({:.0}x); bait-supported extension may use the verified single-copy              peak ({single}x) once the target core is above the collapsed peak", r.organelle_min_depth,
+            "the depth gate retained the collapsed nuclear peak ({nuclear}x) and global              threshold ({:.0}x); the low peak ({single}x) is only an extension candidate when the              peaks fit a copy-number multiple and the target depth band is separate", r.organelle_min_depth,
         ));
     }
     Some(match r.nuclear_source {
@@ -3667,7 +3666,7 @@ pub(crate) fn run_with_options_and_gate(
                     leftovers_judged[t] = true;
                     established_leftovers = true;
                     leftover_own = Some(own);
-                    // Do not use the verified single-copy peak here: partial NUMT reads
+                    // Do not use the candidate single-copy peak here: partial NUMT reads
                     // have no strong bait linkage and can overlap the target's depth range.
                     // For other spectra the existing shallow second-circle path is unchanged.
                     let deep = leftover_bootstrap_deep(g, own);
@@ -7057,6 +7056,41 @@ mod tests {
     }
 
     #[test]
+    fn c25_high_nuclear_peak_rejects_bait_matching_numt() {
+        let dir = std::env::temp_dir().join(format!("ovasm-c25-recruit-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let seq = pseudo_random(12_000, 1337);
+        let fa = dir.join("reads.fa");
+        let bases = std::str::from_utf8(&seq).unwrap();
+        let library: String = (0..45).map(|i| format!(">numt-{i}\n{bases}\n")).collect();
+        std::fs::write(&fa, library).unwrap();
+        let mut gate = DepthGate::long_reads(&[fa]).unwrap();
+        gate.set_nuclear_depth(48, "reads");
+        gate.report.kmer_peak_depth = 13;
+        gate.report.single_copy_peak_depth = Some(13);
+
+        // The bait match and the new nuclear flank are both 45x.
+        let mut bait = bait_from(&seq[..10_000], gate.k());
+        bait.prepare_lookup();
+        assert_eq!(gate.median_depth(&seq), Some(45.0));
+        let deep = extension_deep(&gate, Some(66.0));
+        let (verdict, _) = extends(&gate, &bait, 0, &seq, deep, (Some(33.0), Some(132.0)), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(verdict != Gauge::Extends, "45x nuclear flanks must not extend a 66x core");
+        assert_eq!(deep, 49.5);
+
+        // A distant target alone is not evidence that 48x represents collapsed copies.
+        assert_eq!(extension_deep(&gate, Some(200.0)), (48.0f64 * 200.0).sqrt());
+        gate.set_nuclear_depth(52, "reads");
+        gate.report.single_copy_peak_depth = Some(13);
+        // A 4:1 spectrum alone is not enough if the target overlaps it.
+        assert_eq!(extension_deep(&gate, Some(66.0)), 52.0);
+        // Together they permit relaxation, but never below the high nuclear band.
+        assert_eq!(extension_deep(&gate, Some(200.0)), 65.0);
+        assert_eq!(extension_deep(&gate, None), 156.0);
+    }
+
+    #[test]
     fn polyploid_blind_bootstrap_rejects_uniform_collapsed_numts() {
         let dir = std::env::temp_dir().join(format!("ovasm-poly-bootstrap-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -7087,11 +7121,11 @@ mod tests {
         let pick = |gate: &DepthGate, deep| bootstrap_candidates(
             &pool, 33.0, mt, &bait, &p, gate, &FxHashSet::default(), deep, None,
         ).unwrap().0;
-        let low = extension_deep(&gate, Some(66.0));
-        assert_eq!(low, (13.0f64 * 66.0).sqrt());
+        assert_eq!(extension_deep(&gate, Some(66.0)), 49.5);
         assert_eq!(extension_deep(&gate, None), 144.0);
         assert_eq!(extension_deep(&gate, Some(48.0)), 48.0);
-        // Both candidates really reach the filter and would pass with the extension threshold.
+        // Both candidates reach the filter and would pass if handed the old unsafe threshold.
+        let low = (13.0f64 * 66.0).sqrt();
         let leaked = pick(&gate, Some(low));
         assert_eq!(leaked.len(), 2);
         assert!(leaked.iter().all(|s| leftover_at_depth(&gate, &bait, mt, s, low, (33.0, 132.0))));

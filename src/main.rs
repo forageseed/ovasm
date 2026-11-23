@@ -1227,7 +1227,7 @@ fn run(mut args: RunArgs) -> Result<()> {
                     }
                 }
             }
-            if report.shallow() {
+            if report.allows_ungated_recruitment() {
                 // the organelle is about as deep as the nucleus in these reads: a depth gate on
                 // recruitment would refuse its reads as it refused them in the seed search
                 eprintln!(

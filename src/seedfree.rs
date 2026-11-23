@@ -374,7 +374,7 @@ pub struct GateReport {
     pub peak_window_bases: u64,
     /// The mode of the read-context k-mer histogram, the nuclear peak up to 0.2.1.
     pub kmer_peak_depth: u32,
-    /// Verified single-copy peak when read medians peak on collapsed copies.
+    /// Candidate single-copy peak in a resolved two-population spectrum.
     /// The read-median peak still sets the global depth gate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub single_copy_peak_depth: Option<u32>,
@@ -527,8 +527,9 @@ const COLLAPSED_BAND_RADIUS: f64 = 0.25;
 const COLLAPSED_MIN_RELATIVE_MASS: f64 = 0.10;
 
 /// The lower mode must be nuclear-sized and resolved from both shoulders, not a tail.
-/// The same spectrum must also support k-mer mass around the read-median peak.
-fn verified_single_copy_peak(
+/// The spectrum must also support k-mer mass around the read-median peak. This detects
+/// two populations, not which one is single-copy; extension also needs target evidence.
+fn candidate_single_copy_peak(
     kmers: &FxHashMap<u32, u64>, mode: u32, read_depth: u32, scale: u64, min_genome: u64,
 ) -> Option<u32> {
     if mode < MIN_SINGLE_COPY_PEAK || f64::from(read_depth) <= MAX_TWO_COPY_RATIO * f64::from(mode) {
@@ -759,7 +760,7 @@ impl DepthGate {
         },
         };
         let single_copy_peak_depth = if nuclear_source == "reads" {
-            verified_single_copy_peak(&kmers, kmer_peak, nuclear, params.scale, min_genome)
+            candidate_single_copy_peak(&kmers, kmer_peak, nuclear, params.scale, min_genome)
         } else {
             None
         };
@@ -820,6 +821,20 @@ impl DepthGate {
     /// Median sampled k-mer depth along the read (sketch depth), if any k-mer was sampled.
     pub fn median_depth(&self, seq: &[u8]) -> Option<f64> {
         self.profile(seq).map(|d| d.median)
+    }
+
+    /// For a measured target only: require a resolved copy-number multiple and a gap between
+    /// the target's low-depth bound and the high nuclear band's upper edge. The second value
+    /// is a floor for relaxed extension, since collapsed nuclear sequence can still match bait.
+    pub(crate) fn single_copy_for_extension(&self, target_low: f64) -> Option<(f64, f64)> {
+        let low = f64::from(self.report.single_copy_peak_depth?);
+        let high = f64::from(self.nuclear_peak_depth);
+        let copies = high / low;
+        let multiple = copies.round();
+        // Stay within a quarter of one copy, not a tolerance that grows with copy number.
+        let high_band_edge = high * (1.0 + COLLAPSED_BAND_RADIUS);
+        (multiple >= 3.0 && (copies - multiple).abs() <= 0.25 && target_low > high_band_edge)
+            .then_some((low, high_band_edge))
     }
 
     /// The organelle threshold at `fold` times the nuclear peak instead of `discover`'s 3.
@@ -1544,11 +1559,11 @@ mod tests {
     fn polyploid_low_mode_requires_two_populations_and_not_a_two_copy_ratio() {
         let mut hist = FxHashMap::from_iter([(5, 80), (10, 400), (11, 450), (12, 490),
             (13, 500), (14, 490), (15, 450), (16, 400), (20, 300), (48, 400)]);
-        let estimate = |hist: &FxHashMap<u32, u64>, reads| verified_single_copy_peak(hist, 13, reads, 64, 100_000);
+        let estimate = |hist: &FxHashMap<u32, u64>, reads| candidate_single_copy_peak(hist, 13, reads, 64, 100_000);
         assert_eq!(estimate(&hist, 48), Some(13));
         assert_eq!(estimate(&hist, 13), None);
         assert_eq!(estimate(&hist, 26), None);
-        assert_eq!(verified_single_copy_peak(&hist, 13, 48, 64, 1_000_000), None);
+        assert_eq!(candidate_single_copy_peak(&hist, 13, 48, 64, 1_000_000), None);
         hist.insert(5, 350);
         assert_eq!(estimate(&hist, 48), None);
         hist.insert(5, 80);
