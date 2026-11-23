@@ -172,6 +172,9 @@ pub fn finish(dir: &Path, panel: &Panel) -> Result<Value> {
     }
     let mut isoforms = 0;
     if iso_path.exists() {
+        // the side file is the isoforms; any already in molecules.fasta were appended by a run of
+        // this step that stopped before it removed the side file: they are replaced, not doubled
+        records.retain(|r| field(&r.header, "conformation=") != Some("isoform"));
         for mut iso in read_fasta(&iso_path)? {
             let (seq, mut rep) = lay_out(&iso.seq, panel);
             let mut fields = clean(&iso.header);
@@ -259,6 +262,31 @@ mod tests {
         let (b, _) = lay_out(&b, &panel);
         assert_eq!(a, b);
         assert_eq!(&a[..3], b"ATG");
+    }
+
+    #[test]
+    fn rerun_after_replace_before_side_file_removal_appends_isoforms_once() {
+        let d = std::env::temp_dir().join(format!("ovasm-master-reentry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let panel = Panel::embedded(6, &[]).unwrap();
+        let s = random(2000, 9);
+        let iso = format!(">isoform.1.1 circular=true length=1000 path=u0+ conformation=isoform share=0.400\n{}\n",
+            std::str::from_utf8(&s[..1000]).unwrap());
+        fs::write(d.join("molecules.fasta"), format!(">linear circular=true length=2000 path=u0+,u1+ chromosome=1\n{}\n",
+            std::str::from_utf8(&s).unwrap())).unwrap();
+        fs::write(d.join("molecules.isoforms.fasta"), &iso).unwrap();
+        fs::write(d.join("linearization.json"), r#"{"components":[{"best":{"molecules":[{"path":"u0+ u1+"}]},"master_circle":{"unresolved":[],"isoforms":[]}}]}"#).unwrap();
+        finish(&d, &panel).unwrap();
+        let once = fs::read_to_string(d.join("molecules.fasta")).unwrap();
+        assert_eq!(once.matches("conformation=isoform").count(), 1);
+        // stopped after molecules.fasta was replaced, before the side file went: it is still there
+        fs::write(d.join("molecules.isoforms.fasta"), &iso).unwrap();
+        let rep = finish(&d, &panel).unwrap();
+        assert_eq!(rep["isoforms"], 1);
+        assert_eq!(fs::read_to_string(d.join("molecules.fasta")).unwrap(), once, "the isoform is not appended twice");
+        assert!(!d.join("molecules.isoforms.fasta").exists());
+        fs::remove_dir_all(&d).ok();
     }
 
     #[test]
