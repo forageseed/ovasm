@@ -229,7 +229,7 @@ impl Bloom {
 /// valley between the error peak and the organelle peak.
 /// Most buckets of the k-mer count histogram (`solid_peak`); a count above it goes to one overflow
 /// bucket, from which no peak is taken.
-const HIST_MAX: usize = 1 << 22;
+pub(crate) const HIST_MAX: usize = 1 << 22;
 
 /// The valley after the error k-mers and the solid peak of `counts`, the histogram one bucket per
 /// count up to the largest. With a 10,001-bucket histogram every count above 10,000 went to its

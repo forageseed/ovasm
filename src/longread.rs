@@ -102,11 +102,22 @@ pub const HIGH_ERROR_OWN_P95_MIN_READS: usize = 500;
 const HIGH_ERROR_BAIT_MAX_COPY_FOLD: f64 = 3.5;
 const HIGH_ERROR_BAIT_MIN_HIGH_COPY: f64 = 200.0;
 const HIGH_ERROR_BAIT_PEAK_FRACTION: f64 = 0.15;
+const HIGH_ERROR_EARLY_SEED_PEAK_FRACTION: f64 = 0.10;
+const HIGH_ERROR_LATE_SEED_ROUND: usize = 4;
 pub const HIGH_ERROR_RECRUIT_MAX_BASES: u64 = 800_000_000;
 /// Bimodal high-copy repeat outlier thresholds for `high_error` `cap_depth`.
 const HIGH_ERROR_BIMODAL_P95_RATIO: f64 = 4.5;
+const HIGH_ERROR_SEVERE_BIMODAL_P95_RATIO: f64 = 6.5;
 const HIGH_ERROR_BIMODAL_DROP_P95_FOLD: f64 = 4.5;
 const HIGH_ERROR_UNIMODAL_DROP_P95_FOLD: f64 = 6.0;
+/// Round-to-round runaway / dilution guard for high-error CLR recruitment (`round >= 3`):
+/// reject capped rounds where either a `>= 250 Mb` pool surges `>= 2.5x` (`< 50%` kept) or an
+/// already `>= 500 Mb` pool surges `>= 2.0x` (`< 60%` kept), keeping the clean previous round.
+const HIGH_ERROR_RUNAWAY_MIN_ROUND: usize = 3;
+const HIGH_ERROR_RUNAWAY_MIN_PREV_BASES: u64 = 250_000_000;
+const HIGH_ERROR_RUNAWAY_GROWTH_FOLD: f64 = 2.5;
+const HIGH_ERROR_LATE_RUNAWAY_MIN_PREV_BASES: u64 = 500_000_000;
+const HIGH_ERROR_LATE_RUNAWAY_GROWTH_FOLD: f64 = 2.0;
 
 /// Why `long` reads are high-error (`HIGH_ERROR_MAX_Q`), if they are: PacBio subread names in at
 /// least half of the reads looked at, qualities that are Phred 0 at every base, or a mean error of
@@ -496,9 +507,18 @@ fn noisy_kmer_threshold(seqs: &[&[u8]], counts: &rustc_hash::FxHashMap<u64, u32>
     if p95s.is_empty() {
         return 3;
     }
-    let i = ((p95s.len() - 1) as f64 * 0.25) as usize;
-    let q25 = *p95s.select_nth_unstable(i).1 as f64;
-    ((0.25 * q25).round() as u32).max(3)
+    let q10_idx = ((p95s.len() - 1) as f64 * 0.10) as usize;
+    let q25_idx = ((p95s.len() - 1) as f64 * 0.25) as usize;
+    let q75_idx = ((p95s.len() - 1) as f64 * 0.75) as usize;
+    let q10 = *p95s.select_nth_unstable(q10_idx).1 as f64;
+    let q25 = *p95s.select_nth_unstable(q25_idx).1 as f64;
+    let q75 = *p95s.select_nth_unstable(q75_idx).1 as f64;
+    let anchor = if q10 >= 5.0 && q75 > q10 * HIGH_ERROR_SEVERE_BIMODAL_P95_RATIO {
+        q10
+    } else {
+        q25
+    };
+    ((0.25 * anchor).round() as u32).max(3)
 }
 
 /// Minimum dataset-level solid k-mer survival share used by `read_depths_noisy` (`cap_depth`)
@@ -1311,19 +1331,30 @@ fn cap_depth_high_error(
 ) -> Result<(Vec<PathBuf>, Value)> {
     let (raw_medians, shares, p95s) = read_depths_noisy_stats(seqs);
     let depths = scale_noisy_depths(&raw_medians, &shares);
+    let valid_p95s: Vec<Option<u32>> = raw_medians
+        .iter()
+        .zip(p95s.iter())
+        .map(|(m, &p)| m.and(p))
+        .collect();
+    let p95_q10_valid = depth_quantile(&valid_p95s, 0.10);
     let p95_q25 = depth_quantile(&p95s, 0.25);
     let p95_q50 = depth_quantile(&p95s, 0.50);
     let p95_q75 = depth_quantile(&p95s, 0.75);
-    let p95_bimodal = p95_q25
+    let bimodal_anchor = p95_q25
         .zip(p95_q75)
-        .is_some_and(|(lo, hi)| lo >= 5.0 && hi > lo * HIGH_ERROR_BIMODAL_P95_RATIO);
-    let drop_p95_ceiling = if p95_bimodal {
-        let q25 = p95_q25.expect("checked in p95_bimodal");
+        .and_then(|(lo, hi)| (lo >= 5.0 && hi > lo * HIGH_ERROR_BIMODAL_P95_RATIO).then_some(lo))
+        .or_else(|| {
+            p95_q10_valid.zip(p95_q75).and_then(|(lo, hi)| {
+                (lo >= 5.0 && hi > lo * HIGH_ERROR_SEVERE_BIMODAL_P95_RATIO).then_some(lo)
+            })
+        });
+    let p95_bimodal = bimodal_anchor.is_some();
+    let drop_p95_ceiling = if let Some(anchor) = bimodal_anchor {
         let low_p95: Vec<Option<u32>> = p95s
             .iter()
-            .map(|&p| p.filter(|&v| (v as f64) <= 2.0 * q25))
+            .map(|&p| p.filter(|&v| (v as f64) <= 2.0 * anchor))
             .collect();
-        let low_p95_med = depth_quantile(&low_p95, 0.50).unwrap_or(q25);
+        let low_p95_med = depth_quantile(&low_p95, 0.50).unwrap_or(anchor);
         Some(low_p95_med * HIGH_ERROR_BIMODAL_DROP_P95_FOLD)
     } else if let Some(med) = p95_q50.filter(|&m| m >= 5.0) {
         Some(med * HIGH_ERROR_UNIMODAL_DROP_P95_FOLD)
@@ -1660,6 +1691,42 @@ pub fn round_grew(previous: Option<u64>, now: u64) -> bool {
     }
 }
 
+/// High-error `--extend-peak-fraction` by recruitment round: rounds `<= 3` (using R1/R2 bait)
+/// retain tenth-of-peak k-mers so low-depth and unseeded intergenic organelle stretches expand;
+/// rounds `>= 4` (using R3+ bait) tighten to `SEED_PEAK_FRACTION` (`0.25`) so low-count tails
+/// cannot pull in dispersed nuclear repeats.
+pub fn high_error_seed_peak_fraction(round: usize) -> f64 {
+    if round < HIGH_ERROR_LATE_SEED_ROUND {
+        HIGH_ERROR_EARLY_SEED_PEAK_FRACTION
+    } else {
+        crate::bait::SEED_PEAK_FRACTION
+    }
+}
+
+/// Whether a high-error recruitment round is a nuclear-repeat runaway (`round >= 3`, capped at
+/// `--recruit-max-bases`): either a `>= 250 Mb` pool surges `>= 2.5x` with `< 50%` kept bases, or
+/// an already `>= 500 Mb` pool surges `>= 2.0x` with `< 60%` kept bases.
+pub fn round_runaway(
+    high_error: bool,
+    round: usize,
+    previous: Option<u64>,
+    recruited_bases: u64,
+    kept_bases: u64,
+    at_cap: bool,
+) -> bool {
+    let Some(prev) = previous else { return false };
+    if !(high_error && at_cap && round >= HIGH_ERROR_RUNAWAY_MIN_ROUND) {
+        return false;
+    }
+    let severe_dilution = prev >= HIGH_ERROR_RUNAWAY_MIN_PREV_BASES
+        && recruited_bases as f64 >= prev as f64 * HIGH_ERROR_RUNAWAY_GROWTH_FOLD
+        && kept_bases.saturating_mul(2) < recruited_bases;
+    let late_doubling_dilution = prev >= HIGH_ERROR_LATE_RUNAWAY_MIN_PREV_BASES
+        && recruited_bases as f64 >= prev as f64 * HIGH_ERROR_LATE_RUNAWAY_GROWTH_FOLD
+        && kept_bases.saturating_mul(5) < recruited_bases.saturating_mul(3);
+    severe_dilution || late_doubling_dilution
+}
+
 fn seed_spec(name: &str, path: &Path) -> OsString {
     let mut spec = OsString::from(format!("{name}="));
     spec.push(path);
@@ -1685,6 +1752,7 @@ fn correct(
     chemistry: crate::r10_correct::OntChemistry,
     ks: &[usize],
     peak_fraction: Option<f64>,
+    local_depth: bool,
     fasta: &Path,
     salt: u64,
 ) -> Result<Value> {
@@ -1710,7 +1778,7 @@ fn correct(
         for k in &effective_ks {
             argv = argv.opt("--k", k.to_string());
         }
-        if !ks.is_empty() {
+        if local_depth && !ks.is_empty() {
             argv = argv.arg("--local-depth");
         }
     }
@@ -1845,7 +1913,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
             let organelle = organelles[0];
             log(&format!("correcting the supplied {organelle} long reads"));
             let fasta = o.out.join(format!("correct/{organelle}.fasta"));
-            let mut c = correct(long, None, self_chemistry, correct_ks, None, &fasta, o.salt)?;
+            let mut c = correct(long, None, self_chemistry, correct_ks, None, true, &fasta, o.salt)?;
             c["purpose"] = "assembly".into();
             reads.insert(
                 organelle,
@@ -1896,7 +1964,8 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                         .opt("--block-gap", HIGH_ERROR_BLOCK_GAP.to_string())
                         .opt("--min-hit-frac", HIGH_ERROR_MIN_HIT_FRAC.to_string())
                         .opt("--numt-min-block", HIGH_ERROR_PARTIAL_MIN_BLOCK.to_string())
-                        .opt("--min-distinct", "0.30");
+                        .opt("--min-distinct", "0.30")
+                        .opt("--extend-peak-fraction", high_error_seed_peak_fraction(round).to_string());
                 }
                 let effective_max_meth = o.max_read_methylation.or_else(|| {
                     if !o.methylation {
@@ -1940,9 +2009,27 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                         .and_then(|r| r.rounds.iter().rev().find(|x| x["used"] == true))
                         .and_then(|r| r["recruited_bases"].as_u64());
                     let was_capped = before.is_some_and(|r| r.capped);
-                    let grew = !was_capped && round_grew(previous, n("recruited_bases"));
-                    let at_cap = grew && out["sampled_by"] == "max_bases";
-                    let entry = json!({
+                    let raw_cap = out["sampled_by"] == "max_bases";
+                    let runaway = !was_capped
+                        && round_runaway(
+                            high_error.is_some(),
+                            round,
+                            previous,
+                            n("recruited_bases"),
+                            n("kept_bases"),
+                            raw_cap,
+                        );
+                    let grew = !was_capped && !runaway && round_grew(previous, n("recruited_bases"));
+                    let at_cap = grew && raw_cap;
+                    if runaway {
+                        log(&format!(
+                            "round {round} runaway guard triggered for {organelle}: recruited {} Mb                              (vs {} Mb previous, kept {} Mb under --recruit-max-bases); keeping                              previous round and stopping expansion",
+                            n("recruited_bases") / 1_000_000,
+                            previous.unwrap_or(0) / 1_000_000,
+                            n("kept_bases") / 1_000_000,
+                        ));
+                    }
+                    let mut entry = json!({
                         "round": round,
                         "bait": if seed_reads.iter().any(|(s, _)| s == organelle) {
                             "seeds + corrected reads"
@@ -1958,6 +2045,9 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                         "capped_before": was_capped,
                         "seconds": report["elapsed_seconds"],
                     });
+                    if runaway {
+                        entry["runaway_rejected"] = true.into();
+                    }
                     let raw = vec![dir.join(format!("{organelle}.fastq"))];
                     let kept = Some((n("kept_reads"), n("kept_bases")));
                     match reads.get_mut(organelle) {
@@ -1965,6 +2055,9 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                             r.rounds.push(entry);
                             if grew {
                                 (r.raw, r.kept, r.capped) = (raw, kept, at_cap);
+                            } else if runaway {
+                                // Stop further expansion while preserving clean `r.raw`, `r.kept`, and `r.bait`.
+                                r.capped = true;
                             }
                         }
                         // kept even with no read covered by 80%: with a multi-species seed library
@@ -2041,7 +2134,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     let fasta = o.out.join(format!("correct/round{round}/{organelle}.bait.fasta"));
                     let result = (|| -> Result<(Value, Option<PathBuf>)> {
                         let bait_peak_fraction = high_error.is_some().then_some(HIGH_ERROR_BAIT_PEAK_FRACTION);
-                        let mut c = correct(&inputs, None, self_chemistry, correct_ks, bait_peak_fraction, &fasta, o.salt)?;
+                        let mut c = correct(&inputs, None, self_chemistry, correct_ks, bait_peak_fraction, round == 1, &fasta, o.salt)?;
                         c["purpose"] = "bait".into();
                         c["partial_reads"] = partial.get(organelle).map(|x| x.1).into();
                         let masked = fasta.with_extension("masked.fasta");
@@ -2074,7 +2167,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     ));
                     let fasta = o.out.join(format!("correct/{organelle}.fasta"));
                     let result = (|| -> Result<(Value, Option<PathBuf>)> {
-                        let mut c = correct(&r.raw, None, self_chemistry, correct_ks, None, &fasta, o.salt)?;
+                        let mut c = correct(&r.raw, None, self_chemistry, correct_ks, None, true, &fasta, o.salt)?;
                         c["purpose"] = "assembly".into();
                         let masked = fasta.with_extension("masked.fasta");
                         let (masked_bases, any_kept) = if high_error.is_some() {
@@ -2114,7 +2207,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                 }
                 log(&format!("self-correcting the {organelle} long reads to assemble"));
                 let fasta = o.out.join(format!("correct/{organelle}.fasta"));
-                match correct(&r.raw, None, self_chemistry, correct_ks, None, &fasta, o.salt) {
+                match correct(&r.raw, None, self_chemistry, correct_ks, None, true, &fasta, o.salt) {
                     Ok(mut c) => { c["purpose"] = "assembly".into(); r.corrected = fasta; r.corrections.push(c); }
                     Err(e) => { *entry = Err(e.context("self correction for assembly")); }
                 }
@@ -2185,6 +2278,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                         crate::r10_correct::OntChemistry::Legacy,
                         &[],
                         None,
+                        false,
                         &fasta,
                         o.salt,
                     )?;
@@ -3677,6 +3771,35 @@ mod tests {
         assert_eq!(kept_org, 160, "all 160 1x organelle reads must survive");
         assert!(kept_rep <= 20, "high-copy repeat must be eliminated: kept_rep={kept_rep}");
 
+        // Test 3: Severe 80% repeat majority (160 org + 640 high-copy rep -> q25 enters repeat cloud)
+        // must still detect bimodal distribution via valid q10 vs q75 instead of collapsing to unimodal.
+        let mut sev_reads: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..160 {
+            sev_reads.push((format!("org/{i}/0_2000"), noisy(&sc, 0.12, &mut rng)));
+        }
+        for i in 0..640 {
+            sev_reads.push((format!("rep/{i}/0_8000"), noisy(&rep4, 0.12, &mut rng)));
+        }
+        let sev_path = dir.join("sev_bi.fa");
+        fasta(&sev_path, &sev_reads);
+        let (sev_out, sev_cap) = cap_depth(&[sev_path], &dir.join("sev_bi_capped.fa"), 0, true).unwrap();
+        assert!(
+            sev_cap["dropped_high_copy"].as_u64().unwrap() >= 600,
+            "80% repeat majority must still be detected as bimodal and stripped: {sev_cap}"
+        );
+        assert_eq!(sev_cap["kept_fraction"], json!(1.0), "1x organelle reads must not be subsampled under repeat flood: {sev_cap}");
+        let (mut sev_org, mut sev_rep) = (0usize, 0usize);
+        crate::recruit::for_each_rec(&sev_out[0], |rec| {
+            if rec.id.starts_with(b"org/") {
+                sev_org += 1;
+            } else if rec.id.starts_with(b"rep/") {
+                sev_rep += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(sev_org, 160, "all 160 1x organelle reads must survive under 80% repeat majority");
+        assert!(sev_rep <= 30, "80% repeat majority must be stripped: sev_rep={sev_rep}");
+
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -3762,5 +3885,29 @@ mod tests {
         let uncapped = options(&["--organelle", "both", "--out", "/tmp/x", "--recruit-max-bases", "0"]);
         assert_eq!(uncapped.effective_recruit_max_bases(false), 0);
         assert_eq!(uncapped.effective_recruit_max_bases(true), 0);
+    }
+
+    #[test]
+    fn round_runaway_guards_diluted_clr_explosion_without_blocking_valid_growth() {
+        // Cucumber local3 R4 explosion (725 Mb -> 3,756 Mb, kept 21.3%), R4 over-expansion
+        // (341 Mb -> 1,645 Mb, kept 48.6%), and Cucumber R5 rDNA doubling (732 Mb -> 1,506 Mb, kept 53.1%) are rejected.
+        assert!(round_runaway(true, 4, Some(725_200_000), 3_756_200_000, 800_000_000, true));
+        assert!(round_runaway(true, 4, Some(341_500_000), 1_645_600_000, 801_000_000, true));
+        assert!(round_runaway(true, 3, Some(300_000_000), 1_800_000_000, 800_000_000, true));
+        assert!(round_runaway(true, 5, Some(732_100_000), 1_505_700_000, 800_000_000, true));
+        // Legitimate Cucumber local2 R3 (prev < 250 Mb, kept ~73%), df736bb R4 (2.31x, kept ~74%),
+        // and tightened R5 completion (732 Mb -> 1,162 Mb, kept ~69%) remain allowed.
+        assert!(!round_runaway(true, 3, Some(239_800_000), 1_093_600_000, 800_000_000, true));
+        assert!(!round_runaway(true, 4, Some(471_400_000), 1_086_900_000, 800_000_000, true));
+        assert!(!round_runaway(true, 5, Some(732_100_000), 1_161_700_000, 800_000_000, true));
+        // R1->R2 growth from sparse seeds, non-capped growth, and standard ONT/HiFi must not trigger.
+        assert!(!round_runaway(true, 2, Some(34_000_000), 176_400_000, 176_400_000, false));
+        assert!(!round_runaway(true, 2, Some(300_000_000), 3_000_000_000, 800_000_000, true));
+        assert!(!round_runaway(false, 4, Some(725_200_000), 3_756_200_000, 800_000_000, true));
+
+        assert_eq!(high_error_seed_peak_fraction(2), 0.10);
+        assert_eq!(high_error_seed_peak_fraction(3), 0.10);
+        assert_eq!(high_error_seed_peak_fraction(4), crate::bait::SEED_PEAK_FRACTION);
+        assert_eq!(high_error_seed_peak_fraction(5), crate::bait::SEED_PEAK_FRACTION);
     }
 }

@@ -2653,6 +2653,9 @@ struct RecruitArgs {
     /// A k-mer must occur in at least this many recruited reads to join the bait set.
     #[arg(long, default_value_t = 3)]
     extend_min_count: u32,
+    /// Minimum fraction of the seed-read depth peak required for a k-mer to join `--seed-reads`.
+    #[arg(long)]
+    extend_peak_fraction: Option<f64>,
     /// Internal automatic HiFi pipeline policy; never override an explicit support floor.
     #[arg(long, hide = true, conflicts_with = "extend_min_count")]
     auto_shallow_edge_support: bool,
@@ -2878,7 +2881,13 @@ fn recruit(args: RecruitArgs) -> Result<()> {
             .split_once('=')
             .with_context(|| format!("--seed-reads must be NAME=PATH, got {spec:?}"))?;
         let t = bait.target(name)?;
-        let n = bait.add_seed_reads(t, &PathBuf::from(path), args.extend_min_count)?;
+        let peak_fraction = args.extend_peak_fraction.unwrap_or(bait::SEED_PEAK_FRACTION);
+        let n = bait.add_seed_reads_with_peak_fraction(
+            t,
+            &PathBuf::from(path),
+            args.extend_min_count,
+            peak_fraction,
+        )?;
         eprintln!("[ovasm] seed {name}: {n} solid k-mers from reads {path}");
     }
     eprintln!(
