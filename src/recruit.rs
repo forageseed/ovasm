@@ -2588,6 +2588,9 @@ const BRACKETED_MT_FLANK_MIN: usize = 300;
 /// as the bracketed MTPT span tested by `has_bracketed_mt_flanks`.
 const BRACKETED_PT_MIN_SPAN: usize = 200;
 
+#[path = "mtpt_bridge.rs"]
+mod mtpt_bridge;
+
 /// Bitmask of targets named `"plastid"` in `bait`.
 fn plastid_targets_mask(bait: &BaitSet) -> u8 {
     bait.targets
@@ -2840,11 +2843,21 @@ fn is_clean_trans_mtpt_candidate(
     pt_mask: u8,
     p: &ClassifyParams,
 ) -> bool {
+    !clean_trans_mtpt_junctions(seq, bait, t, pt_mask, p).is_empty()
+}
+
+fn clean_trans_mtpt_junctions(
+    seq: &[u8],
+    bait: &BaitSet,
+    t: usize,
+    pt_mask: u8,
+    p: &ClassifyParams,
+) -> Vec<u64> {
     if seq.is_empty() {
-        return false;
+        return Vec::new();
     }
     if p.min_distinct > 0.0 && distinct_share(seq, bait.k) < p.min_distinct {
-        return false;
+        return Vec::new();
     }
     let bit = 1u8 << t;
     let combined_mask = bit | pt_mask;
@@ -2891,11 +2904,14 @@ fn is_clean_trans_mtpt_candidate(
     if let Some((s, e)) = excl_cur {
         excl_longest = excl_longest.max(e - s);
     }
-    total > 0
-        && excl_longest >= min_excl
+    if total > 0 && excl_longest >= min_excl
         && (comb_cover as f64 / seq.len() as f64) >= p.min_cover
         && (hits as f64 / total as f64) >= p.min_hit_frac
-        && !mtpt_junction_kmers(seq, bait, t, pt_mask, p).is_empty()
+    {
+        mtpt_junction_kmers(seq, bait, t, pt_mask, p)
+    } else {
+        Vec::new()
+    }
 }
 
 /// Insert all canonical k-mers from `reads` appearing in at least `min_count` reads into `out`.
@@ -4340,6 +4356,24 @@ pub(crate) fn run_with_options_and_gate(
             serde_json::to_string_pretty(&source_candidates)? + "\n")?;
     }
     let final_depths = pass_depths(gate.as_ref(), &res);
+    // Rescue whole reads just before downsampling, after the competing bait has
+    // stopped growing. Do not use these reads to relax the plastid k-mer guard.
+    if cfg.extend_gate && !cfg.kmer_gate && cfg.params.numt_min_block < usize::MAX
+        && admission.is_none()
+    {
+        if let Some(mt) = bait.targets.iter().position(|t| t.name == LEFTOVER_TARGET) {
+            if let Some(pt) = pt_kmer_guard(&bait, mt, &core_depth) {
+                let added = mtpt_bridge::admit(&bait, mt, pt, &cfg.params, &cfg.out_dir,
+                    &numt_path, exclusions.as_ref())?;
+                if added.reads > 0 {
+                    eprintln!("[ovasm] mitochondrion: admitted {} MTPT bridge reads ({} bp) before downsampling",
+                        added.reads, added.bases);
+                    res.recruited[mt].reads += added.reads;
+                    res.recruited[mt].bases += added.bases;
+                }
+            }
+        }
+    }
     // Final outputs from the last pass's files, downsampled to `target_depth`, `max_read_depth`
     // and `max_bases`, whichever keeps fewest.
     let mut outputs = Vec::new();
