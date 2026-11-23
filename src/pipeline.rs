@@ -3321,20 +3321,40 @@ fn prune_contaminant_mt_components(
     Ok(true)
 }
 
-/// Synchronize `linearization.json` when local k-stepdown replaces a linear molecule (at flat index
-/// `replaced_flat_idx`) and drops extra merged fragments (`drop_flat_indices`) in `molecules.fasta`.
+/// Synchronize `linearization.json` when local k-stepdown replaces a linear molecule and drops
+/// extra merged fragments in `molecules.fasta`. Each update/drop names its record (and its flat
+/// position in the FASTA): an entry carrying a record name (`name_molecule_entries`) is matched
+/// by it, since the FASTA is by length and the components are not (review C37: dropping A short,
+/// record 3, must not drop B, the third entry in component order); an entry without a name
+/// (older reports) by its flat position.
 /// Note: `circular` in `linearization.json` stays aligned with `assembly.gfa` links so `assemble unify`
-/// does not look for missing primary-graph edges; length and flat indexing remain 1:1 with `molecules.fasta`.
+/// does not look for missing primary-graph edges.
 fn sync_linearization_with_closed_molecules(
     linear: &mut Value,
-    updates: &[(usize, usize, usize)],
-    drop_flat_indices: &[usize],
+    updates: &[(usize, String, usize, usize)],
+    drops: &[(usize, String)],
 ) {
-    let drop_set: FxHashSet<usize> = drop_flat_indices.iter().copied().collect();
-    let update_map: rustc_hash::FxHashMap<usize, (usize, usize)> = updates
-        .iter()
-        .map(|&(idx, len, k_used)| (idx, (len, k_used)))
-        .collect();
+    let is = |m: &Value, flat: usize, idx: usize, name: &str| match m["name"].as_str() {
+        Some(n) => n == name,
+        None => flat == idx,
+    };
+    let sync = |mols: &mut Vec<Value>, flat: &mut usize| {
+        let mut kept = Vec::with_capacity(mols.len());
+        for mut m in mols.drain(..) {
+            let cur = *flat;
+            *flat += 1;
+            if drops.iter().any(|(i, n)| is(&m, cur, *i, n)) {
+                continue;
+            }
+            if let Some((_, _, new_len, k_used)) = updates.iter().find(|(i, n, _, _)| is(&m, cur, *i, n)) {
+                m["length"] = json!(new_len);
+                m["local_closed_circular"] = json!(true);
+                m["local_k"] = json!(k_used);
+            }
+            kept.push(m);
+        }
+        *mols = kept;
+    };
     let mut flat_idx = 0usize;
     let mut total_kept = 0usize;
     if let Some(comps) = linear.get_mut("components").and_then(|v| v.as_array_mut()) {
@@ -3345,23 +3365,9 @@ fn sync_linearization_with_closed_molecules(
                 .and_then(|b| b.get_mut("molecules"))
                 .and_then(|m| m.as_array_mut())
             {
-                let mut kept = Vec::with_capacity(mols.len());
-                for mut m in mols.drain(..) {
-                    let cur_idx = flat_idx;
-                    flat_idx += 1;
-                    if drop_set.contains(&cur_idx) {
-                        continue;
-                    }
-                    if let Some(&(new_len, k_used)) = update_map.get(&cur_idx) {
-                        m["length"] = json!(new_len);
-                        m["local_closed_circular"] = json!(true);
-                        m["local_k"] = json!(k_used);
-                    }
-                    kept.push(m);
-                }
-                comp_count = Some(kept.len());
-                total_kept += kept.len();
-                *mols = kept;
+                sync(mols, &mut flat_idx);
+                comp_count = Some(mols.len());
+                total_kept += mols.len();
             }
             if let Some(n) = comp_count {
                 c["molecules"] = json!(n);
@@ -3373,22 +3379,7 @@ fn sync_linearization_with_closed_molecules(
         .and_then(|b| b.get_mut("molecules"))
         .and_then(|m| m.as_array_mut())
     {
-        let mut flat_b = 0usize;
-        let mut kept_b = Vec::with_capacity(best_mols.len());
-        for mut m in best_mols.drain(..) {
-            let cur_idx = flat_b;
-            flat_b += 1;
-            if drop_set.contains(&cur_idx) {
-                continue;
-            }
-            if let Some(&(new_len, k_used)) = update_map.get(&cur_idx) {
-                m["length"] = json!(new_len);
-                m["local_closed_circular"] = json!(true);
-                m["local_k"] = json!(k_used);
-            }
-            kept_b.push(m);
-        }
-        *best_mols = kept_b;
+        sync(best_mols, &mut 0);
     }
     if linear.get("molecules").and_then(|v| v.as_u64()).is_some() && flat_idx > 0 {
         linear["molecules"] = json!(total_kept);
@@ -3482,8 +3473,9 @@ fn close_remaining_open_mt_components(
         .enumerate()
         .map(|(i, (h, s))| (i, h, s))
         .collect();
-    let mut lin_updates: Vec<(usize, usize, usize)> = Vec::new();
-    let mut lin_drops: Vec<usize> = Vec::new();
+    // (flat position, record name, ...): linearization.json is synced by name (review C37)
+    let mut lin_updates: Vec<(usize, String, usize, usize)> = Vec::new();
+    let mut lin_drops: Vec<(usize, String)> = Vec::new();
 
     for (idx, comp) in open_comps.iter().enumerate() {
         let cdir = work.join(format!("comp_{idx}_{}", comp.comp_id));
@@ -3574,14 +3566,15 @@ fn close_remaining_open_mt_components(
                         }
                     }
                     if mtot > 0 && (mhit as f64 / mtot as f64) >= 0.80 {
+                        let record = mh.split_whitespace().next().unwrap_or_default().to_string();
                         if replaced == 0 {
                             let name_tok = mh.split_whitespace().next().unwrap_or("linear.closed").to_string();
                             *mh = format!("{name_tok} circular=true length={} local_k={k_used}", seq.len());
                             *ms = seq.clone();
-                            lin_updates.push((*orig_idx, seq.len(), *k_used));
+                            lin_updates.push((*orig_idx, record, seq.len(), *k_used));
                             replaced += 1;
                         } else {
-                            lin_drops.push(*orig_idx);
+                            lin_drops.push((*orig_idx, record));
                             drop_pos.push(pos);
                         }
                     }
@@ -6353,12 +6346,39 @@ mod tests {
                 }
             ]
         });
-        sync_linearization_with_closed_molecules(&mut lin, &[(0, 1600, 501)], &[1]);
+        sync_linearization_with_closed_molecules(&mut lin, &[(0, String::new(), 1600, 501)], &[(1, String::new())]);
         assert_eq!(lin["molecules"], json!(2));
         assert_eq!(lin["components"][0]["molecules"], json!(1));
         assert_eq!(lin["components"][0]["best"]["molecules"].as_array().unwrap().len(), 1);
         assert_eq!(lin["components"][0]["best"]["molecules"][0]["length"], json!(1600));
         assert_eq!(lin["components"][0]["best"]["molecules"][0]["circular"], json!(false));
         assert_eq!(lin["components"][0]["best"]["molecules"][0]["local_k"], json!(501));
+    }
+
+    /// Review C37: A long (linear.1) and A short (linear.3) in one component, B (linear.2) in
+    /// another; the FASTA is A long, B, A short. Closing A long and dropping A short (FASTA
+    /// position 2) leaves B, the third entry in component order.
+    #[test]
+    fn local_closure_drops_the_record_it_names() {
+        let mut lin = json!({
+            "molecules": 3,
+            "components": [
+                {"molecules": 2, "best": {"molecules": [
+                    {"path": "u1+", "length": 1000, "circular": false, "name": "linear.1"},
+                    {"path": "u3+", "length": 100, "circular": false, "name": "linear.3"}]}},
+                {"molecules": 1, "best": {"molecules": [
+                    {"path": "u2+", "length": 800, "circular": true, "name": "linear.2"}]}}
+            ]
+        });
+        sync_linearization_with_closed_molecules(&mut lin, &[(0, "linear.1".into(), 1050, 301)], &[(2, "linear.3".into())]);
+        assert_eq!(lin["molecules"], json!(2));
+        let names = |c: usize| -> Vec<String> { lin["components"][c]["best"]["molecules"].as_array().unwrap()
+            .iter().map(|m| m["name"].as_str().unwrap().to_string()).collect() };
+        assert_eq!(names(0), vec!["linear.1"]);
+        assert_eq!(names(1), vec!["linear.2"]);
+        assert_eq!(lin["components"][0]["best"]["molecules"][0]["length"], json!(1050));
+        assert_eq!(lin["components"][1]["best"]["molecules"][0]["length"], json!(800));
+        assert_eq!(lin["components"][0]["molecules"], json!(1));
+        assert_eq!(lin["components"][1]["molecules"], json!(1));
     }
 }

@@ -665,7 +665,17 @@ pub fn run(
                 Some(comps) => {
                     let mut offset = 0;
                     let mut next_alternative_hap = 1;
+                    // a best molecule's number is its record's in molecules.fasta (`linear`,
+                    // `linear.N`), as chromosomes.json and the labels number it (review C37);
+                    // an entry without a name (older reports) keeps the components' order
+                    let n_best: usize = comps.iter()
+                        .map(|c| c["best"]["molecules"].as_array().map_or(0, Vec::len)).sum();
                     for c in comps.iter().filter(|c| c["best"].is_object()) {
+                        let numbers: Vec<usize> = c["best"]["molecules"].as_array().into_iter().flatten().enumerate()
+                            .map(|(j, m)| m["name"].as_str()
+                                .and_then(|x| crate::chromosomes::record_number(x, n_best))
+                                .map_or(offset + j, |x| x - 1))
+                            .collect();
                         let mut covers = vec![&c["best"]];
                         let key=|v:&Value| {
                             let mut paths:Vec<_>=v["molecules"].as_array().into_iter().flatten()
@@ -698,7 +708,9 @@ pub fn run(
                                 .flatten()
                                 .enumerate()
                             {
-                                chosen.push((assigned_hap, offset + j, m, hap>0 || c["decisive"]!=Value::Bool(true)));
+                                // an alternative cover's j-th molecule stands for the best's j-th
+                                let number = numbers.get(j).copied().unwrap_or(offset + j);
+                                chosen.push((assigned_hap, number, m, hap>0 || c["decisive"]!=Value::Bool(true)));
                             }
                         }
                         offset += c["best"]["molecules"].as_array().map_or(0, Vec::len);

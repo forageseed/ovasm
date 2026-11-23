@@ -293,6 +293,16 @@ fn seed_bp(seq: &[u8], seeds: &FxHashSet<u64>) -> usize {
 /// best covers, in the components' order. linearize names every entry after its record
 /// (`linear` when it is the only one, else `linear.N`, numbered by length, not by component);
 /// a report without names keeps the components' order, as before names were written.
+/// The molecule number a record name in molecules.fasta stands for, of `n` molecules: `linear`
+/// (the only one) is 1, `linear.N` is N. Shared by chromosomes.json, the FASTA and GFA labels
+/// and the PanSN path names `assemble unify` writes, so all of them number a molecule alike.
+pub(crate) fn record_number(name: &str, n: usize) -> Option<usize> {
+    match name {
+        "linear" if n == 1 => Some(1),
+        _ => name.strip_prefix("linear.").and_then(|x| x.parse::<usize>().ok()).filter(|&x| (1..=n).contains(&x)),
+    }
+}
+
 fn molecule_records(linearization: &Value) -> Vec<(usize, String)> {
     let entries: Vec<&Value> = linearization["components"]
         .as_array()
@@ -305,11 +315,7 @@ fn molecule_records(linearization: &Value) -> Vec<(usize, String)> {
         .iter()
         .enumerate()
         .map(|(k, m)| {
-            let named = match m["name"].as_str() {
-                Some("linear") if n == 1 => Some(1),
-                Some(s) => s.strip_prefix("linear.").and_then(|x| x.parse::<usize>().ok()).filter(|&x| (1..=n).contains(&x)),
-                None => None,
-            };
+            let named = m["name"].as_str().and_then(|s| record_number(s, n));
             match named {
                 Some(x) => (x, m["name"].as_str().unwrap_or_default().to_string()),
                 None => (k + 1, if n == 1 { "linear".to_string() } else { format!("linear.{}", k + 1) }),
@@ -1182,6 +1188,59 @@ mod tests {
         // without names, the components' order (older reports)
         let old = json!({"components": [{"best": {"molecules": [{"path": "a+"}, {"path": "c+"}]}}]});
         assert_eq!(molecule_records(&old), vec![(1, "linear.1".to_string()), (2, "linear.2".to_string())]);
+        fs::remove_dir_all(&d).ok();
+    }
+
+    /// Review C37: the GFA `assemble unify` writes from the same linearization (A long, A short
+    /// in one component, B in another; FASTA A long, B, A short) carries the labels the names
+    /// say: unify numbers its paths by the record names, so mt.2 is B and mt.3 is A short.
+    #[test]
+    fn unify_paths_carry_the_labels_of_their_records() {
+        let d = dir("unify-names");
+        let g = gfa(&d, &[("a", 1000, 100.0), ("b", 800, 100.0), ("c", 100, 100.0)]);
+        let mut text = fs::read_to_string(&g).unwrap();
+        text.push_str("L\ta\t+\ta\t+\t0M\nL\tb\t+\tb\t+\t0M\nL\tc\t+\tc\t+\t0M\n");
+        fs::write(&g, text).unwrap();
+        let ev = json!({
+            "links": [link("a+", "a+", 40), link("a+", "c+", 40), link("c+", "c+", 40), link("b+", "b+", 40)],
+            "repeats": [], "repeat_segments": []});
+        let lin = json!({"components": [
+            {"decisive": true, "best": {"molecules": [
+                {"path": "a+", "circular": true, "length": 1000, "name": "linear.1"},
+                {"path": "c+", "circular": true, "length": 100, "name": "linear.3"}]}},
+            {"decisive": true, "best": {"molecules": [{"path": "b+", "circular": true, "length": 800, "name": "linear.2"}]}}]});
+        fs::write(d.join("lin.json"), lin.to_string()).unwrap();
+        let out = d.join("organelle.gfa");
+        crate::unify::run(&g, None, Some(&d.join("lin.json")),
+            &crate::unify::UnifyParams { sample: "s", backend: "ovasm", organelle: "mitochondrion", molecule: "mt", max_alternatives: 0 },
+            &out, &d.join("unify.json")).unwrap();
+        let r = call(&g, &ev, &lin, None, None).unwrap();
+        annotate_gfa(&out, &r).unwrap();
+        let text = fs::read_to_string(&out).unwrap();
+        let seg_len: BTreeMap<&str, usize> = text.lines().filter(|l| l.starts_with("S\t"))
+            .map(|l| { let f: Vec<&str> = l.split('\t').collect(); (f[1], f[2].len()) }).collect();
+        // (path name, length spelled, CH:i: label) of every path
+        let paths: Vec<(String, usize, String)> = text.lines().filter(|l| l.starts_with("P\t")).map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let len = f[2].split(',').map(|x| seg_len[&x[..x.len() - 1]]).sum();
+            let ch = f.iter().find(|x| x.starts_with("CH:i:")).map_or(String::new(), |x| x.to_string());
+            (f[1].to_string(), len, ch)
+        }).collect();
+        let of = |len: usize| paths.iter().find(|p| p.1 == len).cloned().unwrap();
+        assert_eq!(of(1000), ("s#1#mt.1".to_string(), 1000, "CH:i:1".to_string()), "{paths:?}");
+        assert_eq!(of(800), ("s#1#mt.2".to_string(), 800, "CH:i:2".to_string()), "{paths:?}");
+        assert_eq!(of(100), ("s#1#mt.3".to_string(), 100, "CH:i:1".to_string()), "{paths:?}");
+        // without names (older reports) unify keeps the components' order, as molecule_records does
+        let old = json!({"components": [
+            {"decisive": true, "best": {"molecules": [{"path": "a+", "circular": true}, {"path": "c+", "circular": true}]}},
+            {"decisive": true, "best": {"molecules": [{"path": "b+", "circular": true}]}}]});
+        fs::write(d.join("old.json"), old.to_string()).unwrap();
+        let rep = crate::unify::run(&g, None, Some(&d.join("old.json")),
+            &crate::unify::UnifyParams { sample: "s", backend: "ovasm", organelle: "mitochondrion", molecule: "mt", max_alternatives: 0 },
+            &d.join("old.gfa"), &d.join("old-unify.json")).unwrap();
+        assert_eq!(rep.paths, vec!["s#1#mt.1", "s#1#mt.2", "s#1#mt.3"]);
+        let records: Vec<usize> = molecule_records(&old).into_iter().map(|r| r.0).collect();
+        assert_eq!(records, vec![1, 2, 3]);
         fs::remove_dir_all(&d).ok();
     }
 
