@@ -421,6 +421,11 @@ struct ChromosomesArgs {
     /// `WITHHOLD_READS` read lengths.
     #[arg(long = "withhold-under")]
     withhold_under: Option<usize>,
+    /// Do not deliver apart a circle that shares its component with a longer molecule and is
+    /// shorter than this many bp or has fewer than 3 reads across its closing junction
+    /// (`chromosomes::withhold_subcircles`); runs pass one median read length.
+    #[arg(long = "min-subcircle")]
+    min_subcircle: Option<usize>,
     #[arg(long = "out-json")]
     out_json: PathBuf,
 }
@@ -458,6 +463,9 @@ fn chromosomes(args: ChromosomesArgs) -> Result<()> {
     )?;
     if let Some(bp) = args.withhold_under {
         chromosomes::withhold(&mut report, bp);
+    }
+    if let Some(bp) = args.min_subcircle {
+        chromosomes::withhold_subcircles(&mut report, &read(&args.evidence)?, &read(&args.linearization)?, bp);
     }
     if let Some(p) = args.molecules.as_ref().filter(|p| p.exists()) {
         chromosomes::annotate_fasta(p, &report)?;

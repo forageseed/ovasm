@@ -4080,10 +4080,13 @@ fn assemble_organelle(
     log("calling chromosomes and conformations");
     // a short-read run does not deliver free fragments without seed sequence
     // (`chromosomes::WITHHOLD_READS` read lengths)
-    let withhold = (cfg.read_type == ReadType::Sr)
-        .then(|| median_read_length(&reads_used))
-        .flatten()
+    let median_read = median_read_length(&reads_used);
+    let withhold = median_read
+        .filter(|_| cfg.read_type == ReadType::Sr)
         .map(|l| PathBuf::from((l * crate::chromosomes::WITHHOLD_READS).to_string()));
+    // a circle beside a longer molecule of its component is delivered apart only from one
+    // median read up, with reads across its closing junction (`chromosomes::SUBCIRCLE_RULE`)
+    let min_subcircle = median_read.map(|l| PathBuf::from(l.to_string()));
     Argv::new("solve chromosomes")
         .opt("--gfa", &graph)
         .opt("--evidence", dir.join("evidence.json"))
@@ -4092,6 +4095,7 @@ fn assemble_organelle(
         .opt("--organelle-gfa", dir.join("organelle.gfa"))
         .each("--seeds", cfg.seeds.get(organelle).map_or(&[][..], Vec::as_slice))
         .each("--withhold-under", withhold.as_slice())
+        .each("--min-subcircle", min_subcircle.as_slice())
         .opt("--out-json", dir.join("chromosomes.json"))
         .run()?;
     let chromosomes = read_json(&dir.join("chromosomes.json"))?;
