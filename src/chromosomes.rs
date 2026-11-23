@@ -70,10 +70,10 @@ pub const WITHHOLD_READS: usize = 3;
 /// Reads a subcircle's closing junction must hold to be delivered apart (`withhold_subcircles`).
 pub const SUBCIRCLE_MIN_CLOSING_READS: u64 = 3;
 /// What `withhold_subcircles` rests on, written to chromosomes.json (`subcircle_rule`).
-pub const SUBCIRCLE_RULE: &str = "a circle sharing its component with a longer molecule is delivered apart only when it is \
-at least one median read long and at least 3 reads cross its closing junction; otherwise its segments stay on the longer \
-molecule's path and the circle moves to molecules.withheld.fasta (ZM4 short reads: circles of 21, 36 and 57 bp of a \
-150 bp library, each a short segment beside one the plastid's path already walks)";
+pub const SUBCIRCLE_RULE: &str = "a circle sharing its component with a longer molecule, every segment of which the \
+longer molecule's path also walks, is delivered apart only when it is at least one median read long and at least 3 reads \
+cross its closing junction; otherwise it moves to molecules.withheld.fasta, its sequence still in the longer molecule. \
+A circle with a segment the longer molecule does not walk is always delivered: withholding it would drop that sequence";
 /// What `withhold` rests on, written to chromosomes.json (`withhold_rule`).
 pub const WITHHOLD_RULE: &str = "a free component without seed sequence (under 300 bp), with no circle and no segment of 3 median read lengths is not delivered; the length bound is empirical, from two samples: ZM4 (nuclear pieces up to 402 bp brought in by read pairs) and JN-L (unplaced pieces of the mitochondrion's own repeats of 532-698 bp, kept)";
 
@@ -678,10 +678,12 @@ pub fn withhold(report: &mut ChromosomeReport, max_bp: usize) {
 }
 
 /// Subcircles not delivered apart (`SUBCIRCLE_RULE`): in a component holding more than one
-/// molecule, a circle other than the longest molecule is withheld when it is shorter than
-/// `min_bp` (one median read: the reads cannot tell a circle that short from a tandem copy on
-/// the longer molecule) or fewer than `SUBCIRCLE_MIN_CLOSING_READS` reads cross the link that
-/// closes it. Its segments stay in the graph and on the longer molecule's path (`segments` is
+/// molecule, a circle other than the longest molecule, every segment of which the longest
+/// molecule's path also walks, is withheld when it is shorter than `min_bp` (one median read:
+/// the reads cannot tell a circle that short from a tandem copy on the longer molecule) or fewer
+/// than `SUBCIRCLE_MIN_CLOSING_READS` reads cross the link that closes it. A circle with a segment
+/// the longest molecule does not walk is delivered whatever its length: withholding it would take
+/// that segment's sequence out of molecules.fasta. Its segments stay in the graph (`segments` is
 /// empty, so `drop_withheld_gfa` and `write_withheld_segments` leave them); only the molecule
 /// moves to molecules.withheld.fasta (`split_withheld`, by name). A circle alone in its
 /// component (a minicircle) is never touched.
@@ -711,13 +713,24 @@ pub fn withhold_subcircles(report: &mut ChromosomeReport, evidence: &Value, line
         }
         let longest = c.conformations.iter().map(|m| m.length).max().unwrap_or(0);
         let main = c.conformations.iter().position(|m| m.length == longest).unwrap_or(0);
+        let on_main: BTreeSet<&str> = paths
+            .get(c.conformations[main].molecule.wrapping_sub(1))
+            .into_iter()
+            .flatten()
+            .map(|s| s.0.as_str())
+            .collect();
         for (j, m) in c.conformations.iter().enumerate() {
             if j == main || !m.circular || already.contains(&m.molecule) {
                 continue;
             }
-            let closing = paths
-                .get(m.molecule - 1)
-                .and_then(|p| Some((p.last()?.clone(), p.first()?.clone())))
+            // a segment only this circle walks would leave molecules.fasta with it
+            let Some(path) = paths.get(m.molecule.wrapping_sub(1)) else {
+                continue;
+            };
+            if path.is_empty() || !path.iter().all(|s| on_main.contains(s.0.as_str())) {
+                continue;
+            }
+            let closing = Some((path[path.len() - 1].clone(), path[0].clone()))
                 .and_then(|k| link_reads.get(&k).copied())
                 .unwrap_or(0);
             let reason = if m.length < min_bp {
@@ -748,9 +761,9 @@ pub fn withhold_subcircles(report: &mut ChromosomeReport, evidence: &Value, line
         return;
     }
     report.reasons.push(format!(
-        "{} subcircle(s) of {} bp in all not delivered apart: shorter than one median read ({min_bp} bp) or fewer \
-         than {SUBCIRCLE_MIN_CLOSING_READS} reads across the closing junction; their segments stay on the longer \
-         molecule's path (molecules.withheld.fasta)",
+        "{} subcircle(s) of {} bp in all not delivered apart: every segment on the longer molecule's path, and \
+         shorter than one median read ({min_bp} bp) or fewer than {SUBCIRCLE_MIN_CLOSING_READS} reads across the \
+         closing junction (molecules.withheld.fasta)",
         found.len(),
         found.iter().map(|f| f.4.length).sum::<usize>()
     ));
@@ -1161,37 +1174,50 @@ mod tests {
     }
 
     #[test]
-    fn a_subcircle_shorter_than_a_read_stays_on_the_longer_path_and_a_minicircle_is_kept() {
+    fn a_subcircle_on_the_longer_path_and_shorter_than_a_read_is_withheld_and_one_with_its_own_sequence_is_not() {
         let d = dir("subcircle");
         let g = gfa(&d, &[("a", 3000, 130.0), ("r", 60, 130.0), ("x", 40, 130.0), ("y", 100, 125.0)]);
         let ev = |closing: u64| json!({"links": [link("a+", "r+", 50), link("r+", "a+", 50), link("r+", "x+", 20),
             link("x+", "r+", closing), link("y+", "y+", 30)], "repeats": [], "repeat_segments": []});
-        let lin = json!({"components": [
+        // the longer molecule walks r and x (a tandem copy of the r-x unit); y is a free minicircle
+        let walks_x = json!({"components": [
+            {"best": {"molecules": [{"path": "a+ r+ x+ r+", "circular": true, "length": 3100},
+                                    {"path": "r+ x+", "circular": true, "length": 40}]}},
+            {"best": {"molecules": [{"path": "y+", "circular": true, "length": 100}]}}]});
+        // the longer molecule does not walk x: x is only on the circle
+        let skips_x = json!({"components": [
             {"best": {"molecules": [{"path": "a+ r+", "circular": true, "length": 3060},
                                     {"path": "r+ x+", "circular": true, "length": 40}]}},
             {"best": {"molecules": [{"path": "y+", "circular": true, "length": 100}]}}]});
-        // shorter than one median read (150 bp): withheld, its segments kept; the free 100 bp circle stays
-        let mut r = call(&g, &ev(20), &lin, None, None).unwrap();
-        withhold_subcircles(&mut r, &ev(20), &lin, 150);
+        // on the longer path, shorter than one median read (150 bp): withheld; the free 100 bp circle stays
+        let mut r = call(&g, &ev(20), &walks_x, None, None).unwrap();
+        withhold_subcircles(&mut r, &ev(20), &walks_x, 150);
         assert_eq!(r.withheld.iter().map(|w| (w.molecule, w.reason)).collect::<Vec<_>>(),
             vec![(2, "subcircle_shorter_than_a_read")]);
         assert!(r.withheld[0].segments.is_empty());
-        // as long as a read and closed by 20 reads: delivered
-        let mut r = call(&g, &ev(20), &lin, None, None).unwrap();
-        withhold_subcircles(&mut r, &ev(20), &lin, 30);
+        // x only on the circle: delivered however short, or x would leave molecules.fasta
+        let mut r = call(&g, &ev(20), &skips_x, None, None).unwrap();
+        withhold_subcircles(&mut r, &ev(20), &skips_x, 150);
         assert!(r.withheld.is_empty());
-        // as long as a read but closed by 2 reads only: withheld
-        let mut r = call(&g, &ev(2), &lin, None, None).unwrap();
-        withhold_subcircles(&mut r, &ev(2), &lin, 30);
+        let mut r = call(&g, &ev(2), &skips_x, None, None).unwrap();
+        withhold_subcircles(&mut r, &ev(2), &skips_x, 30);
+        assert!(r.withheld.is_empty());
+        // on the longer path, as long as a read and closed by 20 reads: delivered
+        let mut r = call(&g, &ev(20), &walks_x, None, None).unwrap();
+        withhold_subcircles(&mut r, &ev(20), &walks_x, 30);
+        assert!(r.withheld.is_empty());
+        // on the longer path, as long as a read but closed by 2 reads only: withheld
+        let mut r = call(&g, &ev(2), &walks_x, None, None).unwrap();
+        withhold_subcircles(&mut r, &ev(2), &walks_x, 30);
         assert_eq!(r.withheld.iter().map(|w| (w.molecule, w.reason)).collect::<Vec<_>>(),
             vec![(2, "subcircle_closing_junction_unsupported")]);
         // the molecule leaves molecules.fasta by its name though its segments are kept
-        let mut r = call(&g, &ev(20), &lin, None, None).unwrap();
-        withhold_subcircles(&mut r, &ev(20), &lin, 150);
+        let mut r = call(&g, &ev(20), &walks_x, None, None).unwrap();
+        withhold_subcircles(&mut r, &ev(20), &walks_x, 150);
         let fa = d.join("molecules.fasta");
-        fs::write(&fa, ">linear.1 circular=true path=a+,r+\nAC\n>linear.2 circular=true path=r+,x+\nGT\n>linear.3 circular=true path=y+\nTT\n").unwrap();
+        fs::write(&fa, ">linear.1 circular=true path=a+,r+,x+,r+\nAC\n>linear.2 circular=true path=r+,x+\nGT\n>linear.3 circular=true path=y+\nTT\n").unwrap();
         split_withheld(&fa, &d.join("molecules.withheld.fasta"), &r).unwrap();
-        assert_eq!(fs::read_to_string(&fa).unwrap(), ">linear.1 circular=true path=a+,r+\nAC\n>linear.3 circular=true path=y+\nTT\n");
+        assert_eq!(fs::read_to_string(&fa).unwrap(), ">linear.1 circular=true path=a+,r+,x+,r+\nAC\n>linear.3 circular=true path=y+\nTT\n");
         assert_eq!(fs::read_to_string(d.join("molecules.withheld.fasta")).unwrap(), ">linear.2 circular=true path=r+,x+\nGT\n");
         fs::remove_dir_all(&d).ok();
     }

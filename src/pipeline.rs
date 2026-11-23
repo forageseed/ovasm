@@ -659,16 +659,44 @@ struct GraphAttempts<'a> {
 }
 
 /// The median length of the first reads of `reads` (up to 100,000 of the first file).
+/// Reads taken from the start of every read file for `median_read_length`.
+const MEDIAN_SAMPLE_PER_FILE: usize = 50_000;
+
+/// Median length of the reads in `reads`, from the first `MEDIAN_SAMPLE_PER_FILE` records of every
+/// file: the same reads whatever order the files come in (it was the first file's alone, so a
+/// run's subcircle and fragment bounds followed the order of `--reads`). A file that cannot be
+/// read adds nothing; `None` when no file gives a read.
 fn median_read_length(reads: &[PathBuf]) -> Option<usize> {
-    let mut lens = Vec::new();
-    crate::recruit::for_each_rec(reads.first()?, |r| {
-        if lens.len() < 100_000 {
-            lens.push(r.seq.len());
-        }
-    })
-    .ok()?;
+    let mut lens: Vec<usize> = reads.iter().flat_map(|p| first_read_lengths(p, MEDIAN_SAMPLE_PER_FILE)).collect();
     lens.sort_unstable();
     lens.get(lens.len() / 2).copied()
+}
+
+/// The lengths of the first `n` reads of `path`, stopping there (FASTA/FASTQ, gzipped or not; BAM
+/// through `recruit::for_each_rec`, which reads the whole file).
+fn first_read_lengths(path: &Path, n: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    if crate::methylation::is_bam_path(path) {
+        let _ = crate::recruit::for_each_rec(path, |r| {
+            if out.len() < n {
+                out.push(r.seq.len());
+            }
+        });
+        return out;
+    }
+    if fs::metadata(path).map_or(true, |m| m.len() == 0) {
+        return out;
+    }
+    let Ok(mut parser) = needletail::parse_fastx_file(path) else {
+        return out;
+    };
+    while out.len() < n {
+        match parser.next() {
+            Some(Ok(r)) => out.push(r.seq().len()),
+            _ => break,
+        }
+    }
+    out
 }
 
 fn molecules_of(linearization: &Value) -> Vec<&Value> {
@@ -3558,6 +3586,75 @@ const SHALLOW_GATE_FOLD: f64 = 1.5;
 /// Where the first attempt waits while `shallow_gate_retry` runs.
 const FIRST_GATE_DIR: &str = "first_gate";
 
+/// What a run writes at the top of `--out`, by name: all `shallow_gate_retry` moves aside, puts
+/// back or deletes. Anything else there (the user's files, earlier results under other names,
+/// `protein-seeds/`, which the recruitment reads and which is made before it) is never touched.
+const RUN_PRODUCTS: &[&str] = &[
+    "mitochondrion",
+    "plastid",
+    "recruit",
+    "seeds",
+    "source_candidates",
+    "replicates",
+    "discover",
+    "reference",
+    "summary.json",
+    "numt_candidates.fastq",
+    "assembly.json",
+    "assembly.gfa",
+    "assembly.filtered.gfa",
+    "components.json",
+    "organelle.gfa",
+    "normalized.gfa",
+    "mitochondrion.gfa",
+    "plastid.gfa",
+    "path-names.tsv",
+    "reconstruction.json",
+    "reference.json",
+];
+
+/// The `RUN_PRODUCTS` present in `dir`.
+fn run_products(dir: &Path) -> Vec<&'static str> {
+    RUN_PRODUCTS.iter().copied().filter(|n| fs::symlink_metadata(dir.join(n)).is_ok()).collect()
+}
+
+/// Move the entries `names` of `from` that exist into `to`.
+fn move_products(from: &Path, to: &Path, names: &[&str]) -> Result<()> {
+    for n in names {
+        let p = from.join(n);
+        if fs::symlink_metadata(&p).is_ok() {
+            fs::rename(&p, to.join(n))?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete the entries `names` of `dir` that exist, and nothing else.
+fn remove_products(dir: &Path, names: &[&str]) -> Result<()> {
+    for n in names {
+        let p = dir.join(n);
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() => fs::remove_dir_all(&p)?,
+            Ok(_) => fs::remove_file(&p)?,
+            Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether the lower-gate attempt `second` replaces `first` (`shallow_gate_retry`): not when it
+/// failed (`status` failed_*), not when its molecules add up to fewer bases than the first's (a
+/// small circle closed at the lower gate does not replace a longer linear molecule), and then
+/// only when it leaves fewer linear molecules.
+fn prefer_retry(first: &Value, second: &Value) -> bool {
+    let failed = |v: &Value| v["status"].as_str().is_some_and(|s| s.starts_with("failed"));
+    let bases = |v: &Value| -> u64 { v["lengths"].as_array().into_iter().flatten().filter_map(Value::as_u64).sum() };
+    let (Some(open), Some(left)) = (linear_molecules(first), linear_molecules(second)) else {
+        return false;
+    };
+    !failed(second) && bases(second) >= bases(first) && left < open
+}
+
 fn linear_molecules(report: &Value) -> Option<usize> {
     let c = report["circular"].as_array()?;
     if c.is_empty() {
@@ -3577,8 +3674,9 @@ fn linear_molecules(report: &Value) -> Option<usize> {
 /// Nothing changes when the first assembly closes (no retry runs), when a fold was given
 /// (`--extend-gate-fold`), or for both organelles at once (the plastid's reads stand in the
 /// nucleus' depth range only as its insertions there, and a run of both keeps the default gate).
-/// The first attempt is moved aside while the second runs in the same directory, and moved back
-/// when it stays, so every report's paths name the files of the attempt kept.
+/// The first attempt's files (`RUN_PRODUCTS`, nothing else in `--out`) are moved aside while the
+/// second runs in the same directory, and moved back when it stays, so every report's paths name
+/// the files of the attempt kept; which attempt stays is `prefer_retry`.
 fn shallow_gate_retry(
     cfg: &RunConfig,
     organelle: &'static str,
@@ -3605,16 +3703,11 @@ fn shallow_gate_retry(
     if aside.exists() {
         fs::remove_dir_all(&aside)?;
     }
-    // the seeds the recruitment reads (`protein-seeds/`, made before it) stay where they are
-    let stays = |e: &Path| e == aside.as_path() || e.file_name().is_some_and(|n| n == "protein-seeds");
-    let entries: Vec<PathBuf> = fs::read_dir(&cfg.out)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|e| !stays(e))
-        .collect();
+    // only the run's own products move (`RUN_PRODUCTS`); the user's files and `protein-seeds/`
+    // (made before the recruitment, which reads it) stay where they are
+    let first_products = run_products(&cfg.out);
     fs::create_dir_all(&aside)?;
-    for e in &entries {
-        fs::rename(e, aside.join(e.file_name().expect("a directory entry has a name")))?;
-    }
+    move_products(&cfg.out, &aside, &first_products)?;
     log(&format!(
         "{organelle}: {open} linear molecule(s) at the default gate: recruiting again at {SHALLOW_GATE_FOLD}x the nuclear peak"
     ));
@@ -3627,7 +3720,7 @@ fn shallow_gate_retry(
         assemble_organelle(&lower, organelle, &r, &lower.out, files2, sr_min_graph_bases, experimental_deep_bubble_fraction, &[], gate2.as_deref())
     });
     let kept = match &second {
-        Ok(s) => linear_molecules(s).is_some_and(|n| n < open),
+        Ok(s) => prefer_retry(first, s),
         Err(_) => false,
     };
     log(&format!(
@@ -3639,24 +3732,16 @@ fn shallow_gate_retry(
         if kept { "kept" } else { "the first attempt stays" }
     ));
     if kept {
-        fs::remove_dir_all(&aside)?;
+        remove_products(&aside, &first_products)?;
+        fs::remove_dir(&aside)?;
         let mut s = second?;
         s["shallow_gate_retry"] = json!({"fold": SHALLOW_GATE_FOLD, "first_linear_molecules": open, "kept": true});
         write_json(&cfg.out.join("summary.json"), &s)?;
         return Ok(Some(s));
     }
-    for e in fs::read_dir(&cfg.out)?.filter_map(|e| e.ok().map(|e| e.path())) {
-        if !stays(&e) {
-            if e.is_dir() {
-                fs::remove_dir_all(&e)?;
-            } else {
-                fs::remove_file(&e)?;
-            }
-        }
-    }
-    for e in fs::read_dir(&aside)?.filter_map(|e| e.ok().map(|e| e.path())) {
-        fs::rename(&e, cfg.out.join(e.file_name().expect("a directory entry has a name")))?;
-    }
+    // the second attempt's products go, the first's come back; nothing else is touched
+    remove_products(&cfg.out, &run_products(&cfg.out))?;
+    move_products(&aside, &cfg.out, &first_products)?;
     fs::remove_dir(&aside)?;
     Ok(None)
 }
@@ -4674,6 +4759,98 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
 
 #[cfg(test)]
 mod tests {
+    /// The retry's bookkeeping moves, puts back and deletes only the run's own products
+    /// (`RUN_PRODUCTS`): a user's file, an earlier result under another name and `protein-seeds/`
+    /// are never moved or deleted, whichever attempt stays.
+    #[test]
+    fn the_shallow_retry_moves_and_deletes_only_the_runs_own_products() {
+        use super::{move_products, remove_products, run_products};
+        use std::fs;
+        let out = std::env::temp_dir().join(format!("ovasm-retry-products-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out);
+        for d in ["mitochondrion", "recruit", "protein-seeds", "my_old_results"] {
+            fs::create_dir_all(out.join(d)).unwrap();
+            fs::write(out.join(d).join("f.txt"), d).unwrap();
+        }
+        fs::write(out.join("summary.json"), "{}").unwrap();
+        fs::write(out.join("notes.txt"), "mine").unwrap();
+        let aside = out.join(super::FIRST_GATE_DIR);
+        let first = run_products(&out);
+        assert_eq!(first, vec!["mitochondrion", "recruit", "summary.json"]);
+        fs::create_dir_all(&aside).unwrap();
+        move_products(&out, &aside, &first).unwrap();
+        for kept in ["protein-seeds", "my_old_results", "notes.txt"] {
+            assert!(out.join(kept).exists(), "{kept} moved");
+        }
+        // the second attempt writes its own products; it does not stay
+        fs::create_dir_all(out.join("mitochondrion")).unwrap();
+        fs::write(out.join("summary.json"), "{\"second\": true}").unwrap();
+        remove_products(&out, &run_products(&out)).unwrap();
+        move_products(&aside, &out, &first).unwrap();
+        fs::remove_dir(&aside).unwrap();
+        assert_eq!(fs::read_to_string(out.join("summary.json")).unwrap(), "{}");
+        assert_eq!(fs::read_to_string(out.join("mitochondrion/f.txt")).unwrap(), "mitochondrion");
+        assert_eq!(fs::read_to_string(out.join("notes.txt")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(out.join("my_old_results/f.txt")).unwrap(), "my_old_results");
+        assert!(out.join("protein-seeds/f.txt").exists());
+        // when the second stays, the first's products go from the aside folder and nothing else
+        fs::create_dir_all(&aside).unwrap();
+        move_products(&out, &aside, &first).unwrap();
+        remove_products(&aside, &first).unwrap();
+        fs::remove_dir(&aside).unwrap();
+        assert!(out.join("notes.txt").exists() && out.join("my_old_results/f.txt").exists());
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    /// The lower-gate attempt stays only when it did not fail, its molecules add up to at least
+    /// the first's bases, and it leaves fewer linear molecules.
+    #[test]
+    fn the_shallow_retry_keeps_neither_a_failed_nor_a_shrunk_second_attempt() {
+        use super::prefer_retry;
+        use serde_json::json;
+        let first = json!({"status": "complete", "lengths": [134194], "circular": [false]});
+        let closed = json!({"status": "complete", "lengths": [156349], "circular": [true]});
+        assert!(prefer_retry(&first, &closed));
+        // a small circle in place of the longer linear molecule
+        let small = json!({"status": "complete", "lengths": [21000], "circular": [true]});
+        assert!(!prefer_retry(&first, &small));
+        // failed, however it looks
+        let failed = json!({"status": "failed_untrustworthy", "lengths": [156349], "circular": [true]});
+        assert!(!prefer_retry(&first, &failed));
+        // as many linear molecules as before
+        let same = json!({"status": "complete", "lengths": [140000], "circular": [false]});
+        assert!(!prefer_retry(&first, &same));
+        // no molecules at all
+        let none = json!({"status": "complete", "lengths": [], "circular": []});
+        assert!(!prefer_retry(&first, &none));
+    }
+
+    /// The median read length takes reads from every file, so the order of the files does not
+    /// change it (it was the first file's alone).
+    #[test]
+    fn the_median_read_length_does_not_follow_the_order_of_the_files() {
+        use super::median_read_length;
+        use std::fs;
+        let d = std::env::temp_dir().join(format!("ovasm-median-len-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let fq = |name: &str, len: usize, n: usize| {
+            let p = d.join(name);
+            let rec = format!("@r\n{}\n+\n{}\n", "A".repeat(len), "I".repeat(len));
+            fs::write(&p, rec.repeat(n)).unwrap();
+            p
+        };
+        let (short, long) = (fq("short.fq", 100, 3), fq("long.fq", 200, 5));
+        let empty = d.join("empty.fq");
+        fs::write(&empty, "").unwrap();
+        assert_eq!(median_read_length(&[short.clone(), long.clone()]), Some(200));
+        assert_eq!(median_read_length(&[long.clone(), short.clone()]), Some(200));
+        assert_eq!(median_read_length(&[empty.clone(), short.clone(), long.clone()]), Some(200));
+        assert_eq!(median_read_length(&[empty.clone()]), None);
+        assert_eq!(median_read_length(&[d.join("missing.fq")]), None);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     /// A merged rescue's `verified.fastq` stays readable for every later reader of `reads_used`
     /// and is deleted only when the guard goes (oat SAMEA111508737); other files stay.
     #[test]
