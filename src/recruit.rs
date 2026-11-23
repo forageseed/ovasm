@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use rustc_hash::{FxHashSet, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::Serialize;
 
 use crate::bait::BaitSet;
@@ -2676,7 +2676,7 @@ fn has_bracketed_mt_flanks(
     let Some((pt_start, pt_end)) = pt_span else {
         return false;
     };
-    let has_left = mt_blocks.iter().any(|&(s, _)| s + min_flank <= pt_start + k);
+    let has_left = mt_blocks.iter().any(|&(s, _)| s + min_flank <= pt_start);
     let has_right = mt_blocks.iter().any(|&(_, e)| e >= pt_end + min_flank);
     if has_left && has_right {
         return true;
@@ -2696,8 +2696,206 @@ fn has_bracketed_mt_flanks(
     }
     has_right
         && unbaited_blocks.iter().any(|&(s, e)| {
-            s + min_flank <= pt_start + k && e <= pt_start + k && is_mt_depth_unbaited(s, e)
+            s + min_flank <= pt_start && e <= pt_start + k && is_mt_depth_unbaited(s, e)
         })
+}
+
+/// Collect canonical k-mers straddling adjacent `(mt-exclusive >= numt_min_block, plastid)`
+/// transition boundaries on `seq`. Reads from the same real MTPT insertion share these exact
+/// junction k-mers, whereas random one-sided chimeras from distinct mt loci do not.
+fn mtpt_junction_kmers(
+    seq: &[u8],
+    bait: &BaitSet,
+    t: usize,
+    pt_mask: u8,
+    p: &ClassifyParams,
+) -> Vec<u64> {
+    let bit = 1u8 << t;
+    let k = bait.k;
+    let min_excl = if p.numt_min_block < usize::MAX {
+        p.numt_min_block
+    } else {
+        1
+    };
+    let mut mt_blocks: Vec<(usize, usize)> = Vec::new();
+    let mut pt_blocks: Vec<(usize, usize)> = Vec::new();
+    let mut mt_cur: Option<(usize, usize)> = None;
+    let mut pt_cur: Option<(usize, usize)> = None;
+    let flush_mt = |blocks: &mut Vec<(usize, usize)>, cur: &mut Option<(usize, usize)>| {
+        if let Some((s, e)) = cur.take() {
+            if e - s >= min_excl {
+                blocks.push((s, e));
+            }
+        }
+    };
+    let flush_pt = |blocks: &mut Vec<(usize, usize)>, cur: &mut Option<(usize, usize)>| {
+        if let Some((s, e)) = cur.take() {
+            if e - s >= BRACKETED_PT_MIN_SPAN {
+                blocks.push((s, e));
+            }
+        }
+    };
+    bait.scan_masks(seq, |pos, mask| {
+        let end = pos + k;
+        if mask == bit {
+            flush_pt(&mut pt_blocks, &mut pt_cur);
+            match &mut mt_cur {
+                Some((_, e)) if pos <= *e + p.block_gap => *e = end,
+                Some(_) => {
+                    flush_mt(&mut mt_blocks, &mut mt_cur);
+                    mt_cur = Some((pos, end));
+                }
+                None => mt_cur = Some((pos, end)),
+            }
+        } else if (mask & pt_mask) != 0 {
+            flush_mt(&mut mt_blocks, &mut mt_cur);
+            match &mut pt_cur {
+                Some((_, e)) if pos <= *e + p.block_gap => *e = end,
+                Some(_) => {
+                    flush_pt(&mut pt_blocks, &mut pt_cur);
+                    pt_cur = Some((pos, end));
+                }
+                None => pt_cur = Some((pos, end)),
+            }
+        }
+    });
+    flush_mt(&mut mt_blocks, &mut mt_cur);
+    flush_pt(&mut pt_blocks, &mut pt_cur);
+
+    let max_gap = 2 * p.block_gap + k;
+    let mut out = Vec::new();
+    let mut add_window = |lo: usize, hi: usize| {
+        if hi > lo {
+            let slice_end = (hi - 1 + k).min(seq.len());
+            if slice_end >= lo + k {
+                for (_, km) in CanonicalKmers::new(&seq[lo..slice_end], k) {
+                    out.push(km);
+                }
+            }
+        }
+    };
+    for &(ms, me) in &mt_blocks {
+        for &(ps, pe) in &pt_blocks {
+            if ms < ps && ps <= me + max_gap {
+                add_window(me.min(ps).saturating_sub(k - 1), ps);
+            } else if pe < me && ms <= pe + max_gap {
+                add_window(pe.saturating_sub(k - 1), pe.max(ms));
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Mask marking reads in `reads` that both carry an adjacent `(mt-exclusive, plastid)` transition
+/// and share at least one boundary-straddling junction k-mer with `>= min_count` reads in `reads`.
+fn concordant_mtpt_junction_mask(
+    bait: &BaitSet,
+    t: usize,
+    p: &ClassifyParams,
+    pt_mask: u8,
+    reads: &[&[u8]],
+    min_count: u32,
+) -> Vec<bool> {
+    let per_read: Vec<Vec<u64>> = reads
+        .par_iter()
+        .map(|s| mtpt_junction_kmers(s, bait, t, pt_mask, p))
+        .collect();
+    let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
+    for jks in &per_read {
+        for &km in jks {
+            *counts.entry(km).or_insert(0) += 1;
+        }
+    }
+    per_read
+        .into_iter()
+        .map(|jks| jks.into_iter().any(|km| counts.get(&km).copied().unwrap_or(0) >= min_count))
+        .collect()
+}
+
+fn concordant_mtpt_junction_reads<'a>(
+    bait: &BaitSet,
+    t: usize,
+    p: &ClassifyParams,
+    pt_mask: u8,
+    reads: &[&'a [u8]],
+    min_count: u32,
+) -> Vec<&'a [u8]> {
+    let keep = concordant_mtpt_junction_mask(bait, t, p, pt_mask, reads, min_count);
+    reads
+        .iter()
+        .copied()
+        .zip(keep)
+        .filter_map(|(s, k)| k.then_some(s))
+        .collect()
+}
+
+/// Whether `seq` is a clean trans-MTPT read (`mt | pt` covers >= `min_cover`, holds a
+/// `>= numt_min_block` `mt`-exclusive flank, passes distinctness, and has a junction boundary).
+fn is_clean_trans_mtpt_candidate(
+    seq: &[u8],
+    bait: &BaitSet,
+    t: usize,
+    pt_mask: u8,
+    p: &ClassifyParams,
+) -> bool {
+    if seq.is_empty() {
+        return false;
+    }
+    if p.min_distinct > 0.0 && distinct_share(seq, bait.k) < p.min_distinct {
+        return false;
+    }
+    let bit = 1u8 << t;
+    let combined_mask = bit | pt_mask;
+    let k = bait.k;
+    let min_excl = if p.numt_min_block < usize::MAX {
+        p.numt_min_block
+    } else {
+        1
+    };
+    let mut total = 0usize;
+    let mut hits = 0usize;
+    let mut comb_cur: Option<(usize, usize)> = None;
+    let mut comb_cover = 0usize;
+    let mut excl_cur: Option<(usize, usize)> = None;
+    let mut excl_longest = 0usize;
+    bait.scan_masks(seq, |pos, mask| {
+        total += 1;
+        let end = pos + k;
+        if (mask & combined_mask) != 0 {
+            hits += 1;
+            match &mut comb_cur {
+                Some((_, e)) if pos <= *e + p.block_gap => *e = end,
+                Some((s, e)) => {
+                    comb_cover += *e - *s;
+                    comb_cur = Some((pos, end));
+                }
+                None => comb_cur = Some((pos, end)),
+            }
+        }
+        if mask == bit {
+            match &mut excl_cur {
+                Some((_, e)) if pos <= *e + p.block_gap => *e = end,
+                Some((s, e)) => {
+                    excl_longest = excl_longest.max(*e - *s);
+                    excl_cur = Some((pos, end));
+                }
+                None => excl_cur = Some((pos, end)),
+            }
+        }
+    });
+    if let Some((s, e)) = comb_cur {
+        comb_cover += e - s;
+    }
+    if let Some((s, e)) = excl_cur {
+        excl_longest = excl_longest.max(e - s);
+    }
+    total > 0
+        && excl_longest >= min_excl
+        && (comb_cover as f64 / seq.len() as f64) >= p.min_cover
+        && (hits as f64 / total as f64) >= p.min_hit_frac
+        && !mtpt_junction_kmers(seq, bait, t, pt_mask, p).is_empty()
 }
 
 /// Insert all canonical k-mers from `reads` appearing in at least `min_count` reads into `out`.
@@ -2778,11 +2976,8 @@ fn filter_pt_owned_kmers(
         insert_solid_kmers(bait.k, bracketed, bracket_min, &mut allowed_pt);
     }
     if let Some(min_count) = min_bridge_count {
-        let verified: Vec<&[u8]> = reads
-            .par_iter()
-            .copied()
-            .filter(|s| target_hits(s, bait, p.block_gap).exclusive_longest[t] >= min_excl)
-            .collect();
+        let _ = min_excl;
+        let verified = concordant_mtpt_junction_reads(bait, t, p, pt_mask, reads, min_count);
         insert_solid_kmers(bait.k, verified, min_count, &mut allowed_pt);
     }
     if let Some((gate, (lo, hi), min_count)) = at_mt_depth {
@@ -3536,7 +3731,7 @@ pub(crate) fn run_with_options_and_gate(
                 used[t].extend(fresh);
                 // Within-pass extension from the partial reads at its edges (`FRONTIER_STEPS`),
                 // gated as extension is.
-                let Some(g) = extend_gate.filter(|_| added[t] > 0) else {
+                let Some(g) = extend_gate.filter(|_| added[t] > 0 || (pt_guard.is_some() && !res.frontier[t].reads().is_empty())) else {
                     continue;
                 };
                 let deep = extension_deep(g, core_depth[t]);
@@ -3557,6 +3752,41 @@ pub(crate) fn run_with_options_and_gate(
                         } else {
                             rest.push(s);
                         }
+                    }
+                    if let Some(pt_mask) = pt_guard {
+                        let mut trans_cands = Vec::new();
+                        let mut non_trans = Vec::new();
+                        for s in rest {
+                            if is_clean_trans_mtpt_candidate(s, &bait, t, pt_mask, &cfg.params) {
+                                trans_cands.push(s);
+                            } else {
+                                non_trans.push(s);
+                            }
+                        }
+                        if !trans_cands.is_empty() {
+                            let min_bridge = mtpt_bridge_min_count(
+                                ready.len() + trans_cands.len(),
+                                core_depth[t],
+                                cfg.extend_depth,
+                                cfg.extend_min_count,
+                            );
+                            let ok = concordant_mtpt_junction_mask(
+                                &bait,
+                                t,
+                                &cfg.params,
+                                pt_mask,
+                                &trans_cands,
+                                min_bridge,
+                            );
+                            for (s, pass) in trans_cands.into_iter().zip(ok) {
+                                if pass {
+                                    ready.push(s);
+                                } else {
+                                    non_trans.push(s);
+                                }
+                            }
+                        }
+                        rest = non_trans;
                     }
                     pending = rest;
                     let judged: Vec<(&[u8], Gauge, bool)> = ready
@@ -7171,6 +7401,7 @@ mod tests {
 
         // Random chimeras below proportional bridge threshold (e.g. 3 < 10) are blocked in normal extension
         let mut km_low = bait.new_from_reads(mt, [&trans_read[..]; 3], 3);
+        assert!(km_low.iter().any(|&km| bait.get(km) & pt_mask != 0), "fixture must propose pt k-mers before filtering");
         filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &[&trans_read[..]; 3], Some(10), Some(3), None, &mut km_low);
         assert!(km_low.iter().all(|&km| bait.get(km) & pt_mask == 0), "low-count random chimera overlap must be blocked");
 
@@ -7327,17 +7558,190 @@ mod tests {
         let admitted_pt = km_bridge.iter().filter(|&&km| bait.get(km) & pt_mask != 0).count();
         assert!(admitted_pt > 11_000, "all 12.4 kb MTPT k-mers must be admitted by 10L+10R reads in 195-read batch, got {admitted_pt}");
 
+        // C3b #1 negative control: 10 discordant chimeras (10 distinct >=1 kb mt anchors fused to
+        // the same plastid tail) propose pt k-mers before filtering and must all be blocked.
+        let disc_reads: Vec<Vec<u8>> = (0..10u64)
+            .map(|idx| {
+                let anc = pseudo_random(1_200, 300 + idx);
+                [anc.as_slice(), &mtpt_12k[..9_500]].concat()
+            })
+            .collect();
+        for r in &disc_reads {
+            bait.add_sequence(mt, &r[..1_200]);
+        }
+        bait.prepare_lookup();
+        let mut disc_batch: Vec<&[u8]> = disc_reads.iter().map(Vec::as_slice).collect();
+        disc_batch.extend(std::iter::repeat(mt_bg.as_slice()).take(20));
+        let mut km_disc = bait.new_from_reads(mt, disc_batch.iter().copied(), 3);
+        assert!(km_disc.iter().any(|&km| bait.get(km) & pt_mask != 0), "discordant chimeras must propose pt k-mers before filtering");
+        filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &disc_batch, Some(min_b), Some(3), None, &mut km_disc);
+        assert!(km_disc.iter().all(|&km| bait.get(km) & pt_mask == 0), "10 discordant chimeras must not pool votes to admit plastid k-mers");
+
+        // C3b #6 fix: make sure 3 chimeras are above solid_kmers bimodal threshold before filter_pt_owned_kmers
         let mut chim_batch: Vec<&[u8]> = Vec::new();
         chim_batch.extend(std::iter::repeat(left_read.as_slice()).take(3));
-        chim_batch.extend(std::iter::repeat(mt_bg.as_slice()).take(192));
+        chim_batch.extend(std::iter::repeat(mt_bg.as_slice()).take(10));
         let mut km_chim = bait.new_from_reads(mt, chim_batch.iter().copied(), 3);
+        assert!(km_chim.iter().any(|&km| bait.get(km) & pt_mask != 0), "3x chimeras must propose pt k-mers before filtering");
         filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &chim_batch, Some(min_b), Some(3), None, &mut km_chim);
-        assert!(km_chim.iter().all(|&km| bait.get(km) & pt_mask == 0), "3x one-sided chimeras must be blocked");
+        assert!(km_chim.iter().all(|&km| bait.get(km) & pt_mask == 0), "3x one-sided chimeras must be blocked by filter_pt_owned_kmers");
 
         let pure_batch: Vec<&[u8]> = std::iter::repeat(pure_pt.as_slice()).take(100).collect();
         let mut km_pure = bait.new_from_reads(mt, pure_batch.iter().copied(), 3);
         filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &pure_batch, Some(min_b), Some(3), None, &mut km_pure);
         assert!(km_pure.is_empty(), "pure plastid reads must be completely blocked");
+
+        // C3b #5 mirrored RC invariance check for unbaited flank threshold (290 vs 300 bp)
+        let dir_rc = std::env::temp_dir().join(format!("ovasm-bracket-rc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_rc);
+        std::fs::create_dir_all(&dir_rc).unwrap();
+        let unb290 = pseudo_random(290, 401);
+        let unb300 = pseudo_random(300, 402);
+        let pt_mid = pseudo_random(1_000, 403);
+        let mt_anc = pseudo_random(1_500, 404);
+        let rc_fa = dir_rc.join("reads.fa");
+        let mut rc_txt = String::new();
+        for i in 0..25 {
+            rc_txt.push_str(&format!(">u290_{i}\n{}\n>u300_{i}\n{}\n>ma_{i}\n{}\n",
+                std::str::from_utf8(&unb290).unwrap(),
+                std::str::from_utf8(&unb300).unwrap(),
+                std::str::from_utf8(&mt_anc).unwrap()));
+        }
+        for i in 0..100 {
+            rc_txt.push_str(&format!(">pt_{i}\n{}\n", std::str::from_utf8(&pt_mid).unwrap()));
+        }
+        std::fs::write(&rc_fa, rc_txt).unwrap();
+        let rc_gate = DepthGate::long_reads(&[rc_fa]).unwrap();
+        let mut rc_bait = BaitSet::new(21);
+        let rc_mt = rc_bait.target("mitochondrion").unwrap();
+        let rc_pt = rc_bait.target("plastid").unwrap();
+        rc_bait.add_sequence(rc_mt, &mt_anc);
+        rc_bait.add_sequence(rc_pt, &pt_mid);
+        rc_bait.prepare_lookup();
+        let rc_mask = plastid_targets_mask(&rc_bait);
+        let fwd_290: Vec<u8> = [unb290.as_slice(), pt_mid.as_slice(), mt_anc.as_slice()].concat();
+        let rev_290 = crate::evidence::revcomp(&fwd_290);
+        let fwd_300: Vec<u8> = [unb300.as_slice(), pt_mid.as_slice(), mt_anc.as_slice()].concat();
+        let rev_300 = crate::evidence::revcomp(&fwd_300);
+        assert_eq!(
+            has_bracketed_mt_flanks(&fwd_290, &rc_bait, rc_mt, rc_mask, 50, 300, Some((&rc_gate, (10.0, 40.0)))),
+            has_bracketed_mt_flanks(&rev_290, &rc_bait, rc_mt, rc_mask, 50, 300, Some((&rc_gate, (10.0, 40.0)))),
+        );
+        assert!(!has_bracketed_mt_flanks(&fwd_290, &rc_bait, rc_mt, rc_mask, 50, 300, Some((&rc_gate, (10.0, 40.0)))));
+        assert!(has_bracketed_mt_flanks(&fwd_300, &rc_bait, rc_mt, rc_mask, 50, 300, Some((&rc_gate, (10.0, 40.0)))));
+        assert!(has_bracketed_mt_flanks(&rev_300, &rc_bait, rc_mt, rc_mask, 50, 300, Some((&rc_gate, (10.0, 40.0)))));
+        std::fs::remove_dir_all(&dir_rc).ok();
+
+        // C3b #2 production-path test: real recruit::run (with 80% min_cover & extend_gate=true)
+        // must bridge a 12.4 kb exact-pt MTPT across left & right 1.5 kb mt seeds via frontier
+        // while rejecting discordant one-sided chimeras.
+        let run_dir = std::env::temp_dir().join(format!("ovasm-mtpt12k-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&run_dir);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let r_mt_l = pseudo_random(1_500, 501);
+        let r_mtpt = pseudo_random(12_400, 502);
+        let r_mt_r = pseudo_random(1_500, 503);
+        let r_mt_core = pseudo_random(10_000, 504);
+        let r_pt_other = pseudo_random(12_000, 505);
+        let r_pt_tail = pseudo_random(4_000, 506);
+        let r_left: Vec<u8> = [r_mt_l.as_slice(), &r_mtpt[..9_500]].concat();
+        let r_right: Vec<u8> = [&r_mtpt[2_900..], r_mt_r.as_slice()].concat();
+        let r_left_rc = crate::evidence::revcomp(&r_left);
+        let r_right_rc = crate::evidence::revcomp(&r_right);
+        let run_fa = run_dir.join("reads.fa");
+        let mut rtxt = String::new();
+        for i in 0..30 {
+            rtxt.push_str(&format!(">core{i}\n{}\n", std::str::from_utf8(&r_mt_core).unwrap()));
+        }
+        for i in 0..10 {
+            rtxt.push_str(&format!(">fl{i}\n{}\n>fr{i}\n{}\n",
+                std::str::from_utf8(&r_mt_l).unwrap(), std::str::from_utf8(&r_mt_r).unwrap()));
+        }
+        for i in 0..15 {
+            let ls = if i % 2 == 0 { &r_left } else { &r_left_rc };
+            let rs = if i % 2 == 0 { &r_right } else { &r_right_rc };
+            rtxt.push_str(&format!(">l{i}\n{}\n>r{i}\n{}\n",
+                std::str::from_utf8(ls).unwrap(), std::str::from_utf8(rs).unwrap()));
+        }
+        let pt_span_l: Vec<u8> = [r_pt_other[..3_000].to_vec(), r_mtpt[..8_000].to_vec()].concat();
+        let pt_span_r: Vec<u8> = [r_mtpt[4_400..].to_vec(), r_pt_other[3_000..6_000].to_vec()].concat();
+        for i in 0..150 {
+            rtxt.push_str(&format!(">pt{i}\n{}\n>ptc{i}\n{}\n>ptb{i}\n{}\n>ptt{i}\n{}\n",
+                std::str::from_utf8(&pt_span_l).unwrap(),
+                std::str::from_utf8(&pt_span_r).unwrap(),
+                std::str::from_utf8(&r_pt_other).unwrap(),
+                std::str::from_utf8(&r_pt_tail).unwrap()));
+        }
+        // Add 10 discordant chimeras sharing `r_pt_tail` with 10 distinct 1.2 kb mt-depth anchors
+        // (each anchor at 25x so depth alone would not block `extends`, proving junction check works).
+        let mut e2e_bait = BaitSet::new(21);
+        let e2e_mt = e2e_bait.target("mitochondrion").unwrap();
+        let e2e_pt = e2e_bait.target("plastid").unwrap();
+        e2e_bait.add_sequence(e2e_mt, &r_mt_core);
+        e2e_bait.add_sequence(e2e_mt, &r_mt_l);
+        e2e_bait.add_sequence(e2e_mt, &r_mt_r);
+        e2e_bait.add_sequence(e2e_pt, &r_mtpt);
+        e2e_bait.add_sequence(e2e_pt, &r_pt_other);
+        e2e_bait.add_sequence(e2e_pt, &r_pt_tail);
+        for i in 0..10u64 {
+            let anc = pseudo_random(1_200, 600 + i);
+            e2e_bait.add_sequence(e2e_mt, &anc);
+            for j in 0..25 {
+                rtxt.push_str(&format!(">dca{i}_{j}\n{}\n", std::str::from_utf8(&anc).unwrap()));
+            }
+            let ch: Vec<u8> = [anc.as_slice(), r_pt_tail.as_slice()].concat();
+            rtxt.push_str(&format!(">dc{i}\n{}\n", std::str::from_utf8(&ch).unwrap()));
+        }
+        std::fs::write(&run_fa, rtxt).unwrap();
+        let e2e_cfg = RecruitConfig {
+            bait_growth_guard: false,
+            replay_dir: None,
+            inputs: vec![run_fa],
+            params: ClassifyParams { min_cover: 0.80, min_hit_frac: 0.20, numt_min_block: 1_000, block_gap: 50, min_distinct: 0.50 },
+            iterations: 3,
+            extend_min_count: 3,
+            auto_shallow_edge_support: false,
+            extend_depth: 200.0,
+            saturation: 0.05,
+            target_depth: None,
+            salt: 0,
+            out_dir: run_dir.join("out"),
+            bootstrap: false,
+            extend_gate: true,
+            max_read_depth: None,
+            max_bases: None,
+            mates_together: false,
+            kmer_gate: false,
+            gate_fold: None,
+            nuclear_depth: Some(5),
+            genome_size: None,
+            growth_bound: None,
+            precomputed_gate: None,
+        };
+        let e2e_rep = run(e2e_bait, e2e_cfg).unwrap();
+        let mt_fq = std::fs::read_to_string(run_dir.join("out/mitochondrion.fastq")).unwrap();
+        let has_read = |prefix: &str| {
+            mt_fq.lines().any(|l| {
+                l.strip_prefix('@')
+                    .or_else(|| l.strip_prefix('>'))
+                    .is_some_and(|rest| rest == prefix || rest.starts_with(&format!("{prefix} ")))
+            })
+        };
+        let has_prefix = |prefix: &str| {
+            mt_fq.lines().any(|l| {
+                l.strip_prefix('@')
+                    .or_else(|| l.strip_prefix('>'))
+                    .is_some_and(|rest| rest.starts_with(prefix))
+            })
+        };
+        assert!(has_read("l0") && has_read("r0"),
+            "production recruit::run with 80% min_cover must bridge 12.4 kb MTPT via frontier (recruited={})",
+            e2e_rep.outputs[e2e_mt].recruited_reads);
+        assert!(!has_prefix("pt"), "plastid reads spanning outside MTPT must stay out of mitochondrion.fastq");
+        for i in 0..10 {
+            assert!(!has_read(&format!("dc{i}")), "discordant one-sided chimera dc{i} must stay out of mitochondrion.fastq");
+        }
+        std::fs::remove_dir_all(&run_dir).ok();
     }
 
     #[test]
