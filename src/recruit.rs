@@ -854,8 +854,6 @@ struct Writes<'a> {
     keep: Option<&'a [Keep]>,
     /// Read pairs (`MateReach`): the mates of each target's reads that the k-mer gate takes.
     mates: Option<&'a MateReach<'a>>,
-    /// Bitmask of targets whose `pt_kmer_guard` is active (do not pull `pt`-claimed chimeras into frontier).
-    pt_guarded_targets: u8,
     /// Bitmask of `plastid` targets.
     pt_targets_mask: u8,
 }
@@ -1087,7 +1085,7 @@ fn scan(
         let storing = !replaying && replay.is_some();
         let (encoded, calls) = rayon::join(
             || storing.then(|| crate::replay::Replay::encode(&batch)),
-            || -> Vec<((Call, bool, bool, u16, Option<(usize, f32)>, u8, u8, u8), u8)> {
+            || -> Vec<((Call, bool, bool, u16, Option<(usize, f32)>, u8, u8), u8)> {
                 batch
                     .par_iter()
                     .enumerate()
@@ -1097,42 +1095,12 @@ fn scan(
                         let seq = || rec.seq_or(&slot);
                         let classified = || {
                             let tcl = profile_reads.then(Instant::now);
-                            let read_seq = seq();
-                            let (call, score) = classify_with(read_seq, bait, p, tandem);
-                            let bracketed_mask = if n_targets > 1 && w.pt_targets_mask != 0 {
-                                match call {
-                                    Call::Organelle(mask)
-                                        if (mask & w.pt_targets_mask) != 0
-                                            && (score.exclusive_flank_mask & !mask & !w.pt_targets_mask) != 0 =>
-                                    {
-                                        let cand = score.exclusive_flank_mask
-                                            & !mask
-                                            & !w.pt_targets_mask
-                                            & w.pt_guarded_targets;
-                                        (0..n_targets)
-                                            .filter(|&t| {
-                                                cand & (1 << t) != 0
-                                                    && has_bracketed_mt_flanks(
-                                                        read_seq,
-                                                        bait,
-                                                        t,
-                                                        w.pt_targets_mask,
-                                                        p.block_gap,
-                                                        BRACKETED_MT_FLANK_MIN,
-                                                    )
-                                            })
-                                            .fold(0u8, |m, t| m | (1u8 << t))
-                                    }
-                                    _ => 0,
-                                }
-                            } else {
-                                0
-                            };
+                            let (call, score) = classify_with(seq(), bait, p, tandem);
                             if let Some(tcl) = tcl {
                                 PROF_CLASSIFY_NS.fetch_add(tcl.elapsed().as_nanos() as u64, Relaxed);
                             }
                             let bound = u16::try_from(score.cover).unwrap_or(u16::MAX);
-                            (call, true, score.tandem, bound, score.judged, score.exclusive_flank_mask, score.trans_mtpt_mask, bracketed_mask)
+                            (call, true, score.tandem, bound, score.judged, score.exclusive_flank_mask, score.trans_mtpt_mask)
                         };
                         let Some((calls, bounds)) = previous else {
                             return classified();
@@ -1148,7 +1116,7 @@ fn scan(
                                 }
                                 _ => call,
                             };
-                            return (call, false, false, bound, None, 0, 0, 0);
+                            return (call, false, false, bound, None, 0, 0);
                         }
                         let delta = delta.expect("replay has change set");
                         let td = profile_reads.then(Instant::now);
@@ -1174,7 +1142,7 @@ fn scan(
                             PROF_DELTA_NS.fetch_add(td.elapsed().as_nanos() as u64, Relaxed);
                         }
                         match kept {
-                            Some(bound) => (call, false, false, bound, None, 0, 0, 0),
+                            Some(bound) => (call, false, false, bound, None, 0, 0),
                             None => classified(),
                         }
                       })();
@@ -1196,7 +1164,7 @@ fn scan(
         t_par += tpar.elapsed().as_secs_f64();
         let tser = Instant::now();
         let non_pt = !w.pt_targets_mask;
-        for (i, (((call, changed, tandem, bound, judged, excl_flank, trans_co, bracketed_mask), mates), mut entry)) in calls.into_iter().zip(batch).enumerate() {
+        for (i, (((call, changed, tandem, bound, judged, excl_flank, trans_co), mates), mut entry)) in calls.into_iter().zip(batch).enumerate() {
             out.reclassified += u64::from(changed);
             out.tandem += u64::from(tandem);
             if let Some((t, r)) = judged {
@@ -1319,18 +1287,12 @@ fn scan(
                         if w.keep.is_none() {
                             write_rec(&mut numt_w, &rec)?;
                         }
-                        let pt_claimed = (mask & w.pt_targets_mask) != 0;
                         for t in (0..n_targets).filter(|t| extra & (1 << t) != 0) {
                             out.partial_candidates[t] = true;
                             if changed {
-                                let skip_pt_chimera_frontier = pt_claimed
-                                    && (w.pt_guarded_targets & (1 << t)) != 0
-                                    && (bracketed_mask & (1 << t)) == 0;
-                                if !skip_pt_chimera_frontier {
-                                    out.trans_mtpt_fresh[t] += 1;
-                                    if w.keep.map_or(true, |k| k[t] != Keep::Nothing) {
-                                        out.frontier[t].offer(key, &rec.seq);
-                                    }
+                                out.trans_mtpt_fresh[t] += 1;
+                                if w.keep.map_or(true, |k| k[t] != Keep::Nothing) {
+                                    out.frontier[t].offer(key, &rec.seq);
                                 }
                             }
                         }
@@ -2635,9 +2597,15 @@ fn plastid_targets_mask(bait: &BaitSet) -> u8 {
         .fold(0u8, |m, (u, _)| m | (1u8 << u))
 }
 
+/// Minimum supported sampled k-mers (`d >= 2`) required on an unbaited mitochondrial-depth
+/// flank in `has_bracketed_mt_flanks` so short gaps/errors cannot spoof an embedded MTPT flank.
+const BRACKETED_UNBAITED_MIN_SUPPORTED: usize = 3;
+
 /// Whether `seq` carries gap-bridged `t`-exclusive (`mask == 1 << t`) blocks of at least
 /// `min_flank` bases on BOTH sides surrounding a plastid-only (`mask != 0 && mask & pt_mask == mask`)
-/// span, distinguishing a genuine embedded MTPT from a one-sided library chimera (`mt + pt`).
+/// span — OR a `t`-exclusive block on one side and an unbaited (`mask == 0`, `>= min_flank` bp)
+/// block uniformly within `mt_depth` on the other side, distinguishing a genuine embedded MTPT
+/// extending into unbaited mitochondrial sequence from a one-sided library chimera (`mt + pt`).
 fn has_bracketed_mt_flanks(
     seq: &[u8],
     bait: &BaitSet,
@@ -2645,13 +2613,28 @@ fn has_bracketed_mt_flanks(
     pt_mask: u8,
     block_gap: usize,
     min_flank: usize,
+    mt_depth: Option<(&DepthGate, (f64, f64))>,
 ) -> bool {
     let bit = 1u8 << t;
     let k = bait.k;
     let mut mt_blocks: Vec<(usize, usize)> = Vec::new();
+    let mut unbaited_blocks: Vec<(usize, usize)> = Vec::new();
     let mut mt_cur: Option<(usize, usize)> = None;
+    let mut unbaited_cur: Option<(usize, usize)> = None;
     let mut pt_cur: Option<(usize, usize)> = None;
     let mut pt_span: Option<(usize, usize)> = None;
+    let push_block = |blocks: &mut Vec<(usize, usize)>, cur: &mut Option<(usize, usize)>, pos: usize, end: usize| {
+        match cur {
+            Some((_, e)) if pos <= *e + block_gap => *e = end,
+            Some((s, e)) => {
+                if *e - *s >= min_flank {
+                    blocks.push((*s, *e));
+                }
+                *cur = Some((pos, end));
+            }
+            None => *cur = Some((pos, end)),
+        }
+    };
     let push_pt = |span: &mut Option<(usize, usize)>, s: usize, e: usize| {
         if e - s >= BRACKETED_PT_MIN_SPAN {
             *span = Some(match *span {
@@ -2663,17 +2646,10 @@ fn has_bracketed_mt_flanks(
     bait.scan_masks(seq, |pos, mask| {
         let end = pos + k;
         if mask == bit {
-            match &mut mt_cur {
-                Some((_, e)) if pos <= *e + block_gap => *e = end,
-                Some((s, e)) => {
-                    if *e - *s >= min_flank {
-                        mt_blocks.push((*s, *e));
-                    }
-                    mt_cur = Some((pos, end));
-                }
-                None => mt_cur = Some((pos, end)),
-            }
-        } else if mask != 0 && (mask & pt_mask) == mask {
+            push_block(&mut mt_blocks, &mut mt_cur, pos, end);
+        } else if mask == 0 {
+            push_block(&mut unbaited_blocks, &mut unbaited_cur, pos, end);
+        } else if (mask & pt_mask) == mask {
             match &mut pt_cur {
                 Some((_, e)) if pos <= *e + block_gap => *e = end,
                 Some((s, e)) => {
@@ -2689,6 +2665,11 @@ fn has_bracketed_mt_flanks(
             mt_blocks.push((s, e));
         }
     }
+    if let Some((s, e)) = unbaited_cur {
+        if e - s >= min_flank {
+            unbaited_blocks.push((s, e));
+        }
+    }
     if let Some((s, e)) = pt_cur {
         push_pt(&mut pt_span, s, e);
     }
@@ -2697,7 +2678,26 @@ fn has_bracketed_mt_flanks(
     };
     let has_left = mt_blocks.iter().any(|&(s, _)| s + min_flank <= pt_start + k);
     let has_right = mt_blocks.iter().any(|&(_, e)| e >= pt_end + min_flank);
-    has_left && has_right
+    if has_left && has_right {
+        return true;
+    }
+    let is_mt_depth_unbaited = |s: usize, e: usize| -> bool {
+        mt_depth.is_some_and(|(gate, (lo, hi))| {
+            gate.k() == k
+                && gate.slice_in_depth_band(&seq[s..e], lo, hi, BRACKETED_UNBAITED_MIN_SUPPORTED)
+        })
+    };
+    if has_left
+        && unbaited_blocks.iter().any(|&(s, e)| {
+            e >= pt_end + min_flank && s >= pt_end.saturating_sub(k) && is_mt_depth_unbaited(s, e)
+        })
+    {
+        return true;
+    }
+    has_right
+        && unbaited_blocks.iter().any(|&(s, e)| {
+            s + min_flank <= pt_start + k && e <= pt_start + k && is_mt_depth_unbaited(s, e)
+        })
 }
 
 /// Insert all canonical k-mers from `reads` appearing in at least `min_count` reads into `out`.
@@ -2728,6 +2728,24 @@ fn insert_solid_kmers(k: usize, reads: Vec<&[u8]>, min_count: u32, out: &mut FxH
 ///   guard stopped extension inside the mitochondrion wherever plastid-shared k-mers lay longer
 ///   than a read (0ad61bb): Rubus caesius lost 22.5 kb and both circles (423,345 -> 400,850 bp),
 ///   Euphorbia lathyris 37 kb, their reads left at about 400x in the NUMT candidates.
+/// Batch-size-aware minimum count of verified `t`-exclusive bridging reads required to admit
+/// plastid-shared MTPT k-mers in `extend` and `frontier`. Scales as ~20% of target depth
+/// (clamped to `[extend_min_count, 50]`), capped at ~5% of the active read batch (`>= max(extend_min_count, 6)`)
+/// so small Pass-1 batches (e.g. 195 reads on Potentilla sterilis) are not starved by a 40-read
+/// ceiling while random 1-5x library chimeras remain blocked.
+fn mtpt_bridge_min_count(
+    reads_len: usize,
+    core_depth: Option<f64>,
+    extend_depth: f64,
+    extend_min_count: u32,
+) -> u32 {
+    let eff_mt = core_depth.unwrap_or(0.0).min(extend_depth);
+    let depth_req = ((0.20 * eff_mt).round() as u32).clamp(extend_min_count, 50);
+    let floor = extend_min_count.max(6);
+    let batch_cap = ((reads_len as f64 * 0.05).round() as u32).max(floor);
+    depth_req.min(batch_cap).max(floor)
+}
+
 fn filter_pt_owned_kmers(
     bait: &BaitSet,
     t: usize,
@@ -2749,10 +2767,13 @@ fn filter_pt_owned_kmers(
     };
     let mut allowed_pt: FxHashSet<u64> = FxHashSet::default();
     if let Some(bracket_min) = allow_bracketed {
+        let mt_depth = at_mt_depth.map(|(g, band, _)| (g, band));
         let bracketed: Vec<&[u8]> = reads
             .par_iter()
             .copied()
-            .filter(|s| has_bracketed_mt_flanks(s, bait, t, pt_mask, p.block_gap, BRACKETED_MT_FLANK_MIN))
+            .filter(|s| {
+                has_bracketed_mt_flanks(s, bait, t, pt_mask, p.block_gap, BRACKETED_MT_FLANK_MIN, mt_depth)
+            })
             .collect();
         insert_solid_kmers(bait.k, bracketed, bracket_min, &mut allowed_pt);
     }
@@ -2765,12 +2786,16 @@ fn filter_pt_owned_kmers(
         insert_solid_kmers(bait.k, verified, min_count, &mut allowed_pt);
     }
     if let Some((gate, (lo, hi), min_count)) = at_mt_depth {
-        let at_depth: Vec<&[u8]> = reads
-            .par_iter()
-            .copied()
-            .filter(|s| gate.median_depth(s).is_some_and(|d| d >= lo && d <= hi))
-            .collect();
-        insert_solid_kmers(bait.k, at_depth, min_count, &mut allowed_pt);
+        if gate.k() == bait.k {
+            let at_depth: Vec<&[u8]> = reads
+                .par_iter()
+                .copied()
+                .filter(|s| {
+                    gate.pt_kmers_at_mt_depth(s, lo, hi, |km| bait.get(km) & pt_mask != 0)
+                })
+                .collect();
+            insert_solid_kmers(bait.k, at_depth, min_count, &mut allowed_pt);
+        }
     }
     if allowed_pt.is_empty() {
         kmers.retain(|&km| bait.get(km) & pt_mask == 0);
@@ -3027,9 +3052,6 @@ pub(crate) fn run_with_options_and_gate(
             floor: &kmer_floor,
         });
         let pt_targets_mask: u8 = plastid_targets_mask(&bait);
-        let pt_guarded_targets: u8 = (0..n_targets)
-            .filter(|&t| pt_kmer_guard(&bait, t, &core_depth).is_some())
-            .fold(0u8, |m, t| m | (1u8 << t));
         let mut res = scan(
             &cfg.inputs,
             &bait,
@@ -3040,7 +3062,6 @@ pub(crate) fn run_with_options_and_gate(
                 used: &used,
                 keep: replaying.then_some(keep.as_slice()),
                 mates: mates.as_ref(),
-                pt_guarded_targets,
                 pt_targets_mask,
             },
             replay.as_mut(),
@@ -3361,10 +3382,7 @@ pub(crate) fn run_with_options_and_gate(
                         new.dedup();
                     }
                     if let Some(pt_mask) = pt_guard {
-                        let eff_mt = core_depth[t].unwrap_or(0.0).min(cfg.extend_depth);
-                        let min_bridge = cfg.extend_min_count.max(
-                            ((0.20 * eff_mt).round() as u32).clamp(cfg.extend_min_count, 50),
-                        );
+                        let min_bridge = mtpt_bridge_min_count(reads.len(), core_depth[t], cfg.extend_depth, cfg.extend_min_count);
                         let at_mt_depth = gate.as_ref().zip(mt_depth_band(&core_depth, t, pt_mask))
                             .map(|(g, band)| (g, band, cfg.extend_min_count));
                         filter_pt_owned_kmers(&bait, t, &cfg.params, pt_mask, &reads, Some(min_bridge), Some(cfg.extend_min_count), at_mt_depth, &mut new);
@@ -3579,8 +3597,9 @@ pub(crate) fn run_with_options_and_gate(
                             new.dedup();
                         }
                         if let Some(pt_mask) = pt_guard {
+                            let min_bridge = mtpt_bridge_min_count(picked.len(), core_depth[t], cfg.extend_depth, cfg.extend_min_count);
                             let at_mt_depth = mt_depth_band(&core_depth, t, pt_mask).map(|band| (g, band, cfg.extend_min_count));
-                            filter_pt_owned_kmers(&bait, t, &cfg.params, pt_mask, &picked, None, Some(cfg.extend_min_count), at_mt_depth, &mut new);
+                            filter_pt_owned_kmers(&bait, t, &cfg.params, pt_mask, &picked, Some(min_bridge), Some(cfg.extend_min_count), at_mt_depth, &mut new);
                         }
                         if run_frontier_guard {
                             keep_at_target_depth(kmer_table.as_ref(), kmer_target_depth[t], kmer_floor[t], &mut new);
@@ -4029,7 +4048,6 @@ pub(crate) fn run_with_options_and_gate(
                 used: &used,
                 keep: None,
                 mates: None,
-                pt_guarded_targets: 0,
                 pt_targets_mask: plastid_targets_mask(&bait),
             },
             replay.as_mut(),
@@ -7167,12 +7185,159 @@ mod tests {
         bait.add_sequence(mt, &mt_right);
         bait.prepare_lookup();
         let bracketed_read: Vec<u8> = [mt_excl.as_slice(), mtpt.as_slice(), new_pt.as_slice(), mt_right.as_slice()].concat();
-        assert!(has_bracketed_mt_flanks(&bracketed_read, &bait, mt, pt_mask, p.block_gap, BRACKETED_MT_FLANK_MIN));
-        assert!(!has_bracketed_mt_flanks(&trans_read, &bait, mt, pt_mask, p.block_gap, BRACKETED_MT_FLANK_MIN));
+        assert!(has_bracketed_mt_flanks(&bracketed_read, &bait, mt, pt_mask, p.block_gap, BRACKETED_MT_FLANK_MIN, None));
+        assert!(!has_bracketed_mt_flanks(&trans_read, &bait, mt, pt_mask, p.block_gap, BRACKETED_MT_FLANK_MIN, None));
         let mut km_bracket = bait.new_from_reads(mt, [&bracketed_read[..]; 3], 3);
         assert!(km_bracket.iter().any(|&km| bait.get(km) & pt_mask != 0));
         filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &[&bracketed_read[..]; 3], None, Some(3), None, &mut km_bracket);
         assert!(km_bracket.iter().any(|&km| bait.get(km) & pt_mask != 0), "bracketed embedded MTPT must survive frontier filter");
+
+        // Uniformly mitochondrial-depth reads carrying pt_mask k-mers at mt depth pass at_mt_depth,
+        // while chimeric mt+pt reads (60% d_mt + 40% d_pt, median still d_mt) are rejected.
+        let gate_dir = std::env::temp_dir().join(format!("ovasm-at-mt-depth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&gate_dir);
+        std::fs::create_dir_all(&gate_dir).unwrap();
+        let u_mt_pt = pseudo_random(10_000, 195);
+        let u_mt_only = pseudo_random(10_000, 196);
+        let hi_pt_tail = pseudo_random(6_000, 197);
+        let chim_mt_pt: Vec<u8> = [u_mt_only[..9_000].to_vec(), hi_pt_tail.clone()].concat();
+        let gate_fa = gate_dir.join("reads.fa");
+        let mut gbody = String::new();
+        for i in 0..20 {
+            gbody.push_str(&format!(">u{i}\n{}\n", std::str::from_utf8(&u_mt_pt).unwrap()));
+            gbody.push_str(&format!(">m{i}\n{}\n", std::str::from_utf8(&u_mt_only).unwrap()));
+        }
+        for i in 0..120 {
+            gbody.push_str(&format!(">p{i}\n{}\n", std::str::from_utf8(&hi_pt_tail).unwrap()));
+        }
+        std::fs::write(&gate_fa, gbody).unwrap();
+        let dgate = DepthGate::long_reads(&[gate_fa.clone()]).unwrap();
+        let mut bait2 = BaitSet::new(21);
+        let mt2 = bait2.target("mitochondrion").unwrap();
+        let pt2 = bait2.target("plastid").unwrap();
+        bait2.add_sequence(mt2, &u_mt_only);
+        bait2.add_sequence(pt2, &u_mt_pt);
+        bait2.add_sequence(pt2, &hi_pt_tail);
+        bait2.prepare_lookup();
+        let core2 = vec![Some(20.0), Some(120.0)];
+        let pm2 = pt_kmer_guard(&bait2, mt2, &core2).unwrap();
+        let band2 = mt_depth_band(&core2, mt2, pm2).unwrap();
+        let mut km_uniform = bait2.new_from_reads(mt2, [&u_mt_pt[..]; 3], 3);
+        assert!(km_uniform.iter().any(|&km| bait2.get(km) & pm2 != 0));
+        filter_pt_owned_kmers(
+            &bait2, mt2, &p, pm2, &[&u_mt_pt[..]; 3],
+            None, None, Some((&dgate, band2, 3)), &mut km_uniform,
+        );
+        assert!(km_uniform.iter().any(|&km| bait2.get(km) & pm2 != 0), "uniform mt-depth read must pass at_mt_depth");
+
+        let mut km_mixed = bait2.new_from_reads(mt2, [&chim_mt_pt[..]; 3], 3);
+        assert!(km_mixed.iter().any(|&km| bait2.get(km) & pm2 != 0));
+        filter_pt_owned_kmers(
+            &bait2, mt2, &p, pm2, &[&chim_mt_pt[..]; 3],
+            None, None, Some((&dgate, band2, 3)), &mut km_mixed,
+        );
+        assert!(km_mixed.iter().all(|&km| bait2.get(km) & pm2 == 0), "60% d_mt + 40% d_pt read must be rejected by at_mt_depth");
+
+        // Asymmetric MTPT bridge: mt_baited + exact_pt (d_pt) + unbaited_mt (at d_mt) must pass
+        // via unbaited-flank bracketing, while one-sided chimera or unbaited_nuclear flank (< lo) fails.
+        let exact_pt = hi_pt_tail.clone(); // 6 kb at d_pt=120x
+        let unbaited_mt = pseudo_random(2_500, 198); // at d_mt=20x
+        let unbaited_nuc = pseudo_random(2_500, 199); // at d_nuc=4x (< lo=10x)
+        let mut gbody3 = std::fs::read_to_string(&gate_fa).unwrap();
+        for i in 0..20 {
+            gbody3.push_str(&format!(">um{i}\n{}\n", std::str::from_utf8(&unbaited_mt).unwrap()));
+        }
+        for i in 0..4 {
+            gbody3.push_str(&format!(">un{i}\n{}\n", std::str::from_utf8(&unbaited_nuc).unwrap()));
+        }
+        std::fs::write(&gate_fa, gbody3).unwrap();
+        let dgate3 = DepthGate::long_reads(&[gate_fa]).unwrap();
+        let asym_mtpt: Vec<u8> = [u_mt_only[..1_000].to_vec(), exact_pt.clone(), unbaited_mt].concat();
+        let asym_nuc: Vec<u8> = [u_mt_only[..1_000].to_vec(), exact_pt.clone(), unbaited_nuc].concat();
+        let asym_one_sided: Vec<u8> = [u_mt_only[..1_000].to_vec(), exact_pt].concat();
+
+        let mut km_asym_mt = bait2.new_from_reads(mt2, [&asym_mtpt[..]; 3], 3);
+        assert!(km_asym_mt.iter().any(|&km| bait2.get(km) & pm2 != 0));
+        filter_pt_owned_kmers(
+            &bait2, mt2, &p, pm2, &[&asym_mtpt[..]; 3],
+            None, Some(3), Some((&dgate3, band2, 3)), &mut km_asym_mt,
+        );
+        assert!(km_asym_mt.iter().any(|&km| bait2.get(km) & pm2 != 0), "mt_baited + exact_pt + unbaited_mt must pass bracketed filter");
+
+        for (label, bad_read) in [("unbaited nuclear flank", asym_nuc), ("one-sided chimera", asym_one_sided)] {
+            let mut km_bad = bait2.new_from_reads(mt2, [&bad_read[..]; 3], 3);
+            assert!(km_bad.iter().any(|&km| bait2.get(km) & pm2 != 0));
+            filter_pt_owned_kmers(
+                &bait2, mt2, &p, pm2, &[&bad_read[..]; 3],
+                None, Some(3), Some((&dgate3, band2, 3)), &mut km_bad,
+            );
+            assert!(km_bad.iter().all(|&km| bait2.get(km) & pm2 == 0), "{label} must be rejected");
+        }
+        let _ = std::fs::remove_dir_all(&gate_dir);
+    }
+
+    #[test]
+    fn long_mtpt_12kb_bridged_across_small_batches_and_chimeras_blocked() {
+        assert_eq!(mtpt_bridge_min_count(195, Some(1087.0), 200.0, 3), 10);
+        assert_eq!(mtpt_bridge_min_count(487, Some(814.0), 200.0, 3), 24);
+        assert_eq!(mtpt_bridge_min_count(2000, Some(1087.0), 200.0, 3), 40);
+        assert_eq!(mtpt_bridge_min_count(2000, Some(15.0), 200.0, 3), 6);
+        assert_eq!(mtpt_bridge_min_count(25, Some(1087.0), 200.0, 3), 6);
+
+        let mt_left = pseudo_random(1_500, 211);
+        let mtpt_12k = pseudo_random(12_400, 212);
+        let mt_right = pseudo_random(1_500, 213);
+        let mt_bg = pseudo_random(4_000, 214);
+        let pure_pt = pseudo_random(11_000, 215);
+
+        let mut bait = BaitSet::new(21);
+        let mt = bait.target("mitochondrion").unwrap();
+        let pt = bait.target("plastid").unwrap();
+        bait.add_sequence(mt, &mt_left);
+        bait.add_sequence(mt, &mt_right);
+        bait.add_sequence(mt, &mt_bg);
+        bait.add_sequence(pt, &mtpt_12k);
+        bait.add_sequence(pt, &pure_pt);
+        bait.prepare_lookup();
+
+        let p = ClassifyParams {
+            min_cover: 0.80,
+            min_hit_frac: 0.20,
+            numt_min_block: 1_000,
+            block_gap: 50,
+            min_distinct: 0.50,
+        };
+        let core = vec![Some(1087.0), Some(9037.0)];
+        let pt_mask = pt_kmer_guard(&bait, mt, &core).expect("guard active");
+
+        let left_read: Vec<u8> = [mt_left.as_slice(), &mtpt_12k[..9_500]].concat();
+        let right_read: Vec<u8> = [&mtpt_12k[2_900..], mt_right.as_slice()].concat();
+
+        let min_b = mtpt_bridge_min_count(195, core[mt], 200.0, 3);
+        assert_eq!(min_b, 10);
+
+        let mut batch: Vec<&[u8]> = Vec::new();
+        batch.extend(std::iter::repeat(left_read.as_slice()).take(10));
+        batch.extend(std::iter::repeat(right_read.as_slice()).take(10));
+        batch.extend(std::iter::repeat(mt_bg.as_slice()).take(175));
+        assert_eq!(batch.len(), 195);
+
+        let mut km_bridge = bait.new_from_reads(mt, batch.iter().copied(), 3);
+        filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &batch, Some(min_b), Some(3), None, &mut km_bridge);
+        let admitted_pt = km_bridge.iter().filter(|&&km| bait.get(km) & pt_mask != 0).count();
+        assert!(admitted_pt > 11_000, "all 12.4 kb MTPT k-mers must be admitted by 10L+10R reads in 195-read batch, got {admitted_pt}");
+
+        let mut chim_batch: Vec<&[u8]> = Vec::new();
+        chim_batch.extend(std::iter::repeat(left_read.as_slice()).take(3));
+        chim_batch.extend(std::iter::repeat(mt_bg.as_slice()).take(192));
+        let mut km_chim = bait.new_from_reads(mt, chim_batch.iter().copied(), 3);
+        filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &chim_batch, Some(min_b), Some(3), None, &mut km_chim);
+        assert!(km_chim.iter().all(|&km| bait.get(km) & pt_mask == 0), "3x one-sided chimeras must be blocked");
+
+        let pure_batch: Vec<&[u8]> = std::iter::repeat(pure_pt.as_slice()).take(100).collect();
+        let mut km_pure = bait.new_from_reads(mt, pure_batch.iter().copied(), 3);
+        filter_pt_owned_kmers(&bait, mt, &p, pt_mask, &pure_batch, Some(min_b), Some(3), None, &mut km_pure);
+        assert!(km_pure.is_empty(), "pure plastid reads must be completely blocked");
     }
 
     #[test]
@@ -7209,7 +7374,6 @@ mod tests {
             used: &used,
             keep: None,
             mates: None,
-            pt_guarded_targets: 0,
             pt_targets_mask: plastid_targets_mask(&bait),
         };
         let res = scan(&[fa], &bait, &p, &w, None, None, false, None, None, None, ScanPolicies { admission: None, exclusions: None, pass: None }).unwrap();

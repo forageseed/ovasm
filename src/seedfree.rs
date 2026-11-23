@@ -875,6 +875,66 @@ impl DepthGate {
             .map(|km| self.sketch.counts.get(km).copied().unwrap_or(0))
             .collect()
     }
+
+    /// True if `seq`'s supported sampled k-mers (`d >= 2`) have at least `min_supported` entries
+    /// and lie uniformly within `[lo, hi]` (`median in [lo, hi]` and `q90 <= hi`).
+    pub fn slice_in_depth_band(
+        &self,
+        seq: &[u8],
+        lo: f64,
+        hi: f64,
+        min_supported: usize,
+    ) -> bool {
+        let mut depths: Vec<u32> = sampled(seq, self.params.k, self.threshold)
+            .filter_map(|km| self.sketch.counts.get(&km).copied().filter(|&d| d >= 2))
+            .collect();
+        Self::depths_in_band(&mut depths, lo, hi, min_supported)
+    }
+
+    fn depths_in_band(depths: &mut [u32], lo: f64, hi: f64, min_supported: usize) -> bool {
+        if depths.len() < min_supported.max(1) {
+            return false;
+        }
+        depths.sort_unstable();
+        let median = depths[((depths.len() - 1) as f64 * 0.50).round() as usize] as f64;
+        let q90 = depths[((depths.len() - 1) as f64 * 0.90).round() as usize] as f64;
+        median >= lo && median <= hi && q90 <= hi
+    }
+
+    /// True if `seq`'s supported sampled k-mers (`d >= 2`) are uniformly within `[lo, hi]`
+    /// (`median in [lo, hi]` and `q90 <= hi`) AND its sampled k-mers hitting `is_pt` (`d >= 2`)
+    /// stay at mitochondrial depth (`p90 <= hi`). Rejects mixed `mt + pt` reads whose median
+    /// sits at mitochondrial depth while carrying a `d_pt` plastid tail.
+    pub fn pt_kmers_at_mt_depth(
+        &self,
+        seq: &[u8],
+        lo: f64,
+        hi: f64,
+        is_pt: impl Fn(u64) -> bool,
+    ) -> bool {
+        let mut all_d: Vec<u32> = Vec::new();
+        let mut pt_d: Vec<u32> = Vec::new();
+        for km in sampled(seq, self.params.k, self.threshold) {
+            let d = self.sketch.counts.get(&km).copied().unwrap_or(0);
+            if d >= 2 {
+                all_d.push(d);
+                if is_pt(km) {
+                    pt_d.push(d);
+                }
+            }
+        }
+        if !Self::depths_in_band(&mut all_d, lo, hi, 1) {
+            return false;
+        }
+        if !pt_d.is_empty() {
+            pt_d.sort_unstable();
+            let pt_q90 = pt_d[((pt_d.len() - 1) as f64 * 0.90).round() as usize] as f64;
+            if pt_q90 > hi {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
