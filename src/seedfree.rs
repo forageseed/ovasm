@@ -374,6 +374,10 @@ pub struct GateReport {
     pub peak_window_bases: u64,
     /// The mode of the read-context k-mer histogram, the nuclear peak up to 0.2.1.
     pub kmer_peak_depth: u32,
+    /// Verified single-copy peak when read medians peak on collapsed copies.
+    /// The read-median peak still sets the global depth gate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub single_copy_peak_depth: Option<u32>,
     /// Judged reads per quarter-log2 bin of their median depth: (bin centre, reads).
     pub read_depth_histogram: Vec<(f64, u64)>,
     /// Integer read medians: (depth, reads, bases), retained for low-coverage inference.
@@ -511,6 +515,53 @@ fn low_depth_read_peak(
         }
     }
     None
+}
+
+/// The k-mer error spike is not a genomic mode. Keep the legacy two-copy range separate.
+const MIN_SINGLE_COPY_PEAK: u32 = 10;
+const MAX_TWO_COPY_RATIO: f64 = 2.5;
+const PEAK_SHOULDER_SIGMA: f64 = 2.0;
+const VALLEY_HIGH_FRACTION: f64 = 2.0 / 3.0;
+const PEAK_TO_VALLEY: f64 = 1.5;
+const COLLAPSED_BAND_RADIUS: f64 = 0.25;
+const COLLAPSED_MIN_RELATIVE_MASS: f64 = 0.10;
+
+/// The lower mode must be nuclear-sized and resolved from both shoulders, not a tail.
+/// The same spectrum must also support k-mer mass around the read-median peak.
+fn verified_single_copy_peak(
+    kmers: &FxHashMap<u32, u64>, mode: u32, read_depth: u32, scale: u64, min_genome: u64,
+) -> Option<u32> {
+    if mode < MIN_SINGLE_COPY_PEAK || f64::from(read_depth) <= MAX_TWO_COPY_RATIO * f64::from(mode) {
+        return None;
+    }
+    let count = |depth| kmers.get(&depth).copied().unwrap_or(0);
+    // Roughly one count standard deviation on either side; compare disjoint shoulders.
+    let radius = f64::from(mode).sqrt() as u32;
+    let span = 2 * radius + 1;
+    let mass = |centre: u32| (centre.saturating_sub(radius)..=centre.saturating_add(radius))
+        .map(count).sum::<u64>();
+    let peak = mass(mode);
+    let shoulder = mass(mode.saturating_sub(span)).max(mass(mode.saturating_add(span)));
+    if peak.saturating_mul(scale) < min_genome || peak <= shoulder
+        || (peak - shoulder) as f64 <= PEAK_SHOULDER_SIGMA * (peak as f64 + shoulder as f64).sqrt()
+    {
+        return None;
+    }
+    // Compare to a populated valley: an absent low-depth bin alone is not evidence.
+    let valley_hi = (VALLEY_HIGH_FRACTION * f64::from(mode)) as u32;
+    let valley = (MIN_JUDGED_DEPTH..=valley_hi).map(count).filter(|&n| n > 0).min()?;
+    if (count(mode) as f64) < PEAK_TO_VALLEY * valley as f64 {
+        return None;
+    }
+    let band_mass = |centre: u32| {
+        let c = f64::from(centre);
+        let band = (1.0 - COLLAPSED_BAND_RADIUS) * c..=(1.0 + COLLAPSED_BAND_RADIUS) * c;
+        kmers.iter().filter(|&(&d, _)| band.contains(&f64::from(d)))
+            .map(|(_, &n)| n).sum::<u64>()
+    };
+    let low_mass = band_mass(mode);
+    (low_mass > 0 && (band_mass(read_depth) as f64) >= COLLAPSED_MIN_RELATIVE_MASS * low_mass as f64)
+        .then_some(mode)
 }
 
 /// One pass for the nuclear depth: the read-context k-mer histogram (the estimate up to 0.2.1,
@@ -707,6 +758,11 @@ impl DepthGate {
             }
         },
         };
+        let single_copy_peak_depth = if nuclear_source == "reads" {
+            verified_single_copy_peak(&kmers, kmer_peak, nuclear, params.scale, min_genome)
+        } else {
+            None
+        };
         let organelle_min = nuclear as f64 * params.depth_fold;
         let nuclear_peak_shape_supported = (nuclear_source == "reads")
             .then(|| read_peak_shape_supported(nuclear, &read_depth_histogram));
@@ -740,6 +796,7 @@ impl DepthGate {
             judged_reads:read_depth_histogram.iter().map(|h| h.1).sum(),
             peak_window_bases: window_bases,
             kmer_peak_depth: kmer_peak,
+            single_copy_peak_depth,
             read_depth_histogram,
             integer_read_depth_histogram,
             supported_kmer_histogram,
@@ -784,6 +841,7 @@ impl DepthGate {
         self.report.nuclear_peak_depth = depth;
         self.report.organelle_min_depth = self.organelle_min_depth;
         self.report.nuclear_source = source;
+        self.report.single_copy_peak_depth = None;
         self.report.nuclear_peak_shape_supported = None;
         self.report.nuclear_depth_warning = None;
     }
@@ -801,12 +859,17 @@ impl DepthGate {
 
     /// Both of the above from one look at the read's sampled k-mers.
     pub fn profile(&self, seq: &[u8]) -> Option<ReadDepth> {
+        self.profile_at(seq, self.organelle_min_depth)
+    }
+
+    /// Sample the same depth profile at a stage-specific threshold, without changing the gate.
+    pub(crate) fn profile_at(&self, seq: &[u8], min_depth: f64) -> Option<ReadDepth> {
         features(
             seq,
             &self.sketch,
             &self.params,
             self.threshold,
-            self.organelle_min_depth,
+            min_depth,
         )
         .map(|f| ReadDepth {
             organelle_like: passes(&f, &self.params),
@@ -1439,6 +1502,63 @@ mod tests {
         assert!(!read_peak_shape_supported(85, &histogram(&[30; 13])));
         assert!(!read_peak_shape_supported(85, &histogram(&[20,21,22,23,24,25,26,27,28,29,30,31,32])));
         assert!(read_peak_shape_supported(85, &histogram(&[10,10,10,20,40,60,40,20,10,10,10,10,10])));
+    }
+
+    #[test]
+    fn polyploid_spectrum_retains_both_peaks_and_global_threshold() {
+        let mut x = 5u64;
+        let mut genome = |n| (0..n).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            b"ACGT"[(x % 4) as usize] as char
+        }).collect::<String>();
+        let dir = std::env::temp_dir().join(format!("ovasm-two-peaks-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("reads.fa");
+        let mut reads = String::new();
+        for (i, (seq, copies)) in [(genome(60_000), 13), (genome(5_000), 5), (genome(6_000), 48),
+            (genome(6_000), 48), (genome(6_000), 48), (genome(6_000), 80)].into_iter().enumerate() {
+            for copy in 0..copies {
+                reads.push_str(&format!(">{i}-{copy}
+{seq}
+"));
+            }
+        }
+        std::fs::write(&path, reads).unwrap();
+        let mut gate = DepthGate::long_reads_with(|| read_batches(std::slice::from_ref(&path)),
+            "inputs", 16_000).unwrap();
+        assert_eq!(gate.report.nuclear_source, "reads");
+        assert_eq!(gate.report.judged_peak_depth, 48);
+        assert_eq!(gate.report.kmer_peak_depth, 13);
+        assert_eq!(gate.report.single_copy_peak_depth, Some(13));
+        assert_eq!(gate.nuclear_peak_depth, 48);
+        assert_eq!(gate.organelle_min_depth, 144.0);
+        gate.set_depth_fold(4.0);
+        assert_eq!(gate.organelle_min_depth, 192.0);
+        assert_eq!(gate.report.single_copy_peak_depth, Some(13));
+        gate.set_nuclear_depth(48, "given");
+        assert_eq!(gate.report.single_copy_peak_depth, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn polyploid_low_mode_requires_two_populations_and_not_a_two_copy_ratio() {
+        let mut hist = FxHashMap::from_iter([(5, 80), (10, 400), (11, 450), (12, 490),
+            (13, 500), (14, 490), (15, 450), (16, 400), (20, 300), (48, 400)]);
+        let estimate = |hist, reads| verified_single_copy_peak(hist, 13, reads, 64, 100_000);
+        assert_eq!(estimate(&hist, 48), Some(13));
+        assert_eq!(estimate(&hist, 13), None);
+        assert_eq!(estimate(&hist, 26), None);
+        assert_eq!(verified_single_copy_peak(&hist, 13, 48, 64, 1_000_000), None);
+        hist.insert(5, 350);
+        assert_eq!(estimate(&hist, 48), None);
+        hist.insert(5, 80);
+        hist.extend((17..=23).map(|d| (d, 453)));
+        assert_eq!(estimate(&hist, 48), None);
+        for d in 17..=23 { hist.remove(&d); }
+        hist.remove(&48);
+        assert_eq!(estimate(&hist, 48), None);
     }
 
     #[test]

@@ -281,7 +281,7 @@ pub struct WholeReadScan {
     /// Only the first is shallow.
     pub seed_reads_above_gate: FxHashMap<&'static str, usize>,
     /// Of those, the reads whose median sketch depth reaches the gate's organelle threshold
-    /// (`seed_at_gate_depth`), uniformly deep or not.
+    /// (`whole_read_seed_depth`), uniformly deep or not.
     pub seed_reads_at_gate_depth: FxHashMap<&'static str, usize>,
     /// The depth gate's nuclear peak stands for less sequence than a nuclear genome
     /// (`seedfree::MIN_NUCLEAR_GENOME`): the nucleus does not show in the sketch, and the gate's
@@ -306,7 +306,7 @@ impl WholeReadScan {
     /// none of the 46.5 kb mitochondrion); judged shallow, 27 kb of it at 99.7% identity.
     ///
     /// Nor is an organelle shallow whose seeds mostly stand at the gate's threshold by their median
-    /// depth, though not nine tenths of their k-mers (`seed_at_gate_depth`): a seed read is the
+    /// depth, though not nine tenths of their k-mers (`whole_read_seed_depth`): a seed read is the
     /// organelle by its genes, so its depth is the organelle's. Ceratobasidium cereale (PMAT2
     /// benchmark, 0.33 Gb: mitochondrion of 153 kb at 12-38x, nuclear peak 8x over 26 Mb,
     /// threshold 24x): none of 84 seeds was uniformly above 24x; called shallow and recruited in
@@ -324,19 +324,22 @@ impl WholeReadScan {
     }
 }
 
-/// Whether a whole-read seed, the span `lo..hi` of `seq` (`crop`), is organelle-like by the depth
-/// gate: judged on the seed itself, since a read that is partly nuclear is not organelle-like
-/// along its whole length however deep its organelle part (Gliophorus irrigatus: 6 of 21 whole
-/// reads above the gate, the organelle 10x over a 2x nucleus; called shallow, recruited ungated
-/// in one pass, 7 reads from the cropped seeds).
-fn seed_above_gate(gate: &DepthGate, seq: &[u8], lo: usize, hi: usize) -> bool {
-    gate.profile(&seq[lo..hi]).is_some_and(|d| d.organelle_like)
-}
+/// Extra depth margin over collapsed nuclear copies for a gene-supported fallback seed.
+/// It applies to both depth counters and prevents ambiguous crops from entering the bait.
+const COLLAPSED_SEED_MARGIN: f64 = 1.1;
 
-/// Whether a whole-read seed, the span `lo..hi` of `seq`, stands at the gate's organelle threshold
-/// by its median depth (`WholeReadScan::shallow`).
-fn seed_at_gate_depth(gate: &DepthGate, seq: &[u8], lo: usize, hi: usize) -> bool {
-    gate.profile(&seq[lo..hi]).is_some_and(|d| d.median >= gate.organelle_min_depth)
+/// Admission and the two depth counters for a gene-supported fallback crop. The primary
+/// cluster screen still uses the global threshold; fallback has independent gene evidence.
+fn whole_read_seed_depth(gate: &DepthGate, crop: &[u8]) -> (bool, bool, bool) {
+    let threshold = gate.report.single_copy_peak_depth.map_or(gate.organelle_min_depth, |single| {
+        (gate.report.depth_fold * f64::from(single))
+            .max(COLLAPSED_SEED_MARGIN * f64::from(gate.nuclear_peak_depth))
+    });
+    let profile = gate.profile_at(crop, threshold);
+    let at_depth = profile.as_ref().is_some_and(|d| d.median >= threshold);
+    let admitted = gate.report.single_copy_peak_depth.is_none() || at_depth;
+    let above = admitted && profile.is_some_and(|d| d.organelle_like);
+    (admitted, above, at_depth)
 }
 
 /// Distinct genes of its class a read needs in the whole-read scan. Without the depth gate a
@@ -2017,6 +2020,10 @@ fn whole_read_seeds(
             if *count >= WHOLE_READ_MAX_SEEDS {
                 return Ok(());
             }
+            let (admitted, uniformly_deep, median_deep) = whole_read_seed_depth(gate, &read.seq[lo..hi]);
+            if !admitted {
+                return Ok(());
+            }
             if !writers.contains_key(class) {
                 let path = out_dir.join(format!("protein_seeds.{class}.fasta"));
                 writers.insert(class, std::io::BufWriter::new(std::fs::File::create(path)?));
@@ -2025,10 +2032,10 @@ fn whole_read_seeds(
             write_whole_read_crop(writer, read, "whole_read_scan", lo, hi)?;
             *count += 1;
             *b.entry(class).or_insert(0) += (hi - lo) as u64;
-            if seed_above_gate(gate, &read.seq, lo, hi) {
+            if uniformly_deep {
                 *above.entry(class).or_insert(0) += 1;
             }
-            if seed_at_gate_depth(gate, &read.seq, lo, hi) {
+            if median_deep {
                 *at_depth.entry(class).or_insert(0) += 1;
             }
             Ok(())
@@ -2853,11 +2860,38 @@ mod tests {
             !gate.profile(&read).is_some_and(|d| d.organelle_like),
             "the whole read is half nuclear"
         );
-        assert!(seed_above_gate(&gate, &read, 0, 3000), "its seed is organelle-deep");
-        assert!(!seed_above_gate(&gate, &read, 3000, 6000), "a nuclear span is not");
-        assert!(seed_at_gate_depth(&gate, &read, 0, 3000), "and at its depth by median");
-        assert!(!seed_at_gate_depth(&gate, &read, 3000, 6000));
+        assert_eq!(whole_read_seed_depth(&gate, &read[..3000]), (true, true, true));
+        assert_eq!(whole_read_seed_depth(&gate, &read[3000..6000]), (true, false, false));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn polyploid_uniform_numts_fail_primary_screen_and_gene_supported_fallback() {
+        let dir = std::env::temp_dir().join(format!("ovasm-poly-protein-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("reads.fa");
+        let seqs = [pseudo_random(7_000, 31), pseudo_random(7_000, 41), pseudo_random(7_000, 51)];
+        let mut reads = String::new();
+        for (i, (seq, copies)) in seqs.iter().zip([48, 52, 66]).enumerate() {
+            for copy in 0..copies {
+                reads.push_str(&format!(">{i}-{copy}
+{}
+", std::str::from_utf8(seq).unwrap()));
+            }
+        }
+        std::fs::write(&path, reads).unwrap();
+        let mut gate = DepthGate::long_reads(&[path]).unwrap();
+        gate.set_nuclear_depth(48, "reads");
+        gate.report.single_copy_peak_depth = Some(13);
+        for (seq, depth) in seqs.iter().zip([48.0, 52.0]) {
+            assert_eq!(gate.median_depth(seq), Some(depth));
+            assert!(gate.profile_at(seq, 39.0).unwrap().organelle_like);
+            assert!(!gate.profile(seq).unwrap().organelle_like);
+            assert_eq!(whole_read_seed_depth(&gate, seq), (false, false, false));
+        }
+        assert!(!gate.profile(&seqs[2]).unwrap().organelle_like);
+        assert_eq!(whole_read_seed_depth(&gate, &seqs[2]), (true, true, true));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

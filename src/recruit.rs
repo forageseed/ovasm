@@ -2179,8 +2179,12 @@ fn gauge(d: Option<ReadDepth>, floor: Option<f64>, ceiling: Option<f64>) -> Gaug
 /// The nuclear depth is `extension_nuclear`'s.
 fn extension_deep(g: &DepthGate, core: Option<f64>) -> f64 {
     let organelle = g.organelle_min_depth;
-    let nuclear = extension_nuclear(g);
     core.map_or(organelle, |c| {
+        // A measured core above the collapsed peak and the caller's bait coverage
+        // are independent evidence for extension; neither is available to blind bootstrap.
+        let nuclear = g.report.single_copy_peak_depth
+            .filter(|_| c > f64::from(g.nuclear_peak_depth))
+            .map_or_else(|| extension_nuclear(g), f64::from);
         organelle
             .min((nuclear * c).sqrt())
             .min((EXTEND_NEAR_CORE * c).max(nuclear))
@@ -2215,6 +2219,16 @@ fn extension_nuclear(g: &DepthGate) -> f64 {
 
 /// Upper end of the read peak over the k-mer peak taken for two copies (`extension_nuclear`).
 const TWO_COPY_RATIO: f64 = 2.5;
+
+/// Blind leftover bootstrap always uses the conservative gate for a verified high-ratio
+/// spectrum. Preserve the existing behavior for ordinary and two-copy spectra.
+fn leftover_bootstrap_deep(g: &DepthGate, own: f64) -> f64 {
+    if g.report.single_copy_peak_depth.is_some() {
+        g.organelle_min_depth
+    } else {
+        extension_deep(g, Some(own))
+    }
+}
 
 /// See `extension_deep`: three quarters of a target's core depth leaves nearly all k-mers of its
 /// reads above the deep threshold (at 72x, 97% of Poisson counts are at least 54).
@@ -2505,6 +2519,11 @@ fn nuclear_depth_doubt(r: &crate::seedfree::GateReport, core: &[Option<f64>]) ->
         return None;
     }
     let under = core.iter().flatten().filter(|&&c| c < r.organelle_min_depth).count();
+    if let Some(single) = r.single_copy_peak_depth {
+        return (under > 0).then(|| format!(
+            "the depth gate retained the collapsed nuclear peak ({nuclear}x) and global              threshold ({:.0}x); bait-supported extension may use the verified single-copy              peak ({single}x) once the target core is above the collapsed peak", r.organelle_min_depth,
+        ));
+    }
     Some(match r.nuclear_source {
         "reads" if under == 0 => return None,
         "reads" => format!(
@@ -3648,11 +3667,10 @@ pub(crate) fn run_with_options_and_gate(
                     leftovers_judged[t] = true;
                     established_leftovers = true;
                     leftover_own = Some(own);
-                    // Established mitochondrial leftovers use the same nuclear-safe depth
-                    // test as extension. The global 3x-nuclear threshold otherwise rejects
-                    // a shallow second circle before its 0.5-2x target-depth test below.
-                    // Failed seeds and plastids retain the original global candidate test.
-                    let deep = extension_deep(g, Some(own));
+                    // Do not use the verified single-copy peak here: partial NUMT reads
+                    // have no strong bait linkage and can overlap the target's depth range.
+                    // For other spectra the existing shallow second-circle path is unchanged.
+                    let deep = leftover_bootstrap_deep(g, own);
                     let (picked, keys) = if depths.measured[t] >= CORE_MIN_READS
                         && core_depth[t].is_some()
                         && own > g.nuclear_peak_depth as f64
@@ -7036,6 +7054,62 @@ mod tests {
         let _ = cache.remove();
         let _ = cache2.remove();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn polyploid_blind_bootstrap_rejects_uniform_collapsed_numts() {
+        let dir = std::env::temp_dir().join(format!("ovasm-poly-bootstrap-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let fa = dir.join("reads.fa");
+        let pool = dir.join("leftovers.fa");
+        let seqs = [pseudo_random(7_000, 77), pseudo_random(7_000, 83)];
+        let mut library = String::new();
+        let mut leftover = String::new();
+        let mut bait = BaitSet::new(21);
+        let mt = bait.target("mitochondrion").unwrap();
+        for (i, (seq, copies)) in seqs.iter().zip([48, 52]).enumerate() {
+            let text = std::str::from_utf8(seq).unwrap();
+            for copy in 0..copies {
+                library.push_str(&format!(">{i}-{copy}
+{text}
+"));
+            }
+            leftover.push_str(&format!(">numt-{i}
+{text}
+"));
+            // The shared block is long enough for leftovers but far from enough to extend bait.
+            bait.add_sequence(mt, &seq[..1_800]);
+        }
+        bait.prepare_lookup();
+        std::fs::write(&fa, library).unwrap();
+        std::fs::write(&pool, leftover).unwrap();
+        let mut gate = DepthGate::long_reads(&[fa.clone()]).unwrap();
+        gate.set_nuclear_depth(48, "reads");
+        gate.report.kmer_peak_depth = 13;
+        gate.report.single_copy_peak_depth = Some(13);
+        let p = test_config(&fa, dir.join("unused"), 20, true).params;
+        let pick = |gate: &DepthGate, deep| bootstrap_candidates(
+            &pool, 33.0, mt, &bait, &p, gate, &FxHashSet::default(), deep, None,
+        ).unwrap().0;
+        let low = extension_deep(&gate, Some(66.0));
+        assert_eq!(low, (13.0f64 * 66.0).sqrt());
+        assert_eq!(extension_deep(&gate, None), 144.0);
+        assert_eq!(extension_deep(&gate, Some(48.0)), 48.0);
+        // Both candidates really reach the filter and would pass with the extension threshold.
+        let leaked = pick(&gate, Some(low));
+        assert_eq!(leaked.len(), 2);
+        assert!(leaked.iter().all(|s| leftover_at_depth(&gate, &bait, mt, s, low, (33.0, 132.0))));
+        assert!(pick(&gate, None).is_empty());
+        let blind = leftover_bootstrap_deep(&gate, 66.0);
+        assert_eq!(blind, 144.0);
+        assert!(pick(&gate, Some(blind)).is_empty());
+        // Preserve legacy two-copy bootstrap, including entry for a disconnected shallow circle.
+        gate.set_nuclear_depth(40, "reads");
+        gate.report.kmer_peak_depth = 20;
+        let old_style = leftover_bootstrap_deep(&gate, 64.0);
+        assert_eq!(old_style, (20.0f64 * 64.0).sqrt());
+        assert_eq!(pick(&gate, Some(old_style)).len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
