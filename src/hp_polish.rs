@@ -193,7 +193,7 @@ fn judge(current: u32, seen: &[u32; MAX_RUN + 1], min_obs: u32) -> Option<u32> {
 /// at 11 bp A/T). Telling them apart needs a parametric model of how the error grows with run
 /// length, extrapolated from the short runs (not done). `run hybrid` judges the runs with its short
 /// reads instead (see `longread::assemble`), which this does not affect.
-fn em_lengths(runs: &[(usize, &[u32; MAX_RUN + 1])], start: &[u32]) -> (Vec<u32>, usize, Vec<f64>) {
+fn em_fit(runs: &[(usize, &[u32; MAX_RUN + 1])], start: &[u32]) -> (Vec<u32>, usize, Vec<f64>, ErrorModel) {
     type Table = Vec<[f64; MAX_RUN + 1]>;
     let mut call = start.to_vec();
     let mut rounds = 0;
@@ -328,42 +328,76 @@ fn em_lengths(runs: &[(usize, &[u32; MAX_RUN + 1])], start: &[u32]) -> (Vec<u32>
         }
         (logp, logprior, exact)
     };
+    let mut model = None;
     while rounds < EM_ROUNDS {
         let (logp, logprior, exact) = fit(&call);
         rate = exact[0][1..].to_vec();
-        let next: Vec<u32> = runs
-            .par_iter()
-            .zip(&call)
-            .map(|((c, seen), &cur)| {
-                let lo = seen.iter().position(|&v| v > 0).unwrap_or(1).max(2) - 1;
-                let hi = (seen.iter().rposition(|&v| v > 0).unwrap_or(MAX_RUN) + 1).min(MAX_RUN);
-                let score = |l: usize| {
-                    logprior[*c][l] + seen.iter().enumerate().map(|(o, &v)| v as f64 * logp[*c][l][o]).sum::<f64>()
-                };
-                // the current length wins a tie
-                let mut best = (score(cur as usize), cur);
-                for l in lo..=hi {
-                    let s = score(l);
-                    if s > best.0 {
-                        best = (s, l as u32);
-                    }
-                }
-                best.1
-            })
-            .collect();
+        let m = ErrorModel { logp, logprior };
+        let next: Vec<u32> = runs.par_iter().zip(&call).map(|((c, seen), &cur)| m.best_length(*c, seen, cur)).collect();
         rounds += 1;
         let changed = next.iter().zip(&call).filter(|(a, b)| a != b).count();
         call = next;
+        model = Some(m);
         if changed == 0 {
             break;
         }
     }
+    // the model the last lengths were given by (not refitted to them: without convergence it differs)
+    let model = model.unwrap_or_else(|| {
+        let (logp, logprior, _) = fit(&call);
+        ErrorModel { logp, logprior }
+    });
+    (call, rounds, rate, model)
+}
+
+/// `em_fit` without the model.
+fn em_lengths(runs: &[(usize, &[u32; MAX_RUN + 1])], start: &[u32]) -> (Vec<u32>, usize, Vec<f64>) {
+    let (call, rounds, rate, _) = em_fit(runs, start);
     (call, rounds, rate)
+}
+
+/// The reads' error model a polish learned (`em_fit`): per class (0 A/T, 1 G/C), ln P(call | true
+/// length) and the ln prior of each length.
+#[derive(Clone)]
+pub struct ErrorModel {
+    logp: Vec<Vec<[f64; MAX_RUN + 1]>>,
+    logprior: Vec<Vec<f64>>,
+}
+
+impl ErrorModel {
+    /// The length of highest prior x likelihood for a run of class `c` with these calls; the
+    /// current length wins a tie.
+    fn best_length(&self, c: usize, seen: &[u32; MAX_RUN + 1], cur: u32) -> u32 {
+        let lo = seen.iter().position(|&v| v > 0).unwrap_or(1).max(2) - 1;
+        let hi = (seen.iter().rposition(|&v| v > 0).unwrap_or(MAX_RUN) + 1).min(MAX_RUN);
+        let score = |l: usize| self.logprior[c][l] + seen.iter().enumerate().map(|(o, &v)| v as f64 * self.logp[c][l][o]).sum::<f64>();
+        let mut best = (score(cur as usize), cur);
+        for l in lo..=hi {
+            let sc = score(l);
+            if sc > best.0 {
+                best = (sc, l as u32);
+            }
+        }
+        best.1
+    }
 }
 
 /// Polish the homopolymer runs of the molecules in `fasta` with the uncorrected `reads`; write
 /// them to `out` (same headers, `length=` updated) and return the report.
 pub fn polish(fasta: &Path, reads: &[PathBuf], out: &Path, min_obs: u32) -> Result<PolishReport> {
+    polish_with(fasta, reads, out, min_obs, None).map(|(rep, _)| rep)
+}
+
+/// `polish`, also returning the error model; with `model` the runs are given their lengths by that
+/// model (learned on other molecules from the same reads) instead of one learned here, so a run read
+/// alike in both sets of molecules comes out alike (master-circle isoforms beside their molecules).
+pub fn polish_with(
+    fasta: &Path,
+    reads: &[PathBuf],
+    out: &Path,
+    min_obs: u32,
+    model: Option<&ErrorModel>,
+) -> Result<(PolishReport, ErrorModel)> {
     let t0 = Instant::now();
     let mut mols = read_molecules(fasta)?;
     if mols.is_empty() {
@@ -529,7 +563,15 @@ pub fn polish(fasta: &Path, reads: &[PathBuf], out: &Path, min_obs: u32) -> Resu
             }
         }
     }
-    let (lengths, rounds, rate) = em_lengths(&classed, &mode);
+    let (lengths, rounds, rate, model) = match model {
+        None => em_fit(&classed, &mode),
+        Some(m) => (
+            classed.iter().zip(&mode).map(|((c, seen), &cur)| m.best_length(*c, seen, cur)).collect(),
+            0,
+            Vec::new(),
+            m.clone(),
+        ),
+    };
     rep.em_rounds = rounds;
     rep.at_exact_call_rate = rate;
     rep.runs_moved_from_mode = lengths.iter().zip(&mode).filter(|(a, b)| a != b).count();
@@ -572,7 +614,7 @@ pub fn polish(fasta: &Path, reads: &[PathBuf], out: &Path, min_obs: u32) -> Resu
     }
     w.flush()?;
     rep.elapsed_seconds = t0.elapsed().as_secs_f64();
-    Ok(rep)
+    Ok((rep, model))
 }
 
 /// The header with its `length=` field (if any) set to `len`.
@@ -646,6 +688,80 @@ mod tests {
         assert!(right(&call) >= 5900, "{} of 6000", right(&call));
         assert!(rounds >= 2);
         assert!((rate[6] - 0.40).abs() < 0.05, "learned P(7|7) {}", rate[6]);
+    }
+
+    #[test]
+    fn isoforms_polished_with_the_molecules_model_agree_on_shared_runs() {
+        // a 3 kb circle (runs up to 9, every run of 6 or more one short in the "assembly") and an
+        // isoform holding the first half of its compressed bases as a circle of its own; reads of the
+        // big circle. The isoform is polished on its own pass with the big circle's error model.
+        let mut seed = 41u64;
+        let mut truth = Vec::new();
+        while truth.len() < 3000 {
+            let b = b"ACGT"[(lcg(&mut seed) * 4.0) as usize % 4];
+            if truth.last() == Some(&b) {
+                continue;
+            }
+            let len = if lcg(&mut seed) < 0.1 { 6 + (lcg(&mut seed) * 4.0) as usize } else { 1 + (lcg(&mut seed) * 3.0) as usize };
+            truth.extend(std::iter::repeat(b).take(len));
+        }
+        let (tb, tr) = crate::hpc::compress(&truth).unwrap();
+        // both circles start and end on different bases (no run cut by the opening)
+        let mut n = tb.len();
+        while tb[n - 1] == tb[0] {
+            n -= 1;
+        }
+        let mut m = n / 2;
+        while tb[m - 1] == tb[0] {
+            m -= 1;
+        }
+        let (tb, tr) = (tb[..n].to_vec(), tr[..n].to_vec());
+        let spell = |b: &[u8], runs: &[u32]| -> String {
+            String::from_utf8(b.iter().zip(runs).flat_map(|(&x, &l)| std::iter::repeat(x).take(l as usize)).collect()).unwrap()
+        };
+        let damaged: Vec<u32> = tr.iter().map(|&l| if l >= 6 { l - 1 } else { l }).collect();
+        let dir = std::env::temp_dir().join(format!("ovasm-hp-iso-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (mol, iso) = (dir.join("m.fasta"), dir.join("i.fasta"));
+        let main_seq = spell(&tb, &damaged);
+        let iso_seq = spell(&tb[..m], &damaged[..m]);
+        fs::write(&mol, format!(">m circular=true length={}\n{}\n", main_seq.len(), main_seq)).unwrap();
+        fs::write(&iso, format!(">isoform.1.1 circular=true length={} conformation=isoform\n{}\n", iso_seq.len(), iso_seq)).unwrap();
+        let mut fq = String::new();
+        for i in 0..120 {
+            let start = (lcg(&mut seed) * n as f64) as usize;
+            let runs: Vec<u32> = (0..600)
+                .map(|j| {
+                    let l = tr[(start + j) % n];
+                    if lcg(&mut seed) < 0.05 * l as f64 && l > 1 { l - 1 } else { l }
+                })
+                .collect();
+            let bases: Vec<u8> = (0..600).map(|j| tb[(start + j) % n]).collect();
+            let mut read = spell(&bases, &runs).into_bytes();
+            if i % 2 == 1 {
+                read = crate::evidence::revcomp(&read);
+            }
+            fq.push_str(&format!("@r{i}\n{}\n+\n{}\n", String::from_utf8(read.clone()).unwrap(), "I".repeat(read.len())));
+        }
+        let rq = dir.join("r.fastq");
+        fs::write(&rq, fq).unwrap();
+        let (mol_out, iso_out) = (dir.join("m.p.fasta"), dir.join("i.p.fasta"));
+        let (_, model) = polish_with(&mol, &[rq.clone()], &mol_out, MIN_OBSERVATIONS, None).unwrap();
+        let (irep, _) = polish_with(&iso, &[rq], &iso_out, MIN_OBSERVATIONS, Some(&model)).unwrap();
+        assert!(irep.molecules[0].runs_lengthened > 0, "the isoform is polished too");
+        let runs_of = |p: &Path| -> (Vec<u8>, Vec<u32>) {
+            crate::hpc::compress(fs::read_to_string(p).unwrap().lines().nth(1).unwrap().as_bytes()).unwrap()
+        };
+        let (mb, mr) = runs_of(&mol_out);
+        let (ib, ir) = runs_of(&iso_out);
+        assert_eq!(mb, tb);
+        assert_eq!(ib[..], tb[..m]);
+        // the shared runs away from the isoform's own junction (reads cross it only on the big circle)
+        let shared = 60..m - 60;
+        assert_eq!(ir[shared.clone()], mr[shared.clone()], "shared runs polished alike");
+        assert_eq!(ir[shared.clone()], tr[shared], "and to their true length");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

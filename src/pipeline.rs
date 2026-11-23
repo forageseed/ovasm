@@ -4197,7 +4197,20 @@ fn assemble_organelle(
         let unpolished = dir.join("molecules.unpolished.fasta");
         log(&format!("polishing the homopolymer runs of the {organelle} molecules with the recruited reads (assembled uncorrected at low depth)"));
         fs::rename(&molecules_fa, &unpolished)?;
-        let rep = crate::hp_polish::polish(&unpolished, &reads_used, &molecules_fa, SHALLOW_POLISH_MIN_OBS)?;
+        let (rep, model) = crate::hp_polish::polish_with(&unpolished, &reads_used, &molecules_fa, SHALLOW_POLISH_MIN_OBS, None)?;
+        // master-circle isoforms (`master::finish` appends them to the molecules later): the same
+        // reads and the molecules' error model, so a run they share with the molecules gets the
+        // same length
+        let iso_fa = crate::linearize::isoform_fasta_path(&molecules_fa);
+        let iso_rep = if iso_fa.exists() {
+            let iso_unpolished = dir.join("molecules.isoforms.unpolished.fasta");
+            fs::rename(&iso_fa, &iso_unpolished)?;
+            let (r, _) = crate::hp_polish::polish_with(&iso_unpolished, &reads_used, &iso_fa, SHALLOW_POLISH_MIN_OBS, Some(&model))?;
+            files.insert("unpolished_isoforms".into(), path_str(&iso_unpolished));
+            Some(r)
+        } else {
+            None
+        };
         let (added, removed) = rep.molecules.iter().fold((0, 0), |a, m| (a.0 + m.bases_added, a.1 + m.bases_removed));
         log(&format!(
             "{} runs judged from {} reads; {} bases added, {} removed",
@@ -4207,7 +4220,11 @@ fn assemble_organelle(
             removed
         ));
         files.insert("unpolished_molecules".into(), path_str(&unpolished));
-        Some(serde_json::to_value(&rep)?)
+        let mut v = serde_json::to_value(&rep)?;
+        if let Some(r) = iso_rep {
+            v["isoforms"] = serde_json::to_value(&r)?;
+        }
+        Some(v)
     } else {
         None
     };
