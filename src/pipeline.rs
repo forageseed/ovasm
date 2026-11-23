@@ -4225,6 +4225,9 @@ fn assemble_organelle(
     // recruited reads (`hp_polish`, its error model learned from them) where a run is read
     // `SHALLOW_POLISH_MIN_OBS` times: four of the five came back to the reads' majority; the
     // A x10 at 342, read 16 x 9 and 11 x 10, stays 10. Deep HiFi runs, which correct, are not polished.
+    // A judged run changes only where the model and the lower median of its calls agree
+    // (`hp_polish::polish_shallow`): Gibbula magus (v3 draw, 8 reads) had three right runs moved
+    // by the model on a tie or a split.
     // a single molecule's gap between the ends of its longest anchor, from the reads across it
     // where the graph laid it otherwise (`span_fill`); before the polish, which then sees it
     let span_fill = if cfg.read_type == ReadType::Hifi && dir.join("molecules.fasta").exists() {
@@ -4267,14 +4270,15 @@ fn assemble_organelle(
         let unpolished = dir.join("molecules.unpolished.fasta");
         log(&format!("polishing the homopolymer runs of the {organelle} molecules with the recruited reads (assembled uncorrected at low depth)"));
         fs::rename(&molecules_fa, &unpolished)?;
-        let rep = crate::hp_polish::polish_with(&unpolished, &reads_used, &molecules_fa, SHALLOW_POLISH_MIN_OBS, None)?;
+        let rep = crate::hp_polish::polish_shallow(&unpolished, &reads_used, &molecules_fa, SHALLOW_POLISH_MIN_OBS)?;
         let (added, removed) = rep.molecules.iter().fold((0, 0), |a, m| (a.0 + m.bases_added, a.1 + m.bases_removed));
         log(&format!(
-            "{} runs judged from {} reads; {} bases added, {} removed",
+            "{} runs judged from {} reads; {} bases added, {} removed; {} held, the model and the median apart",
             rep.molecules.iter().map(|m| m.runs_judged).sum::<usize>(),
             rep.reads_placed,
             added,
-            removed
+            removed,
+            rep.runs_held_model_and_median_apart
         ));
         files.insert("unpolished_molecules".into(), path_str(&unpolished));
         Some(serde_json::to_value(&rep)?)

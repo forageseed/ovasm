@@ -187,6 +187,10 @@ struct PolishArgs {
     /// Fewest observations for a run to be judged.
     #[arg(long, default_value_t = hp_polish::MIN_OBSERVATIONS)]
     min_observations: u32,
+    /// The shallow HiFi polish of `run`: every read, and a judged run changes only where the
+    /// error model and the lower median of its calls agree.
+    #[arg(long)]
+    shallow: bool,
     #[arg(long)]
     threads: Option<usize>,
     /// Polished molecules (FASTA).
@@ -224,7 +228,11 @@ fn polish(args: PolishArgs) -> Result<()> {
     if let Some(n) = args.threads {
         rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;
     }
-    let r = hp_polish::polish(&args.molecules, &args.reads, &args.out, args.min_observations)?;
+    let r = if args.shallow {
+        hp_polish::polish_shallow(&args.molecules, &args.reads, &args.out, args.min_observations)?
+    } else {
+        hp_polish::polish(&args.molecules, &args.reads, &args.out, args.min_observations)?
+    };
     for m in &r.molecules {
         eprintln!(
             "[ovasm] polish {}: {} -> {} bp; {} of {} runs judged, {} lengthened (+{} bp), {} shortened (-{} bp)",
