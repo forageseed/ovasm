@@ -198,8 +198,9 @@ pub struct MasterCircle {
     /// ("a -> b (share)").
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub minority_junctions: Vec<String>,
-    /// The master circle is not the output (a minority junction and another cover to report):
-    /// the covers keep the reads' order and the master circle is listed among the isoforms.
+    /// The master circle is not the output (a junction the reads decide against it): a cover of
+    /// two or more circles, or else its anchors laid the reads' majority ways (`majority_split`),
+    /// goes first and the master circle is listed among the isoforms.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub demoted: bool,
 }
@@ -929,6 +930,30 @@ const DECISIVE_LN: f64 = std::f64::consts::LN_2;
 /// that end gets the share of one more read. (A topological bridge added for an end without
 /// a read bridge of its own reaches, reversed, ends that have them.)
 fn exit_fractions(br: &[Bridge]) -> Vec<f64> {
+    let (out, rc) = (one_end_shares(br), rc_index(br));
+    (0..br.len()).map(|i| (out[i] * out[rc[i]]).sqrt()).collect()
+}
+
+/// The lower of a bridge's shares at its two ends: the master-circle rule asks that at least
+/// `MASTER_MIN_JUNCTION_SHARE` of the reads go its way at each end, which the geometric mean of
+/// `exit_fractions` does not say (4 of 10 reads at one end, 4 of 4 at the other: 0.632, not 0.4).
+fn lower_end_shares(br: &[Bridge]) -> Vec<f64> {
+    let (out, rc) = (one_end_shares(br), rc_index(br));
+    (0..br.len()).map(|i| out[i].min(out[rc[i]])).collect()
+}
+
+/// Index of each bridge's reverse complement (`bridges` always adds it; it leaves from the far end).
+fn rc_index(br: &[Bridge]) -> Vec<usize> {
+    let pos: FxHashMap<&[Oriented], usize> = br
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.walk.as_slice(), i))
+        .collect();
+    br.iter().map(|b| pos[rc_walk(&b.walk).as_slice()]).collect()
+}
+
+/// Share of each bridge among the bridges leaving its first anchor end (see `exit_fractions`).
+fn one_end_shares(br: &[Bridge]) -> Vec<f64> {
     let mut total: FxHashMap<Oriented, u64> = FxHashMap::default();
     let mut read_total: FxHashMap<Oriented, u64> = FxHashMap::default();
     for b in br {
@@ -937,13 +962,7 @@ fn exit_fractions(br: &[Bridge]) -> Vec<f64> {
             *read_total.entry(b.walk[0]).or_default() += b.reads;
         }
     }
-    let pos: FxHashMap<&[Oriented], usize> = br
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.walk.as_slice(), i))
-        .collect();
-    let out: Vec<f64> = br
-        .iter()
+    br.iter()
         .map(|b| {
             let reads = read_total.get(&b.walk[0]).copied().unwrap_or(0);
             let denominator = match (reads, b.topological) {
@@ -952,14 +971,6 @@ fn exit_fractions(br: &[Bridge]) -> Vec<f64> {
                 (r, true) => r + b.reads,
             };
             b.reads as f64 / denominator.max(1) as f64
-        })
-        .collect();
-    br.iter()
-        .enumerate()
-        .map(|(i, b)| {
-            // `bridges` always adds the reverse complement, which leaves from the far end.
-            let j = pos[rc_walk(&b.walk).as_slice()];
-            (out[i] * out[j]).sqrt()
         })
         .collect()
 }
@@ -2605,14 +2616,18 @@ pub(crate) fn lay_read_copies(
 /// leaving a repeat their way is at least `MASTER_MIN_ISOFORM_SHARE`. Covers and their sequence
 /// are not changed; only which one is reported first.
 /// The reads outvote the master circle: where, at any junction the reads decide, under half of
-/// the reads leaving the repeat go its way (`MASTER_MIN_JUNCTION_SHARE`), it is not the output.
-/// The best-ranked cover stays first (when the master circle was itself first, the best-ranked
-/// cover of two or more circles goes first), and the master circle is the isoform, with its
-/// lowest share. Junctions the reads do not decide do not count: there it stays the output.
+/// the reads at either end go its way (`MASTER_MIN_JUNCTION_SHARE`, `lower_end_shares`), it is
+/// never the output: it is demoted and listed as the isoform, with its lowest share. When a cover
+/// of two or more circles was found, the best-ranked cover stays first (when the master circle
+/// was itself first, the best-ranked cover of two or more circles goes first). Otherwise its
+/// anchors are laid out the reads' majority ways (`majority_split`): the pieces that close are
+/// circles, the others linear molecules listed `unresolved`. Junctions the reads do not decide do
+/// not count: there it stays the output.
 fn promote_master_circle(
     ranked: &mut Vec<(Vec<Vec<Oriented>>, CoverReport, Vec<Found>)>,
     br: &[Bridge],
     label: &dyn Fn(&[Oriented]) -> String,
+    make: &dyn Fn(&[Found]) -> Result<(Vec<Vec<Oriented>>, CoverReport)>,
 ) -> Option<MasterCircle> {
     let single_circle = |c: &CoverReport, f: &[Found]| {
         c.molecules.len() == 1 && c.molecules[0].circular && f.len() == 1
@@ -2627,32 +2642,43 @@ fn promote_master_circle(
         .map(|&i| format!("{} ({} reads{})", label(&br[i].walk), br[i].reads, if br[i].weak { ", weak" } else { "" }))
         .collect();
     let master = &ranked[idx].1.molecules[0];
-    let master_bridges = &ranked[idx].2[0].bridges;
-    debug_assert_eq!(master.exit_fractions.len(), master_bridges.len());
-    let minority_junctions: Vec<String> = master_bridges
+    let master_found = ranked[idx].2[0].clone();
+    let low = lower_end_shares(br);
+    let minority_junctions: Vec<String> = master_found
+        .bridges
         .iter()
-        .zip(&master.exit_fractions)
-        .filter(|&(&i, &x)| br[i].reads >= MASTER_MIN_JUNCTION_READS && !br[i].weak && x < MASTER_MIN_JUNCTION_SHARE)
-        .map(|(&i, &x)| format!("{} ({x:.3})", label(&br[i].walk)))
+        .filter(|&&i| br[i].reads >= MASTER_MIN_JUNCTION_READS && !br[i].weak && low[i] < MASTER_MIN_JUNCTION_SHARE)
+        .map(|&i| format!("{} ({:.3})", label(&br[i].walk), low[i]))
         .collect();
     let multi_circle = |c: &CoverReport| c.molecules.len() >= 2 && c.molecules.iter().all(|m| m.circular);
-    let other_first = idx > 0 || ranked.iter().any(|(_, c, _)| multi_circle(c));
-    if !minority_junctions.is_empty() && other_first {
-        let share = master.exit_fractions.iter().copied().fold(f64::INFINITY, f64::min);
+    if !minority_junctions.is_empty() {
+        let share = master_found.bridges.iter().map(|&i| low[i]).fold(f64::INFINITY, f64::min);
         let isoform = Isoform {
             path: master.path.clone(),
             length: master.length,
             bridge_reads: master.bridge_reads.clone(),
             share: if share.is_finite() { share } else { 0.0 },
         };
-        if idx == 0 {
-            let j = ranked.iter().position(|(_, c, _)| multi_circle(c)).expect("checked above");
-            let first = ranked.remove(j);
-            ranked.insert(0, first);
+        let mut unresolved = Vec::new();
+        if let Some(j) = ranked.iter().position(|(_, c, _)| multi_circle(c)) {
+            if idx == 0 {
+                let first = ranked.remove(j);
+                ranked.insert(0, first);
+            }
+        } else {
+            let split = majority_split(br, &low, &master_found);
+            unresolved = split
+                .iter()
+                .filter(|f| !f.circular)
+                .map(|f| format!("{}: no read majority closes it", label(&candidate_walk(br, f))))
+                .collect();
+            if let Ok((walks, report)) = make(&split) {
+                ranked.insert(0, (walks, report, split));
+            }
         }
         return Some(MasterCircle {
             promoted_from_rank: idx,
-            unresolved: Vec::new(),
+            unresolved,
             isoforms: vec![isoform],
             isoforms_rejected: Vec::new(),
             minority_junctions,
@@ -2688,6 +2714,63 @@ fn promote_master_circle(
         ranked.insert(0, master);
     }
     Some(MasterCircle { promoted_from_rank: idx, unresolved, isoforms, isoforms_rejected, minority_junctions, demoted: false })
+}
+
+/// The anchors of a demoted master circle laid out the ways most reads take. From an anchor end
+/// the walk takes the bridge that at least `MASTER_MIN_JUNCTION_SHARE` of the reads take at both
+/// of its ends (`lower_end_shares`; decided: `MASTER_MIN_JUNCTION_READS` reads, spanned by reads,
+/// not weak) to another of the circle's anchors; the highest share wins, then the most reads, then
+/// the first bridge. Walks start at anchors no such bridge enters (in the circle's order), then at
+/// those left; a walk back to its start is a circle, one that stops (no majority bridge, or an
+/// anchor already laid) a linear molecule. Every anchor of the circle is laid once.
+fn majority_split(br: &[Bridge], low: &[f64], master: &Found) -> Vec<Found> {
+    let mut order = vec![master.start];
+    let n = master.bridges.len();
+    order.extend(master.bridges[..n.saturating_sub(1)].iter().map(|&i| *br[i].walk.last().unwrap()));
+    let anchors: FxHashSet<usize> = order.iter().map(|o| o.0).collect();
+    let mut succ: FxHashMap<Oriented, usize> = FxHashMap::default();
+    for (i, b) in br.iter().enumerate() {
+        let (from, to) = (b.walk[0], *b.walk.last().unwrap());
+        if b.topological || b.weak || b.reads < MASTER_MIN_JUNCTION_READS || low[i] < MASTER_MIN_JUNCTION_SHARE
+            || !anchors.contains(&from.0) || !anchors.contains(&to.0)
+        {
+            continue;
+        }
+        let better = match succ.get(&from) {
+            Some(&j) => low[i] > low[j] || (low[i] == low[j] && b.reads > br[j].reads),
+            None => true,
+        };
+        if better {
+            succ.insert(from, i);
+        }
+    }
+    let entered: FxHashSet<Oriented> = succ.values().map(|&i| *br[i].walk.last().unwrap()).collect();
+    let mut laid: FxHashSet<usize> = FxHashSet::default();
+    let mut out = Vec::new();
+    for heads_only in [true, false] {
+        for &start in &order {
+            if laid.contains(&start.0) || (heads_only && entered.contains(&start)) {
+                continue;
+            }
+            laid.insert(start.0);
+            let (mut cur, mut bridges, mut circular) = (start, Vec::new(), false);
+            while let Some(&i) = succ.get(&cur) {
+                let next = *br[i].walk.last().unwrap();
+                if next == start {
+                    bridges.push(i);
+                    circular = true;
+                    break;
+                }
+                if !laid.insert(next.0) {
+                    break;
+                }
+                bridges.push(i);
+                cur = next;
+            }
+            out.push(Found { start, bridges, circular });
+        }
+    }
+    out
 }
 
 fn cover_order(a: &CoverReport, b: &CoverReport) -> Ordering {
@@ -3758,7 +3841,7 @@ fn run_inner(
         }
         ranked.sort_by(|(wa, a, _), (wb, b, _)| cover_order(a, b).then_with(|| wa.cmp(wb)));
         if p.master_circle {
-            rep.master_circle = promote_master_circle(&mut ranked, &br, &label);
+            rep.master_circle = promote_master_circle(&mut ranked, &br, &label, &cover_report);
         }
         rep.candidates = ranked.len();
         rep.margin_ln = ranked.first().and_then(|(_, best, _)| {
@@ -4497,12 +4580,12 @@ mod tests {
         // closes through u3 (90 and 86 reads); the master circle u0 u3 u2 u3 takes the two cross
         // junctions (10 and 12 reads), about 0.1 of the reads leaving u3 each way.
         let bridge = |walk: Vec<Oriented>, reads| Bridge { walk, reads, topological: false, weak: false };
-        let mk = |cross: [u64; 2]| vec![
+        let mk = |cross: [u64; 2]| with_rc(vec![
             bridge(vec![(0, true), (3, true), (0, true)], 90),
             bridge(vec![(2, true), (3, true), (2, true)], 86),
             bridge(vec![(0, true), (3, true), (2, true)], cross[0]),
             bridge(vec![(2, true), (3, true), (0, true)], cross[1]),
-        ];
+        ]);
         let label = |w: &[Oriented]| w.iter().map(|&(s, f)| format!("u{s}{}", if f { '+' } else { '-' })).collect::<Vec<_>>().join(" ");
         let lin = |path: &str, length, reads: Vec<u64>, exit: Vec<f64>| Linearization {
             path: path.into(), circular: true, length, bridge_reads: reads, exit_fractions: exit, score: 0.0 };
@@ -4519,24 +4602,124 @@ mod tests {
         };
         // the reads take the sub-circles' ways: they stay the output, the master circle is the isoform
         let (br, mut r) = (mk([10, 12]), ranked([10, 12], vec![0.10, 0.12]));
-        let mc = promote_master_circle(&mut r, &br, &label).unwrap();
+        let make = |c: &[Found]| test_cover(&br, c, &label);
+        let mc = promote_master_circle(&mut r, &br, &label, &make).unwrap();
         assert!(mc.demoted);
         assert_eq!(mc.minority_junctions.len(), 2);
         assert_eq!(r[0].1.molecules.len(), 2, "the two sub-circles are the output");
         assert_eq!(mc.isoforms.len(), 1);
         assert_eq!(mc.isoforms[0].path, "u0+ u3+ u2+ u3+");
         assert!((mc.isoforms[0].share - 0.10).abs() < 1e-9);
-        // the reads take the master circle's way at every repeat: it is the output, as before
-        let (br, mut r) = (mk([60, 70]), ranked([60, 70], vec![0.6, 0.7]));
-        let mc = promote_master_circle(&mut r, &br, &label).unwrap();
+        // the reads take the master circle's way at every repeat, at both ends of each junction
+        // (100 of 190 and 100 of 186): it is the output, as before
+        let (br, mut r) = (mk([100, 100]), ranked([100, 100], vec![0.53, 0.53]));
+        let make = |c: &[Found]| test_cover(&br, c, &label);
+        let mc = promote_master_circle(&mut r, &br, &label, &make).unwrap();
         assert!(!mc.demoted && mc.minority_junctions.is_empty());
         assert_eq!(r[0].1.molecules[0].path, "u0+ u3+ u2+ u3+");
         // junctions the reads do not decide (under 3 reads) do not outvote it: unresolved, as before
         let (br, mut r) = (mk([2, 2]), ranked([2, 2], vec![0.02, 0.02]));
-        let mc = promote_master_circle(&mut r, &br, &label).unwrap();
+        let make = |c: &[Found]| test_cover(&br, c, &label);
+        let mc = promote_master_circle(&mut r, &br, &label, &make).unwrap();
         assert!(!mc.demoted);
         assert_eq!(mc.unresolved.len(), 2);
         assert_eq!(r[0].1.molecules[0].path, "u0+ u3+ u2+ u3+");
+    }
+
+    /// Bridges with their reverse complements, as `bridges` returns them.
+    fn with_rc(br: Vec<Bridge>) -> Vec<Bridge> {
+        let rc: Vec<Bridge> = br.iter().map(|b| Bridge { walk: rc_walk(&b.walk), ..b.clone() }).collect();
+        br.into_iter().chain(rc).collect()
+    }
+
+    /// A cover as `run`'s `cover_report` makes it, for the master-circle tests.
+    fn test_cover(br: &[Bridge], cover: &[Found], label: &dyn Fn(&[Oriented]) -> String) -> Result<(Vec<Vec<Oriented>>, CoverReport)> {
+        let frac = exit_fractions(br);
+        let walks: Vec<Vec<Oriented>> = cover.iter().map(|f| candidate_walk(br, f)).collect();
+        let molecules = cover
+            .iter()
+            .zip(&walks)
+            .map(|(f, w)| Linearization {
+                path: label(w),
+                circular: f.circular,
+                length: 0,
+                score: 0.0,
+                bridge_reads: f.bridges.iter().map(|&i| br[i].reads).collect(),
+                exit_fractions: f.bridges.iter().map(|&i| frac[i]).collect(),
+            })
+            .collect();
+        Ok((walks, CoverReport { score: 0.0, molecules, weak_bridges: 0, topological_bridges: 0, copy_deviation: 0, read_support: None }))
+    }
+
+    #[test]
+    fn a_minority_master_circle_with_no_other_cover_is_split_the_reads_majority_ways() {
+        // only the master circle u0 u3 u2 u3 was found; at each cross junction about 0.1 of the
+        // reads go its way. Its anchors laid the reads' ways: each closes through u3 on its own.
+        let bridge = |walk: Vec<Oriented>, reads| Bridge { walk, reads, topological: false, weak: false };
+        let label = |w: &[Oriented]| w.iter().map(|&(s, f)| format!("u{s}{}", if f { '+' } else { '-' })).collect::<Vec<_>>().join(" ");
+        let master_only = |br: &[Bridge]| {
+            let f = vec![Found { start: (0, true), bridges: vec![2, 3], circular: true }];
+            let (w, c) = test_cover(br, &f, &label).unwrap();
+            vec![(w, c, f)]
+        };
+        let br = with_rc(vec![
+            bridge(vec![(0, true), (3, true), (0, true)], 90),
+            bridge(vec![(2, true), (3, true), (2, true)], 86),
+            bridge(vec![(0, true), (3, true), (2, true)], 10),
+            bridge(vec![(2, true), (3, true), (0, true)], 12),
+        ]);
+        let mut r = master_only(&br);
+        let make = |c: &[Found]| test_cover(&br, c, &label);
+        let mc = promote_master_circle(&mut r, &br, &label, &make).unwrap();
+        assert!(mc.demoted, "a minority master circle is demoted with no other cover too");
+        assert_eq!(mc.minority_junctions.len(), 2);
+        assert_eq!(mc.isoforms[0].path, "u0+ u3+ u2+ u3+");
+        let mut out: Vec<(&str, bool)> = r[0].1.molecules.iter().map(|m| (m.path.as_str(), m.circular)).collect();
+        out.sort();
+        assert_eq!(out, vec![("u0+ u3+", true), ("u2+ u3+", true)]);
+        assert!(mc.unresolved.is_empty());
+        // u2 has no way of its own the reads take: u0 closes, u2 stays a linear piece, unresolved
+        let br = with_rc(vec![
+            bridge(vec![(0, true), (3, true), (0, true)], 90),
+            bridge(vec![(5, true), (6, true), (5, true)], 1),
+            bridge(vec![(0, true), (3, true), (2, true)], 10),
+            bridge(vec![(2, true), (3, true), (0, true)], 12),
+        ]);
+        let mut r = master_only(&br);
+        let make = |c: &[Found]| test_cover(&br, c, &label);
+        let mc = promote_master_circle(&mut r, &br, &label, &make).unwrap();
+        assert!(mc.demoted);
+        let mut out: Vec<(&str, bool)> = r[0].1.molecules.iter().map(|m| (m.path.as_str(), m.circular)).collect();
+        out.sort();
+        assert_eq!(out, vec![("u0+ u3+", true), ("u2+", false)]);
+        assert_eq!(mc.unresolved, vec!["u2+: no read majority closes it".to_string()]);
+    }
+
+    #[test]
+    fn a_junction_needs_half_the_reads_at_each_of_its_ends() {
+        // u0 -> u2 through u3: 4 of the 10 reads leaving u0 go there (6 go on to u5), and all 4
+        // reads coming into u2 come from u0. The geometric mean says 0.632; the rule's share is 0.4.
+        let bridge = |walk: Vec<Oriented>, reads| Bridge { walk, reads, topological: false, weak: false };
+        let label = |w: &[Oriented]| w.iter().map(|&(s, f)| format!("u{s}{}", if f { '+' } else { '-' })).collect::<Vec<_>>().join(" ");
+        let br = with_rc(vec![
+            bridge(vec![(0, true), (3, true), (2, true)], 4),
+            bridge(vec![(2, true), (3, true), (0, true)], 4),
+            bridge(vec![(0, true), (3, true), (5, true)], 6),
+        ]);
+        assert!((exit_fractions(&br)[0] - 0.4f64.sqrt()).abs() < 1e-9);
+        assert!((lower_end_shares(&br)[0] - 0.4).abs() < 1e-9);
+        assert!((lower_end_shares(&br)[1] - 1.0).abs() < 1e-9);
+        let f = vec![Found { start: (0, true), bridges: vec![0, 1], circular: true }];
+        let (w, c) = test_cover(&br, &f, &label).unwrap();
+        let mut r = vec![(w, c, f)];
+        let make = |c: &[Found]| test_cover(&br, c, &label);
+        let mc = promote_master_circle(&mut r, &br, &label, &make).unwrap();
+        assert!(mc.demoted);
+        assert_eq!(mc.minority_junctions, vec!["u0+ u3+ u2+ (0.400)".to_string()]);
+        // u0's majority leaves the circle (to u5); u2 -> u0 is taken: one linear molecule
+        let mut out: Vec<(&str, bool)> = r[0].1.molecules.iter().map(|m| (m.path.as_str(), m.circular)).collect();
+        out.sort();
+        assert_eq!(out, vec![("u2+ u3+ u0+", false)]);
     }
 
     #[test]
