@@ -1,7 +1,7 @@
 //! One HiFi rescue from the original recruited pools, after plastid assembly.
 //! The negative evidence is the delivered plastid molecules, not bait or graph branches.
 
-use crate::evidence::{revcomp, Graph, Oriented};
+use crate::evidence::{flip, revcomp, Graph, Oriented};
 use crate::kmer::CanonicalKmers;
 use crate::recruit::{for_each_rec, read_batches, sample_name, write_rec};
 use anyhow::Result;
@@ -43,8 +43,9 @@ pub(crate) fn plastid_words(molecules: &[(String, Vec<u8>)]) -> Words {
     words
 }
 
-/// GFA dead ends plus actual endpoints of the solver's unresolved linear paths.
-pub(crate) fn ends(g: &Graph, linear_paths: impl IntoIterator<Item = (Oriented, Oriented)>) -> Vec<Oriented> {
+/// Only physical graph ends. A linear representative can stop at an existing
+/// continuation because of phasing or copy choice; that is not an absent flank.
+pub(crate) fn ends(g: &Graph) -> Vec<Oriented> {
     let mut outgoing = vec![[false; 2]; g.seqs.len()];
     for &(from, to) in &g.links {
         outgoing[from.0][usize::from(from.1)] = true;
@@ -55,10 +56,6 @@ pub(crate) fn ends(g: &Graph, linear_paths: impl IntoIterator<Item = (Oriented, 
         for (j, linked) in directions.into_iter().enumerate() {
             if !linked { ends.insert((i, j != 0)); }
         }
-    }
-    for (first, last) in linear_paths {
-        ends.insert((first.0, !first.1));
-        ends.insert(last);
     }
     ends.into_iter().collect()
 }
@@ -193,6 +190,8 @@ pub(crate) struct Report {
     pub bases: u64,
     pub cap_bases: u64,
     pub missing_bp_estimate: usize,
+    #[serde(skip)]
+    supported_junctions: FxHashSet<Junction>,
 }
 
 fn support(candidates: &[&Candidate]) -> FxHashMap<Junction, usize> {
@@ -242,7 +241,8 @@ fn select<'a>(candidates: &'a [Candidate], depth: f64, recruited_bases: u64, rep
     selected.retain(|c| {
         let mut ok = false;
         for h in &c.crossings {
-            if h.keys.iter().any(|k| votes[k] >= MIN_READS) {
+            for &key in h.keys.iter().filter(|k| votes[k] >= MIN_READS) {
+                report.supported_junctions.insert(key);
                 supported_ends.insert(h.end);
                 ok = true;
             }
@@ -287,21 +287,91 @@ pub(crate) fn collect(
     report.anchored_reads = candidates.len();
     let selected = select(&candidates, depth, recruited_bases, &mut report);
     if selected.is_empty() { return Ok(report); }
-    let mut rows = vec![FxHashSet::default(); pools.len()];
-    for c in selected { rows[c.pool].insert(c.row); }
+    let mut rows = vec![FxHashMap::default(); pools.len()];
+    for c in selected { rows[c.pool].insert(c.row, c); }
     let mut writer = BufWriter::new(File::create(out)?);
+    let mut audit = BufWriter::new(File::create(out.with_extension("tsv"))?);
+    writeln!(audit, "read_id	pool	read_bp	physical_ends")?;
     for (path, rows) in pools.iter().zip(rows) {
         if rows.is_empty() { continue; }
         let mut index = 0;
         let mut write = Ok(());
         for_each_rec(path, |r| {
-            if rows.contains(&index) && write.is_ok() { write = write_rec(&mut writer, &r); }
+            if let Some(c) = rows.get(&index).filter(|_| write.is_ok()) {
+                let ends = c.crossings.iter().filter(|h| h.keys.iter().any(|k| report.supported_junctions.contains(k)))
+                    .map(|h| graph.label(open_ends[h.end])).collect::<std::collections::BTreeSet<_>>();
+                write = write_rec(&mut writer, &r).and_then(|()| writeln!(audit, "{}	{}	{}	{}",
+                    String::from_utf8_lossy(sample_name(&r.id, true)), path.display(), c.len,
+                    ends.into_iter().collect::<Vec<_>>().join(",")).map_err(Into::into));
+            }
             index += 1;
         })?;
         write?;
     }
     writer.flush()?;
+    audit.flush()?;
     Ok(report)
+}
+
+fn circular(header: &str) -> bool {
+    header.split_whitespace().any(|field| field == "circular=true")
+}
+
+/// Test the same flank and outward fingerprint in the new representative. A change in
+/// global end count, or an existing internal path copied into the retry, is not enough.
+pub(crate) fn extended_ends(
+    graph: &Graph, ends: &[Oriented], plastid: &Words, selection: &Report,
+    before: &[(String, Vec<u8>)], after: &[(String, Vec<u8>)],
+) -> Vec<String> {
+    let tips = Tips::new(graph, ends, plastid);
+    let witnessed = |molecules: &[(String, Vec<u8>)]| {
+        molecules.iter().flat_map(|(h, seq)| {
+            let wrap;
+            let seq = if circular(h) {
+                let flank = seq.len().min(TIP_BP + FINGERPRINT_BP);
+                wrap = [&seq[seq.len() - flank..], &seq[..]].concat();
+                wrap.as_slice()
+            } else { seq.as_slice() };
+            tips.crossings(seq).into_iter().flat_map(|h| h.keys)
+                .filter(|k| selection.supported_junctions.contains(k)).collect::<Vec<_>>()
+        }).collect::<FxHashSet<_>>()
+    };
+    let old = witnessed(before);
+    witnessed(after).difference(&old).map(|&(i, _)| graph.label(ends[i]))
+        .collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+}
+
+/// Preserve each previously spelled mt junction, even if it accounts for far less
+/// than 1% of a large genome. Score sequence across the junction (not node labels)
+/// and include the origin of circles so that rotations do not count as losses.
+pub(crate) fn lost_junctions(
+    g: &Graph, walks: &[(Vec<Oriented>, bool)], after: &[(String, Vec<u8>)], plastid: &Words,
+) -> Vec<String> {
+    let after_words = plastid_words(after);
+    let overlaps: FxHashMap<_, _> = g.links.iter().zip(&g.overlaps).flat_map(|(&(a, b), &n)| {
+        [((a, b), n), ((flip(b), flip(a)), n)]
+    }).collect();
+    let mut lost = std::collections::BTreeSet::new();
+    for (walk, closed) in walks {
+        for [a, b] in walk.windows(2).map(|w| [w[0], w[1]])
+            .chain(walk.last().zip(walk.first()).filter(|_| *closed).map(|(&a, &b)| [a, b]))
+        {
+            let Some(&n) = overlaps.get(&(a, b)) else { continue; };
+            let left = &g.seqs[a.0];
+            let right = &g.seqs[b.0];
+            if n >= right.len() || left.len() < K - 1 { continue; }
+            let stop = (n + K - 1).min(right.len());
+            let mut seam = if a.1 { left[left.len() - (K - 1)..].to_vec() } else { revcomp(&left[..K - 1]) };
+            if b.1 { seam.extend(&right[n..stop]); }
+            else { seam.extend(revcomp(&right[right.len()-stop..right.len()-n])); }
+            let words: Words = CanonicalKmers::new(&seam, K).map(|(_, k)| k)
+                .filter(|k| !plastid.contains(k)).collect();
+            if !words.is_empty() && 2 * words.intersection(&after_words).count() < words.len() {
+                lost.insert(format!("{} {}", g.label(a), g.label(b)));
+            }
+        }
+    }
+    lost.into_iter().collect()
 }
 
 /// Reject loss of original mt-specific sequence or a detached pt-like molecule.
@@ -332,6 +402,41 @@ mod tests {
     }
 
     fn record(seq: Vec<u8>) -> (String, Vec<u8>) { ("molecule circular=false".into(), seq) }
+
+    #[test]
+    fn needs_a_new_selected_flank_in_the_delivered_sequence() {
+        let tip = dna(1_600, 42);
+        let flank = dna(800, 61);
+        let g = graph(tip.clone());
+        let ends = [(0, true)];
+        let pt = Words::default();
+        let joined = [&tip[..], &flank[..]].concat();
+        let tips = Tips::new(&g, &ends, &pt);
+        let report = Report {
+            supported_junctions: tips.crossings(&joined)[0].keys.iter().copied().collect(),
+            ..Default::default()
+        };
+        let before = [record(tip)];
+        assert!(extended_ends(&g, &ends, &pt, &report, &before, &before).is_empty());
+        let rotated = [&joined[1_600..], &joined[..1_600]].concat();
+        let after = [("molecule circular=true".into(), rotated)];
+        assert_eq!(extended_ends(&g, &ends, &pt, &report, &before, &after), ["tip+"]);
+        assert!(extended_ends(&g, &ends, &pt, &report, &after, &after).is_empty());
+    }
+
+    #[test]
+    fn existing_junction_is_protected_even_if_bulk_sequence_is_retained() {
+        let left = dna(2_500, 13);
+        let right = dna(2_500, 29);
+        let g = Graph {
+            names: vec!["left".into(), "right".into()], seqs: vec![left.clone(), right.clone()],
+            links: vec![((0, true), (1, true))], overlaps: vec![0],
+        };
+        let walks = [(vec![(0, true), (1, true)], false)];
+        let pt = Words::default();
+        assert_eq!(lost_junctions(&g, &walks, &[record(left.clone()), record(right.clone())], &pt), ["left+ right+"]);
+        assert!(lost_junctions(&g, &walks, &[("circle circular=true".into(), [right, left].concat())], &pt).is_empty());
+    }
 
     #[test]
     fn finished_plastid_does_not_exclude_a_mitochondrial_graph_branch() {
@@ -413,8 +518,7 @@ mod tests {
         let donor = dna(3_000, 12);
         let mut g = graph(mt.clone());
         g.links.push(((0, true), (0, true)));
-        assert!(ends(&g, []).is_empty());
-        assert_eq!(ends(&g, [((0, true), (0, true))]), [(0, false), (0, true)]);
+        assert!(ends(&g).is_empty());
         let before = [record(mt.clone())];
         let pt = plastid_words(&[record(donor.clone())]);
         assert!(preserves_mitochondrion(&before, &[record([&mt[..], &donor[..]].concat())], &pt));

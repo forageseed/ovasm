@@ -638,6 +638,7 @@ struct GraphAttempts<'a> {
     /// `assemble graph --depth-reference` (`RunConfig::depth_reference`).
     depth_reference: Option<&'a Path>,
     experimental_deep_bubble_fraction: Option<f64>,
+    rescued_repeat_copies: bool,
 }
 
 /// The median length of the first reads of `reads` (up to 100,000 of the first file).
@@ -763,13 +764,16 @@ impl Attempts for GraphAttempts<'_> {
         log("evaluating read support and repeat pairings");
         evidence_argv(&graph, self.reads, &d.join("evidence.json"), self.read_type).run()?;
         log("generating representative sequences and retaining configuration uncertainty");
-        Argv::new("solve linearize")
+        let mut solve = Argv::new("solve linearize")
             .opt("--gfa", &graph)
             .opt("--evidence", d.join("evidence.json"))
             .opt("--out-fasta", &fasta)
             .opt("--out-json", d.join("linearization.json"))
-            .opt("--min-reads", "2")
-            .run()?;
+            .opt("--min-reads", "2");
+        if self.rescued_repeat_copies {
+            solve = solve.arg("--rescued-repeat-copies");
+        }
+        solve.run()?;
         let linearization = read_json(&d.join("linearization.json"))?;
         let molecules = molecules_of(&linearization);
         let o = Outcome {
@@ -2656,6 +2660,7 @@ fn try_local_k_stepdown_close(
             nuclear_share: None,
             depth_reference: None,
             experimental_deep_bubble_fraction: None,
+            rescued_repeat_copies: false,
         };
         let Ok(o) = ga.attempt(Some(k_try)) else {
             continue;
@@ -2873,6 +2878,7 @@ fn rescue_autonomous_closed_circles(
         nuclear_share: None,
         depth_reference: None,
         experimental_deep_bubble_fraction: None,
+        rescued_repeat_copies: false,
     };
     let sub_ladder = k_ladder(&mut sub_attempts, true, None)?;
     let mol_path = asm_dir.join("molecules.fasta");
@@ -3553,24 +3559,17 @@ fn close_remaining_open_mt_components(
 
 const GRAPH_END_ADDBACK_DIR: &str = "graph-end-addback";
 
-fn addback_graph(dir: &Path, filtered: bool) -> Result<(crate::evidence::Graph, Vec<crate::evidence::Oriented>)> {
-    let name = if filtered { "assembly.filtered.gfa" } else { "assembly.gfa" };
-    let g = parse_gfa(&dir.join(name))?;
+fn addback_walks(dir: &Path, g: &crate::evidence::Graph) -> Result<Vec<(Vec<crate::evidence::Oriented>, bool)>> {
     let linear = read_json(&dir.join("linearization.json"))?;
     let index: BTreeMap<_, _> = g.names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
     let oriented = |s: &str| {
         let name = s.strip_suffix(['+', '-'])?;
         Some((*index.get(name)?, s.ends_with('+')))
     };
-    let paths = molecules_of(&linear).into_iter().filter_map(|m| {
-        if m["circular"].as_bool() != Some(false) { return None; }
-        let mut path = m["path"].as_str()?.split_whitespace();
-        let first = path.next()?;
-        let last = path.next_back().unwrap_or(first);
-        Some((oriented(first)?, oriented(last)?))
-    });
-    let ends = crate::graph_end_addback::ends(&g, paths);
-    Ok((g, ends))
+    Ok(molecules_of(&linear).into_iter().filter_map(|m| {
+        let walk = m["path"].as_str()?.split_whitespace().map(oriented).collect::<Option<Vec<_>>>()?;
+        Some((walk, m["circular"].as_bool()?))
+    }).collect())
 }
 
 fn add_back_at_graph_ends(
@@ -3581,7 +3580,9 @@ fn add_back_at_graph_ends(
     partial: Option<&Path>,
     bases: u64,
 ) -> Result<Option<(Outcome, Vec<PathBuf>)>> {
-    let (graph, ends) = addback_graph(attempts.dir, attempts.filter.is_some())?;
+    let graph_name = if attempts.filter.is_some() { "assembly.filtered.gfa" } else { "assembly.gfa" };
+    let graph = parse_gfa(&attempts.dir.join(graph_name))?;
+    let ends = crate::graph_end_addback::ends(&graph);
     if ends.is_empty() { return Ok(None); }
     let mut pools = plastid.pools.to_vec();
     pools.extend(partial.map(Path::to_path_buf));
@@ -3606,7 +3607,7 @@ fn add_back_at_graph_ends(
     }
     let mut with = attempts.reads.to_vec();
     with.push(rescued);
-    let mut retry = GraphAttempts { reads: &with, dir: &sub, ..*attempts };
+    let mut retry = GraphAttempts { reads: &with, dir: &sub, rescued_repeat_copies: true, ..*attempts };
     audit["rounds"] = 1.into();
     let outcome = match retry.attempt(Some(initial.k)) {
         Ok(outcome) => outcome,
@@ -3619,12 +3620,17 @@ fn add_back_at_graph_ends(
     };
     let mut kept = false;
     if outcome.accepted() && outcome.open_ends <= initial.open_ends {
-        let (_, after_ends) = addback_graph(&sub, attempts.filter.is_some())?;
-        if after_ends.len() < ends.len() || outcome.circular_bases > initial.circular_bases {
-            let before = parse_fasta_records(&attempts.dir.join("molecules.fasta"))?;
-            let after = parse_fasta_records(&sub.join("molecules.fasta"))?;
-            kept = crate::graph_end_addback::preserves_mitochondrion(&before, &after, &plastid.words);
-        }
+        let after_graph = parse_gfa(&sub.join(graph_name))?;
+        let after_ends = crate::graph_end_addback::ends(&after_graph);
+        let before = parse_fasta_records(&attempts.dir.join("molecules.fasta"))?;
+        let after = parse_fasta_records(&sub.join("molecules.fasta"))?;
+        let extended = crate::graph_end_addback::extended_ends(&graph, &ends, &plastid.words, &report, &before, &after);
+        let walks = addback_walks(attempts.dir, &graph)?;
+        let lost = crate::graph_end_addback::lost_junctions(&graph, &walks, &after, &plastid.words);
+        kept = !extended.is_empty() && lost.is_empty()
+            && crate::graph_end_addback::preserves_mitochondrion(&before, &after, &plastid.words);
+        audit["extended_ends"] = json!(extended);
+        audit["lost_junctions"] = json!(lost);
         audit["endpoints_after"] = after_ends.len().into();
     }
     log(&format!("graph-end add-back retry: {} GFA dead ends, {} circular bp; {}",
@@ -3705,6 +3711,7 @@ fn assemble_organelle(
             .or_else(|| cfg.seeds.get(organelle).and_then(|v| v.first()))
             .map(PathBuf::as_path),
         experimental_deep_bubble_fraction,
+        rescued_repeat_copies: false,
     };
     let mut ladder = match cfg.read_type {
         ReadType::Hifi => k_ladder(&mut attempts, true, start)?,
@@ -3717,18 +3724,11 @@ fn assemble_organelle(
         .as_str()
         .map(PathBuf::from)
         .filter(|p| p.exists());
-    if let ("mitochondrion", true, Some(plastid), Some((_, bases))) =
-        (organelle, ladder.accepted, finished_plastid, recruited.kept)
-    {
-        if let Some((outcome, with)) = add_back_at_graph_ends(
-            cfg, &attempts, ladder.result(), plastid, pool.as_deref(), bases,
-        )? {
-            ladder.chosen = ladder.tried.len();
-            ladder.tried.push(outcome);
-            reads_used = with;
-        }
-    } else if let (ReadType::Hifi, "mitochondrion", true, Some(pool), Some((_, bases))) =
-        (cfg.read_type, organelle, ladder.accepted, pool, recruited.kept)
+    // Preserve successful narrow rescue from the mt NUMT pool. Only widen to mixed
+    // pools if the established route did not actually improve the first assembly.
+    let mut narrow_rescue_kept = false;
+    if let (ReadType::Hifi, "mitochondrion", true, Some(pool), Some((_, bases))) =
+        (cfg.read_type, organelle, ladder.accepted, &pool, recruited.kept)
     {
         let open = ladder.result().open_ends;
         if open > 0 {
@@ -3791,6 +3791,7 @@ fn assemble_organelle(
                     }
                     ladder = l;
                     reads_used = with;
+                    narrow_rescue_kept = true;
                 }
             }
             write_json(
@@ -3801,6 +3802,17 @@ fn assemble_organelle(
             if !kept {
                 fs::remove_dir_all(&sub)?;
             }
+        }
+    }
+    if let (false, "mitochondrion", true, Some(plastid), Some((_, bases))) =
+        (narrow_rescue_kept, organelle, ladder.accepted, finished_plastid, recruited.kept)
+    {
+        if let Some((outcome, with)) = add_back_at_graph_ends(
+            cfg, &attempts, ladder.result(), plastid, pool.as_deref(), bases,
+        )? {
+            ladder.chosen = ladder.tried.len();
+            ladder.tried.push(outcome);
+            reads_used = with;
         }
     }
     let is_mt_hifi_landplant = cfg.read_type == ReadType::Hifi
@@ -4700,7 +4712,7 @@ mod tests {
         let dir=tmpdir("configuration-family-restore");
         let reads=Vec::new();
         let mut attempts=GraphAttempts {reads:&reads,read_context:None,dir:&dir,
-            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None};
+            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,rescued_repeat_copies:false};
         // Restoring a retry must restore its family, including the absence of one.
         let family=dir.join("molecules.configurations.fasta");
         fs::write(&family,"best family").unwrap();

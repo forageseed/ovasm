@@ -2013,6 +2013,9 @@ struct LinearizeArgs {
     /// an explicit limit; omitted cover sizes remain reported and preclude decisive output.
     #[arg(long, default_value_t = 0)]
     max_molecules: usize,
+    /// Internal policy for a graph-end add-back retry.
+    #[arg(long, hide = true)]
+    rescued_repeat_copies: bool,
 }
 
 fn linearize(args: LinearizeArgs) -> Result<()> {
@@ -2032,6 +2035,7 @@ fn linearize(args: LinearizeArgs) -> Result<()> {
         &args.out_json,
         args.phases.as_deref(),
         args.out_candidate_fasta.as_deref(),
+        args.rescued_repeat_copies,
     )?;
     eprintln!(
         "[ovasm] {} anchors, {} bridges, {} components, {} candidates; {} molecules{}",

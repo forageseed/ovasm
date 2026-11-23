@@ -2081,6 +2081,81 @@ fn copy_deviation(expected: &[Option<usize>], br: &[Bridge], cover: &[Found]) ->
     dev
 }
 
+/// Depth estimates how many copies there are; only reads crossing both sides of a
+/// repeat identify a placement. An open cut can spell the same graph segments as a
+/// closed path, but it must not outrank a supported closed placement just because it
+/// uses more pairwise adjacencies elsewhere.
+struct RescuedRepeatCopies {
+    expected: FxHashMap<usize, usize>,
+    through: FxHashSet<[Oriented; 3]>,
+}
+
+fn repeat_crossing(w: [Oriented; 3]) -> [Oriented; 3] {
+    w.min([flip(w[2]), flip(w[1]), flip(w[0])])
+}
+
+impl RescuedRepeatCopies {
+    fn new(g: &Graph, report: &Value, repeat: &[bool], min_reads: u64) -> Result<Self> {
+        let mut this = Self { expected: FxHashMap::default(), through: FxHashSet::default() };
+        let Some(md) = report["median_depth"].as_f64().filter(|&d| d > 0.0) else {
+            return Ok(this);
+        };
+        let index: FxHashMap<_, _> = g.names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+        for row in report["traversals"].as_array().into_iter().flatten() {
+            if row["reads"].as_u64().unwrap_or(0) < min_reads { continue; }
+            let Some(path) = row["path"].as_str() else { continue; };
+            let w = path.split_whitespace().map(|s| parse_label(&index, s)).collect::<Result<Vec<_>>>()?;
+            let [a, r, b] = w.as_slice() else { continue; };
+            if !repeat[r.0] { continue; }
+            let Some(depth) = report["segment_depths"][&g.names[r.0]].as_f64() else { continue; };
+            let copies = (depth / md).round() as usize;
+            if copies >= 2 {
+                this.expected.insert(r.0, copies);
+                this.through.insert(repeat_crossing([*a, *r, *b]));
+            }
+        }
+        Ok(this)
+    }
+
+    // Smaller is better. No extra credit for reusing a single placement's evidence or
+    // exceeding the depth estimate. The second key keeps validated copies in closed
+    // walks where possible, rather than cutting a supported repeat traversal open.
+    fn order_key(&self, walks: &[Vec<Oriented>], cover: &CoverReport) -> (usize, usize) {
+        let mut visits = FxHashMap::<usize, usize>::default();
+        let mut through = FxHashSet::default();
+        let mut closed = FxHashSet::default();
+        for (walk, molecule) in walks.iter().zip(&cover.molecules) {
+            let n = walk.len();
+            for (i, &r) in walk.iter().enumerate() {
+                if !self.expected.contains_key(&r.0) { continue; }
+                *visits.entry(r.0).or_default() += 1;
+                if n < 2 || (!molecule.circular && (i == 0 || i + 1 == n)) { continue; }
+                let key = repeat_crossing([walk[(i + n - 1) % n], r, walk[(i + 1) % n]]);
+                if self.through.contains(&key) {
+                    through.insert((r.0, key));
+                    if molecule.circular { closed.insert((r.0, key)); }
+                }
+            }
+        }
+        let mut supported = FxHashMap::<usize, (usize, usize)>::default();
+        for (seg, _) in through { supported.entry(seg).or_default().0 += 1; }
+        for (seg, _) in closed { supported.entry(seg).or_default().1 += 1; }
+        self.expected.iter().fold((0, 0), |(err, open), (&seg, &want)| {
+            let got = visits.get(&seg).copied().unwrap_or(0);
+            let (observed, circular) = supported.get(&seg).copied().unwrap_or_default();
+            (err + got.abs_diff(want) + got.min(want).saturating_sub(observed),
+             open + want.saturating_sub(circular))
+        })
+    }
+}
+
+// Do not exchange joint/thread evidence or introduce a weak/unobserved junction for a
+// prettier representative. This is only a choice within the strongly observed tier.
+fn rescue_read_tier(fit: &crate::read_model::ReadFit) -> (u64, u64, usize, usize, usize) {
+    (fit.joint_records_explained, fit.thread_records_explained, fit.unobserved_junctions,
+     fit.weak_junctions, fit.unphased_branch_visits)
+}
+
 /// One key for a link and its reverse complement.
 fn link_key(a: Oriented, b: Oriented) -> (Oriented, Oriented) {
     (a, b).min((flip(b), flip(a)))
@@ -2652,7 +2727,7 @@ pub fn run(
     out_partial: Option<&Path>,
     out_json: &Path,
 ) -> Result<LinearizeReport> {
-    run_inner(gfa, evidence, p, out_fasta, out_partial, out_json, None, None, None)
+    run_inner(gfa, evidence, p, out_fasta, out_partial, out_json, None, None, None, false)
 }
 
 pub fn run_phased(
@@ -2664,8 +2739,9 @@ pub fn run_phased(
     out_json: &Path,
     phase_report: Option<&Path>,
     out_candidate: Option<&Path>,
+    rescued_repeats: bool,
 ) -> Result<LinearizeReport> {
-    run_inner(gfa, evidence, p, out_fasta, out_partial, out_json, phase_report, out_candidate, None)
+    run_inner(gfa, evidence, p, out_fasta, out_partial, out_json, phase_report, out_candidate, None, rescued_repeats)
 }
 
 /// `run`, and per component the closed cover `prior` takes among those the reads rank alike
@@ -2680,7 +2756,7 @@ pub(crate) fn run_with_prior(
     out_json: &Path,
     prior: &BridgePrior,
 ) -> Result<LinearizeReport> {
-    run_inner(gfa, evidence, p, out_fasta, out_partial, out_json, None, None, Some(prior))
+    run_inner(gfa, evidence, p, out_fasta, out_partial, out_json, None, None, Some(prior), false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2694,6 +2770,7 @@ fn run_inner(
     phase_report: Option<&Path>,
     out_candidate: Option<&Path>,
     prior: Option<&BridgePrior>,
+    rescued_repeats: bool,
 ) -> Result<LinearizeReport> {
     let partial_fasta = out_partial.map_or_else(|| partial_fasta_path(out_fasta), Path::to_path_buf);
     let configuration_path = configuration_fasta_path(out_fasta);
@@ -2893,6 +2970,7 @@ fn run_inner(
     for (s, n) in by_span {
         expected[s] = Some(n);
     }
+    let rescued_repeats = rescued_repeats.then(|| RescuedRepeatCopies::new(&g, &report, &repeat, p.min_reads)).transpose()?;
     let read_copies = read_copies(&g, &report, p.min_reads)?;
     let mut graph_next: FxHashMap<Oriented, Vec<Oriented>> = FxHashMap::default();
     for &(x, y) in &g.links {
@@ -3360,6 +3438,18 @@ fn run_inner(
             }
         }
         ranked.sort_by(|(wa, a, _), (wb, b, _)| cover_order(a, b).then_with(|| wa.cmp(wb)));
+        let mut repeat_preference_changed_representative = false;
+        if let Some(copies) = rescued_repeats.as_ref().filter(|c| !c.expected.is_empty()) {
+            if let Some(fit) = ranked.first().and_then(|(_, c, _)| c.read_support.as_ref()) {
+                let tier = rescue_read_tier(fit);
+                let best = ranked.iter().enumerate()
+                    .filter(|(_, (_, c, _))| c.read_support.as_ref().is_some_and(|f| rescue_read_tier(f) == tier))
+                    .min_by_key(|(_, (walks, c, _))| copies.order_key(walks, c))
+                    .map(|(i, _)| i).unwrap_or(0);
+                ranked[..=best].rotate_right(1);
+                repeat_preference_changed_representative = best != 0;
+            }
+        }
         rep.candidates = ranked.len();
         rep.margin_ln = ranked.first().and_then(|(_, best, _)| {
             ranked
@@ -3392,7 +3482,7 @@ fn run_inner(
                     && rep.evidence_tied_candidates==1;
             }
         }
-        if rep.read_model_budget_exhausted {rep.decisive=false;}
+        if rep.read_model_budget_exhausted || repeat_preference_changed_representative {rep.decisive=false;}
         if let Some(model)=&component_model {
             if !ranked.is_empty() && !rep.read_model_budget_exhausted {
                 let fits:Vec<_>=ranked.iter().map(|(_,c,_)|c.read_support.as_ref().unwrap()).collect();
@@ -3718,6 +3808,35 @@ fn run_inner(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rescued_repeats_prefer_distinct_spanned_copies_to_a_cut_or_duplicate() {
+        let o = |id| (id, true);
+        let mut copies = RescuedRepeatCopies {
+            expected: [(1, 2)].into_iter().collect(),
+            through: [[o(0), o(1), o(2)], [o(3), o(1), o(4)]]
+                .into_iter().map(repeat_crossing).collect(),
+        };
+        let molecule = |circular| Linearization {
+            path: String::new(), circular, length: 0, bridge_reads: vec![],
+            exit_fractions: vec![], score: 0.0,
+        };
+        let mut cover = CoverReport {
+            score: 0.0, molecules: vec![molecule(true), molecule(true)],
+            weak_bridges: 0, topological_bridges: 0, copy_deviation: 0, read_support: None,
+        };
+        // The repeat straddles the origin of the first circle, and is reverse-oriented
+        // in the second. These are two placements, not two observations of one placement.
+        let a = vec![o(1), o(2), o(0)];
+        let b = vec![flip(o(4)), flip(o(1)), flip(o(3))];
+        assert_eq!(copies.order_key(&[a.clone(), b.clone()], &cover), (0, 0));
+        assert!(copies.order_key(&[a.clone(), a.clone()], &cover) > (0, 0));
+        assert!(copies.order_key(&[a.clone()], &cover) > (0, 0));
+        cover.molecules[0].circular = false;
+        assert!(copies.order_key(&[a, b.clone()], &cover) > (0, 0));
+        copies.through.clear();
+        assert!(copies.order_key(&[b], &cover) > (0, 0));
+    }
+
     use super::*;
     use serde_json::json;
 
