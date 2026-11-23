@@ -53,7 +53,10 @@ fn write_fasta(path: &Path, records: &[Record]) -> Result<()> {
             out.push('\n');
         }
     }
-    fs::write(path, out).with_context(|| format!("writing {}", path.display()))
+    // written beside and renamed over the old file: a failed write leaves the old one whole
+    let tmp = path.with_extension("fasta.tmp");
+    fs::write(&tmp, out).with_context(|| format!("writing {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
 }
 
 fn field<'a>(header: &'a str, key: &str) -> Option<&'a str> {
@@ -181,9 +184,12 @@ pub fn finish(dir: &Path, panel: &Panel) -> Result<Value> {
             records.push(iso);
             isoforms += 1;
         }
-        fs::remove_file(&iso_path)?;
     }
     write_fasta(&fasta, &records)?;
+    // only now that molecules.fasta holds them
+    if iso_path.exists() {
+        fs::remove_file(&iso_path)?;
+    }
     Ok(json!({
         "master_circles": reports.iter().filter(|r| r["kind"] == "master_circle").count(),
         "isoforms": isoforms,
@@ -253,6 +259,33 @@ mod tests {
         let (b, _) = lay_out(&b, &panel);
         assert_eq!(a, b);
         assert_eq!(&a[..3], b"ATG");
+    }
+
+    #[test]
+    fn failed_write_keeps_molecules_and_isoforms() {
+        let d = std::env::temp_dir().join(format!("ovasm-master-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let panel = Panel::embedded(6, &[]).unwrap();
+        let s = random(2000, 7);
+        let mol = format!(">linear circular=true length=2000 path=u0+,u1+\n{}\n", std::str::from_utf8(&s).unwrap());
+        let iso = format!(">isoform.1.1 circular=true length=1000 path=u0+ conformation=isoform share=0.400\n{}\n",
+            std::str::from_utf8(&s[..1000]).unwrap());
+        fs::write(d.join("molecules.fasta"), &mol).unwrap();
+        fs::write(d.join("molecules.isoforms.fasta"), &iso).unwrap();
+        fs::write(d.join("linearization.json"), r#"{"components":[]}"#).unwrap();
+        // the temporary file cannot be written: a directory stands in its place
+        fs::create_dir_all(d.join("molecules.fasta.tmp")).unwrap();
+        assert!(finish(&d, &panel).is_err());
+        assert_eq!(fs::read_to_string(d.join("molecules.fasta")).unwrap(), mol);
+        assert_eq!(fs::read_to_string(d.join("molecules.isoforms.fasta")).unwrap(), iso);
+        // once it can be written, the isoforms are appended and the side file goes
+        fs::remove_dir(d.join("molecules.fasta.tmp")).unwrap();
+        let rep = finish(&d, &panel).unwrap();
+        assert_eq!(rep["isoforms"], 1);
+        assert!(!d.join("molecules.isoforms.fasta").exists());
+        assert!(!d.join("molecules.fasta.tmp").exists());
+        fs::remove_dir_all(&d).ok();
     }
 
     #[test]

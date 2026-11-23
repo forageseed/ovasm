@@ -532,8 +532,10 @@ fn sr_ladder_with_evidence_floor(a: &mut impl Attempts, floor: Option<u64>, clos
     })
 }
 
-/// Files of one attempt, all in the organelle's output directory.
-const ATTEMPT_FILES: [&str; 10] = [
+/// Files of one attempt, all in the organelle's output directory. They are stashed, restored and
+/// swapped as one set, the absence of a file included, so `molecules.isoforms.fasta` always belongs
+/// to the same graph as `molecules.fasta` (`master::finish` appends it).
+const ATTEMPT_FILES: [&str; 11] = [
     "assembly.gfa",
     "assembly.backbone.gfa",
     "assembly.json",
@@ -542,6 +544,7 @@ const ATTEMPT_FILES: [&str; 10] = [
     "evidence.json",
     "linearization.json",
     "molecules.fasta",
+    "molecules.isoforms.fasta",
     "molecules.configurations.fasta",
     "molecules.partial.fasta",
 ];
@@ -5057,6 +5060,37 @@ mod tests {
 
     fn ks(l: &Ladder) -> Vec<usize> {
         l.tried.iter().map(|o| o.k).collect()
+    }
+
+    #[test]
+    fn retry_restore_keeps_the_isoforms_of_the_chosen_molecules() {
+        let dir = tmpdir("isoform-restore");
+        let reads = Vec::new();
+        let mut attempts = GraphAttempts {reads: &reads, read_context: None, dir: &dir,
+            read_type: ReadType::Hifi, filter: None, nuclear_share: None, depth_reference: None,
+            experimental_deep_bubble_fraction: None, master_circle: true};
+        let mol = dir.join("molecules.fasta");
+        let iso = crate::linearize::isoform_fasta_path(&mol);
+        assert!(ATTEMPT_FILES.contains(&iso.file_name().unwrap().to_str().unwrap()));
+        // the best attempt had isoforms; a later, rejected attempt wrote other ones
+        fs::write(&mol, "best molecules").unwrap();
+        fs::write(&iso, "best isoforms").unwrap();
+        attempts.stash().unwrap();
+        assert!(!mol.exists() && !iso.exists());
+        fs::write(&mol, "rejected molecules").unwrap();
+        fs::write(&iso, "rejected isoforms").unwrap();
+        attempts.restore().unwrap();
+        assert_eq!(fs::read_to_string(&mol).unwrap(), "best molecules");
+        assert_eq!(fs::read_to_string(&iso).unwrap(), "best isoforms");
+        // the best attempt had none: the rejected attempt's isoforms must not stay
+        fs::remove_file(&iso).unwrap();
+        attempts.stash().unwrap();
+        fs::write(&mol, "rejected molecules").unwrap();
+        fs::write(&iso, "rejected isoforms").unwrap();
+        attempts.restore().unwrap();
+        assert_eq!(fs::read_to_string(&mol).unwrap(), "best molecules");
+        assert!(!iso.exists());
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
