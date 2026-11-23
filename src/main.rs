@@ -465,7 +465,7 @@ fn chromosomes(args: ChromosomesArgs) -> Result<()> {
         chromosomes::withhold(&mut report, bp);
     }
     if let Some(bp) = args.min_subcircle {
-        chromosomes::withhold_subcircles(&mut report, &read(&args.evidence)?, &read(&args.linearization)?, bp);
+        chromosomes::withhold_subcircles(&mut report, &args.gfa, &read(&args.evidence)?, &read(&args.linearization)?, bp)?;
     }
     if let Some(p) = args.molecules.as_ref().filter(|p| p.exists()) {
         chromosomes::annotate_fasta(p, &report)?;
