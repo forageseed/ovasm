@@ -688,37 +688,55 @@ fn median_of_histogram(hist: &BTreeMap<usize, u64>) -> Option<usize> {
     None
 }
 
-/// Set each molecule entry of the linearization (components' best molecules, in molecules.fasta
-/// order) to its record's length and `circular=` topology; true when anything changed. Left alone
-/// when the counts differ (a step dropped or added molecules and keeps its own record).
+/// Set each molecule entry of the linearization (components' best molecules and the top-level
+/// `best`) to the length and `circular=` topology of its record in molecules.fasta, found by the
+/// entry's `name` (linearize writes it; molecules.fasta is ordered by length, the components are
+/// not), or failing that by `path=`; an entry no record matches is left as it is. True when
+/// anything changed.
 fn sync_molecules_with_fasta(linearization: &mut Value, fasta: &Path) -> Result<bool> {
     if !fasta.exists() {
         return Ok(false);
     }
-    let mut recs: Vec<(bool, usize)> = Vec::new();
+    // name -> (path, circular, length)
+    let mut recs: Vec<(String, Option<String>, bool, usize)> = Vec::new();
     for line in fs::read_to_string(fasta)?.lines() {
         if let Some(h) = line.strip_prefix('>') {
-            recs.push((h.split_whitespace().any(|f| f == "circular=true"), 0));
+            let mut f = h.split_whitespace();
+            let name = f.next().unwrap_or("").to_string();
+            let toks: Vec<&str> = h.split_whitespace().collect();
+            let path = toks.iter().find_map(|t| t.strip_prefix("path=")).map(|p| p.replace(',', " "));
+            recs.push((name, path, toks.iter().any(|t| *t == "circular=true"), 0));
         } else if let Some(r) = recs.last_mut() {
-            r.1 += line.trim().len();
+            r.3 += line.trim().len();
         }
     }
-    let mut entries: Vec<&mut Value> = linearization["components"]
-        .as_array_mut()
-        .into_iter()
-        .flatten()
-        .flat_map(|c| c["best"]["molecules"].as_array_mut().into_iter().flatten())
-        .collect();
-    if entries.len() != recs.len() {
-        return Ok(false);
-    }
+    let find = |m: &Value| -> Option<(bool, usize)> {
+        if let Some(n) = m["name"].as_str() {
+            return recs.iter().find(|r| r.0 == n).map(|r| (r.2, r.3));
+        }
+        let p = m["path"].as_str()?;
+        let hits: Vec<_> = recs.iter().filter(|r| r.1.as_deref() == Some(p)).collect();
+        (hits.len() == 1).then(|| (hits[0].2, hits[0].3))
+    };
     let mut changed = false;
-    for (m, &(circ, len)) in entries.iter_mut().zip(&recs) {
-        if m["length"].as_u64() != Some(len as u64) || m["circular"].as_bool() != Some(circ) {
-            m["length"] = json!(len);
-            m["circular"] = json!(circ);
-            changed = true;
+    let mut set = |m: &mut Value| {
+        if let Some((circ, len)) = find(m) {
+            if m["length"].as_u64() != Some(len as u64) || m["circular"].as_bool() != Some(circ) {
+                m["length"] = json!(len);
+                m["circular"] = json!(circ);
+                changed = true;
+            }
         }
+    };
+    if let Some(comps) = linearization["components"].as_array_mut() {
+        for c in comps {
+            if let Some(mols) = c["best"]["molecules"].as_array_mut() {
+                mols.iter_mut().for_each(&mut set);
+            }
+        }
+    }
+    if linearization["best"].is_object() {
+        set(&mut linearization["best"]);
     }
     Ok(changed)
 }
@@ -4253,7 +4271,7 @@ fn assemble_organelle(
         let unpolished = dir.join("molecules.unpolished.fasta");
         log(&format!("polishing the homopolymer runs of the {organelle} molecules with the recruited reads (assembled uncorrected at low depth)"));
         fs::rename(&molecules_fa, &unpolished)?;
-        let rep = crate::hp_polish::polish(&unpolished, &reads_used, &molecules_fa, SHALLOW_POLISH_MIN_OBS)?;
+        let rep = crate::hp_polish::polish_with(&unpolished, &reads_used, &molecules_fa, SHALLOW_POLISH_MIN_OBS, None)?;
         let (added, removed) = rep.molecules.iter().fold((0, 0), |a, m| (a.0 + m.bases_added, a.1 + m.bases_removed));
         log(&format!(
             "{} runs judged from {} reads; {} bases added, {} removed",
@@ -5052,26 +5070,47 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A molecule the span fill closed (and polished) gets its record's length and topology in the
-    /// linearization; one that agrees is left as it is.
+    /// Entries are matched to records by name, not position: component A holds a 100 bp and a
+    /// 10 kb molecule, B an 80 kb one, and molecules.fasta is by length (B's first). A gap rebuilt
+    /// into a circle in A's 10 kb molecule changes that entry only, and the top-level best (B's)
+    /// keeps its own record's values; entries without a name match by a unique path.
     #[test]
-    fn molecule_entries_follow_the_fasta_after_span_fill() {
+    fn molecule_entries_follow_their_own_record_not_their_position() {
         use serde_json::json;
         let dir = std::env::temp_dir().join(format!("ovasm-sync-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let fa = dir.join("m.fa");
-        std::fs::write(&fa, ">linear circular=true length=6 gap_from_reads=3\nACGTAC\n>linear.2 circular=false length=4\nACGT\n").unwrap();
-        let mut lin = json!({"components": [
-            {"best": {"molecules": [{"path": "u0+", "length": 4, "circular": false}]}},
-            {"best": {"molecules": [{"path": "u1+", "length": 4, "circular": false}]}}
-        ]});
+        let rec = |name: &str, circ: bool, path: &str, len: usize| {
+            format!(">{name} circular={circ} length={len} path={path}\n{}\n", "A".repeat(len))
+        };
+        // B's 80 kb first, then A's 10 kb (now a 10,050 bp circle), then A's 100 bp
+        std::fs::write(&fa, rec("linear.1", true, "u9+", 80_000) + &rec("linear.2", true, "u0+,u1+", 10_050) + &rec("linear.3", false, "u2+", 100)).unwrap();
+        let mut lin = json!({
+            "components": [
+                {"best": {"molecules": [
+                    {"name": "linear.2", "path": "u0+ u1+", "length": 10_000, "circular": false},
+                    {"name": "linear.3", "path": "u2+", "length": 100, "circular": false}]}},
+                {"best": {"molecules": [{"name": "linear.1", "path": "u9+", "length": 80_000, "circular": true}]}}
+            ],
+            "best": {"name": "linear.1", "path": "u9+", "length": 80_000, "circular": true}
+        });
         assert!(super::sync_molecules_with_fasta(&mut lin, &fa).unwrap());
-        assert_eq!(lin["components"][0]["best"]["molecules"][0]["length"], json!(6));
-        assert_eq!(lin["components"][0]["best"]["molecules"][0]["circular"], json!(true));
-        assert_eq!(lin["components"][1]["best"]["molecules"][0]["length"], json!(4));
+        let a = &lin["components"][0]["best"]["molecules"];
+        assert_eq!((a[0]["length"].clone(), a[0]["circular"].clone()), (json!(10_050), json!(true)));
+        assert_eq!((a[1]["length"].clone(), a[1]["circular"].clone()), (json!(100), json!(false)));
+        let b = &lin["components"][1]["best"]["molecules"][0];
+        assert_eq!((b["length"].clone(), b["circular"].clone()), (json!(80_000), json!(true)));
+        assert_eq!(lin["best"]["length"], json!(80_000));
         assert!(!super::sync_molecules_with_fasta(&mut lin, &fa).unwrap());
-        let mut other = json!({"components": [{"best": {"molecules": [{"length": 4, "circular": false}]}}]});
-        assert!(!super::sync_molecules_with_fasta(&mut other, &fa).unwrap());
+        // an older report without names: matched by a unique path, the top-level best too
+        let mut old = json!({
+            "components": [{"best": {"molecules": [{"path": "u0+ u1+", "length": 10_000, "circular": false}]}}],
+            "best": {"path": "u0+ u1+", "length": 10_000, "circular": false}
+        });
+        assert!(super::sync_molecules_with_fasta(&mut old, &fa).unwrap());
+        assert_eq!(old["best"]["length"], json!(10_050));
+        assert_eq!(old["best"]["circular"], json!(true));
+        assert_eq!(old["components"][0]["best"]["molecules"][0]["length"], json!(10_050));
         std::fs::remove_dir_all(&dir).ok();
     }
 

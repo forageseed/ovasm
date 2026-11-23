@@ -252,13 +252,15 @@ struct Votes {
     ins_cover: Vec<u32>,
 }
 
-fn code(b: u8) -> usize {
+/// The vote slot of a read base; None for N (and any other symbol): a read that does not call
+/// the base abstains, it does not vote the base away (slot 4 is a deletion).
+fn code(b: u8) -> Option<usize> {
     match b {
-        b'A' => 0,
-        b'C' => 1,
-        b'G' => 2,
-        b'T' => 3,
-        _ => 4,
+        b'A' => Some(0),
+        b'C' => Some(1),
+        b'G' => Some(2),
+        b'T' => Some(3),
+        _ => None,
     }
 }
 
@@ -280,7 +282,9 @@ impl Votes {
                     continue;
                 }
                 Op::Pair(i, j) => {
-                    self.base[j][code(read[i])] += 1;
+                    if let Some(c) = code(read[i]) {
+                        self.base[j][c] += 1;
+                    }
                     j
                 }
                 Op::Del(j) => {
@@ -481,6 +485,11 @@ fn vote_runs(backbone: Vec<u8>, spanning: &[Vec<u8>], left: &[Vec<u8>], right: &
     }
     out.extend_from_slice(&backbone[prev..]);
     out
+}
+
+/// Whether a read across the gap has the laid length (within 1 bp).
+fn laid_held(lens: &[usize], laid: usize) -> bool {
+    lens.iter().any(|&l| l.abs_diff(laid) <= 1)
 }
 
 /// The linearization's anchors (`anchors`, names) with their sequences from `gfa`.
@@ -699,11 +708,12 @@ pub fn fill(fasta: &Path, anchors: &[(String, Vec<u8>)], reads: &[PathBuf], out:
     // has its length (within 1 bp): a short tandem repeat laid a few units short is within the
     // tolerance. Bibio marci (real first 0.9 Gbp): laid 4,093 bp, the two reads across 4,096 and
     // 4,097, PMAT2 and the random draw two (AT)n units longer.
-    let (lo, hi) = (agree.iter().map(Vec::len).min().unwrap_or(0), agree.iter().map(Vec::len).max().unwrap_or(0));
     let mut laid_seq: Option<Vec<u8>> = None;
     if let Some(laid) = rep.laid_gap {
         if (laid as f64 - median as f64).abs() <= tol(median) {
-            if laid + 1 >= lo && laid <= hi + 1 {
+            // a read across the gap holds the laid length (within 1 bp); lying between the
+            // reads' shortest and longest is not that (4,090 and 4,110 do not hold 4,100)
+            if laid_held(&agree.iter().map(Vec::len).collect::<Vec<_>>(), laid) {
                 rep.reason = "the laid gap has the reads' length".into();
                 return Ok(Some(rep));
             }
@@ -788,6 +798,26 @@ mod tests {
         let left: Vec<Vec<u8>> = (0..6).map(|i| truth[..900 + 20 * i].to_vec()).collect();
         let right: Vec<Vec<u8>> = (0..6).map(|i| truth[500 - 20 * i..].to_vec()).collect();
         assert_eq!(consensus(&spanning, &left, &right), truth);
+    }
+
+    /// N in reads abstains: two of three reads with N at a base do not delete it (N and a
+    /// deletion are not one vote).
+    #[test]
+    fn n_in_reads_does_not_vote_a_base_away() {
+        let mut seed = 53;
+        let truth = random(800, &mut seed);
+        let mut with_n = truth.clone();
+        with_n[400] = b'N';
+        let spanning = vec![truth.clone(), with_n.clone(), with_n];
+        assert_eq!(consensus(&spanning, &[], &[]), truth);
+    }
+
+    /// The laid length is held by a read within 1 bp of it, not by lying between the reads.
+    #[test]
+    fn a_laid_gap_is_held_only_by_a_read_of_its_length() {
+        assert!(!laid_held(&[4090, 4110], 4100));
+        assert!(laid_held(&[4090, 4101], 4100));
+        assert!(laid_held(&[4100], 4100));
     }
 
     /// A 22-base run read 21 to 25 times over: the most common length wins although no single

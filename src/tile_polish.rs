@@ -75,9 +75,8 @@ fn name_hash(name: &[u8]) -> u64 {
 fn judge(mols: &[Mol], reads: &[PathBuf]) -> Result<(usize, usize, Vec<Todo>)> {
     let mut exts = Vec::new();
     let mut starts: Vec<Vec<usize>> = Vec::new();
-    // boundary word -> (molecule, position in the molecule's extended sequence)
-    let mut bound: FxHashMap<Vec<u8>, (usize, usize)> = FxHashMap::default();
-    for (mi, (_, seq, circ)) in mols.iter().enumerate() {
+    let mut n_words_of = Vec::new();
+    for (_, seq, circ) in mols {
         let wraps = *circ && seq.len() >= TILE;
         let ext: Vec<u8> = if wraps { [seq.as_slice(), &seq[..TILE]].concat() } else { seq.clone() };
         let st: Vec<usize> = if seq.len() < TILE {
@@ -87,30 +86,37 @@ fn judge(mols: &[Mol], reads: &[PathBuf]) -> Result<(usize, usize, Vec<Todo>)> {
         } else {
             (0..=seq.len() - TILE).step_by(STEP).collect()
         };
-        // words of the molecule, both strands (a circle's words across its start included)
-        let mut count: FxHashMap<&[u8], u32> = FxHashMap::default();
-        let n_words = if wraps { seq.len() } else { seq.len().saturating_sub(K - 1) };
+        n_words_of.push(if wraps { seq.len() } else { seq.len().saturating_sub(K - 1) });
+        exts.push(ext);
+        starts.push(st);
+    }
+    // words of all molecules, both strands (a circle's words across its start included): a
+    // boundary word must be unique among all of them, or the reads of one molecule are placed on
+    // another (two isoforms that share a tile's ends but not its inside: the commoner one's reads
+    // would rewrite the rarer)
+    let rcs: Vec<Vec<u8>> = exts.iter().map(|e| revcomp(e)).collect();
+    let mut count: FxHashMap<&[u8], u32> = FxHashMap::default();
+    for (mi, ext) in exts.iter().enumerate() {
+        let n_words = n_words_of[mi];
         for w in ext.windows(K).take(n_words) {
             *count.entry(w).or_default() += 1;
         }
-        let rc_ext = revcomp(&ext);
-        for w in rc_ext.windows(K).skip(rc_ext.len().saturating_sub(K - 1).saturating_sub(n_words)).take(n_words) {
+        let rc = &rcs[mi];
+        for w in rc.windows(K).skip(rc.len().saturating_sub(K - 1).saturating_sub(n_words)).take(n_words) {
             *count.entry(w).or_default() += 1;
         }
-        let mut words = Vec::new();
-        for &a in &st {
+    }
+    // boundary word -> (molecule, position in the molecule's extended sequence)
+    let mut bound: FxHashMap<Vec<u8>, (usize, usize)> = FxHashMap::default();
+    for (mi, ext) in exts.iter().enumerate() {
+        for &a in &starts[mi] {
             for p in [a, a + TILE - K] {
                 let w = &ext[p..p + K];
                 if count.get(w).copied() == Some(1) {
-                    words.push((w.to_vec(), p));
+                    bound.insert(w.to_vec(), (mi, p));
                 }
             }
         }
-        for (w, p) in words {
-            bound.insert(w, (mi, p));
-        }
-        exts.push(ext);
-        starts.push(st);
     }
     let is_start: Vec<rustc_hash::FxHashSet<usize>> = starts.iter().map(|s| s.iter().copied().collect()).collect();
     // per tile: (hash of the read's name, the read's tile), the MAX_READS_PER_TILE smallest hashes
@@ -360,6 +366,41 @@ mod tests {
         polish(&dir.join("m.fa"), &[dir.join("a.fq")], &dir.join("oa.fa")).unwrap();
         polish(&dir.join("m.fa"), &[dir.join("b.fq")], &dir.join("ob.fa")).unwrap();
         assert_eq!(std::fs::read(dir.join("oa.fa")).unwrap(), std::fs::read(dir.join("ob.fa")).unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Two molecules (isoforms) that share a tile's two ends but not its inside, the first read
+    /// 12 times, the second 3: the second keeps its own inside (the shared ends are not unique, so
+    /// that tile is not judged at all).
+    #[test]
+    fn isoforms_sharing_a_tiles_ends_keep_their_own_inside() {
+        let mut seed = 31;
+        let left = random(1500, &mut seed);
+        let right = random(1500, &mut seed);
+        let a_in = random(450, &mut seed);
+        let b_in = random(450, &mut seed);
+        // the tile at 1250 (500 bp): its first and last 25 bp are in `left`/`right`, its inside differs
+        let a: Vec<u8> = [&left[..1275], &a_in, &right[..]].concat();
+        let b: Vec<u8> = [&left[..1275], &b_in, &right[..]].concat();
+        let dir = std::env::temp_dir().join(format!("ovasm-tile-iso-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = |name: String, s: &[u8]| format!("@{name}\n{}\n+\n{}\n", String::from_utf8(s.to_vec()).unwrap(), "I".repeat(s.len()));
+        let mut fq = String::new();
+        for i in 0..12 { fq.push_str(&rec(format!("a{i}"), &a[200 + i..3000 + i])); }
+        for i in 0..3 { fq.push_str(&rec(format!("b{i}"), &b[200 + i..3000 + i])); }
+        std::fs::write(dir.join("r.fq"), fq).unwrap();
+        let fa = format!(">a circular=false length={}\n{}\n>b circular=false length={}\n{}\n", a.len(), String::from_utf8(a.clone()).unwrap(), b.len(), String::from_utf8(b.clone()).unwrap());
+        std::fs::write(dir.join("m.fa"), fa).unwrap();
+        let rep = polish(&dir.join("m.fa"), &[dir.join("r.fq")], &dir.join("o.fa")).unwrap();
+        assert!(rep.edits.is_empty(), "{rep:?}");
+        // each record comes out as it went in (80-column lines joined)
+        let out = std::fs::read_to_string(dir.join("o.fa")).unwrap();
+        let mut recs: Vec<String> = Vec::new();
+        for l in out.lines() {
+            if l.starts_with('>') { recs.push(String::new()) } else { recs.last_mut().unwrap().push_str(l) }
+        }
+        assert_eq!(recs[0].as_bytes(), a.as_slice());
+        assert_eq!(recs[1].as_bytes(), b.as_slice());
         std::fs::remove_dir_all(&dir).ok();
     }
 

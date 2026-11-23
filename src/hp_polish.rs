@@ -364,6 +364,13 @@ fn em_lengths(runs: &[(usize, &[u32; MAX_RUN + 1])], start: &[u32]) -> (Vec<u32>
 /// Polish the homopolymer runs of the molecules in `fasta` with the uncorrected `reads`; write
 /// them to `out` (same headers, `length=` updated) and return the report.
 pub fn polish(fasta: &Path, reads: &[PathBuf], out: &Path, min_obs: u32) -> Result<PolishReport> {
+    polish_with(fasta, reads, out, min_obs, Some(MAX_DEPTH))
+}
+
+/// `polish` with every read seen when `max_depth` is None. A budget stops at the reads that come
+/// first in the files, placed or not, so the runs judged depend on their order; the HiFi shallow
+/// polish (a few reads per run) reads them all.
+pub fn polish_with(fasta: &Path, reads: &[PathBuf], out: &Path, min_obs: u32, max_depth: Option<f64>) -> Result<PolishReport> {
     let t0 = Instant::now();
     let mut mols = read_molecules(fasta)?;
     if mols.is_empty() {
@@ -391,7 +398,7 @@ pub fn polish(fasta: &Path, reads: &[PathBuf], out: &Path, min_obs: u32) -> Resu
         .iter()
         .map(|m| m.circular && m.bases.len() > 1 && m.bases.first() == m.bases.last())
         .collect();
-    let budget = (MAX_DEPTH * total_len as f64) as u64;
+    let budget = max_depth.map_or(u64::MAX, |d| (d * total_len as f64) as u64);
     let mut rep = PolishReport { min_observations: min_obs, ..Default::default() };
     let (rx, reader) = read_batches(reads);
     let mut stopped = false;
@@ -586,6 +593,34 @@ fn header_with_length(h: &str, len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unbudgeted, the same reads in either order give the same molecule (a budget stops at
+    /// whichever reads come first, placed or not).
+    #[test]
+    fn without_a_budget_the_read_order_does_not_matter() {
+        let mut seed = 77u64;
+        let mut base = |n: usize| -> Vec<u8> { (0..n).map(|_| b"ACGT"[(lcg(&mut seed) * 4.0) as usize % 4]).collect() };
+        let left = base(400);
+        let right = base(400);
+        let truth: Vec<u8> = [left.as_slice(), b"AAAAAAAA", &right].concat();
+        let short: Vec<u8> = [left.as_slice(), b"AAAAAAA", &right].concat();
+        let dir = std::env::temp_dir().join(format!("ovasm-hp-order-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("m.fa"), format!(">m circular=false length={}\n{}\n", short.len(), String::from_utf8(short.clone()).unwrap())).unwrap();
+        // reads: 4 with the truth, 2 one A short, and 30 that place nowhere
+        let mut recs: Vec<String> = Vec::new();
+        for i in 0..4 { recs.push(format!("@t{i}\n{}\n+\n{}\n", String::from_utf8(truth.clone()).unwrap(), "I".repeat(truth.len()))); }
+        for i in 0..2 { recs.push(format!("@s{i}\n{}\n+\n{}\n", String::from_utf8(short.clone()).unwrap(), "I".repeat(short.len()))); }
+        let junk = "C".repeat(800);
+        for i in 0..30 { recs.push(format!("@x{i}\n{junk}\n+\n{}\n", "I".repeat(800))); }
+        fs::write(dir.join("a.fq"), recs.concat()).unwrap();
+        recs.reverse();
+        fs::write(dir.join("b.fq"), recs.concat()).unwrap();
+        polish_with(&dir.join("m.fa"), &[dir.join("a.fq")], &dir.join("oa.fa"), 3, None).unwrap();
+        polish_with(&dir.join("m.fa"), &[dir.join("b.fq")], &dir.join("ob.fa"), 3, None).unwrap();
+        assert_eq!(fs::read(dir.join("oa.fa")).unwrap(), fs::read(dir.join("ob.fa")).unwrap());
+        fs::remove_dir_all(&dir).ok();
+    }
 
     fn lcg(seed: &mut u64) -> f64 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

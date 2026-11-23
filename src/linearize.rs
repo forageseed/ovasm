@@ -2741,6 +2741,48 @@ pub struct LinearizeReport {
 
 /// FASTA records `{prefix}` (one record) or `{prefix}.N`, each with its topology, length and
 /// path, and `tag` appended to the header.
+/// The FASTA record name of `chosen[i]` as `fasta_records` writes `molecules.fasta`.
+fn record_name(i: usize, n: usize) -> String {
+    if n == 1 { "linear".to_string() } else { format!("linear.{}", i + 1) }
+}
+
+/// Each molecule entry of the report (components' best covers, longest first, and the top-level
+/// `best`) gets `name`: its record in molecules.fasta, which is in `chosen` order (by length), not
+/// the components' order. Steps after linearization (a gap rebuilt, runs polished) find an entry
+/// by it, never by position (a component's short molecule otherwise takes another's length).
+fn name_molecule_entries(out: &mut serde_json::Value, chosen: &[(Vec<Oriented>, Linearization)]) {
+    let key = |path: &str, length: u64, circular: bool| (path.to_string(), length, circular);
+    let mut free: Vec<Option<(String, u64, bool)>> = chosen
+        .iter()
+        .map(|(_, l)| Some(key(&l.path, l.length as u64, l.circular)))
+        .collect();
+    let n = chosen.len();
+    let name = |m: &mut serde_json::Value, free: &mut Vec<Option<(String, u64, bool)>>, consume: bool| {
+        let k = key(m["path"].as_str().unwrap_or(""), m["length"].as_u64().unwrap_or(0), m["circular"].as_bool().unwrap_or(false));
+        if let Some(i) = free.iter().position(|f| f.as_ref() == Some(&k)) {
+            m["name"] = serde_json::json!(record_name(i, n));
+            if consume {
+                free[i] = None;
+            }
+        }
+    };
+    if let Some(comps) = out.get_mut("components").and_then(|c| c.as_array_mut()) {
+        for c in comps {
+            if let Some(mols) = c.get_mut("best").and_then(|b| b.get_mut("molecules")).and_then(|m| m.as_array_mut()) {
+                for m in mols {
+                    name(m, &mut free, true);
+                }
+            }
+        }
+    }
+    // the top-level best is a copy of chosen[0]
+    if n > 0 {
+        if let Some(best) = out.get_mut("best").filter(|b| b.is_object()) {
+            best["name"] = serde_json::json!(record_name(0, n));
+        }
+    }
+}
+
 fn fasta_records(
     g: &Graph,
     records: &[(Vec<Oriented>, Linearization)],
@@ -3957,7 +3999,9 @@ fn run_inner(
         repeats_not_placed,
     };
     fs::create_dir_all(out_json.parent().unwrap_or(Path::new(".")))?;
-    fs::write(out_json, serde_json::to_string_pretty(&out)?)?;
+    let mut named = serde_json::to_value(&out)?;
+    name_molecule_entries(&mut named, &chosen);
+    fs::write(out_json, serde_json::to_string_pretty(&named)?)?;
     Ok(out)
 }
 
