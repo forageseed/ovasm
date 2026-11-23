@@ -1520,9 +1520,7 @@ mod tests {
         for (i, (seq, copies)) in [(genome(60_000), 13), (genome(5_000), 5), (genome(6_000), 48),
             (genome(6_000), 48), (genome(6_000), 48), (genome(6_000), 80)].into_iter().enumerate() {
             for copy in 0..copies {
-                reads.push_str(&format!(">{i}-{copy}
-{seq}
-"));
+                reads.push_str(&format!(">{i}-{copy}\n{seq}\n"));
             }
         }
         std::fs::write(&path, reads).unwrap();
@@ -1546,7 +1544,7 @@ mod tests {
     fn polyploid_low_mode_requires_two_populations_and_not_a_two_copy_ratio() {
         let mut hist = FxHashMap::from_iter([(5, 80), (10, 400), (11, 450), (12, 490),
             (13, 500), (14, 490), (15, 450), (16, 400), (20, 300), (48, 400)]);
-        let estimate = |hist, reads| verified_single_copy_peak(hist, 13, reads, 64, 100_000);
+        let estimate = |hist: &FxHashMap<u32, u64>, reads| verified_single_copy_peak(hist, 13, reads, 64, 100_000);
         assert_eq!(estimate(&hist, 48), Some(13));
         assert_eq!(estimate(&hist, 13), None);
         assert_eq!(estimate(&hist, 26), None);

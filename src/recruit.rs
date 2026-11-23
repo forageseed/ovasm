@@ -7070,13 +7070,9 @@ mod tests {
         for (i, (seq, copies)) in seqs.iter().zip([48, 52]).enumerate() {
             let text = std::str::from_utf8(seq).unwrap();
             for copy in 0..copies {
-                library.push_str(&format!(">{i}-{copy}
-{text}
-"));
+                library.push_str(&format!(">{i}-{copy}\n{text}\n"));
             }
-            leftover.push_str(&format!(">numt-{i}
-{text}
-"));
+            leftover.push_str(&format!(">numt-{i}\n{text}\n"));
             // The shared block is long enough for leftovers but far from enough to extend bait.
             bait.add_sequence(mt, &seq[..1_800]);
         }

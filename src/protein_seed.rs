@@ -2874,9 +2874,7 @@ mod tests {
         let mut reads = String::new();
         for (i, (seq, copies)) in seqs.iter().zip([48, 52, 66]).enumerate() {
             for copy in 0..copies {
-                reads.push_str(&format!(">{i}-{copy}
-{}
-", std::str::from_utf8(seq).unwrap()));
+                reads.push_str(&format!(">{i}-{copy}\n{}\n", std::str::from_utf8(seq).unwrap()));
             }
         }
         std::fs::write(&path, reads).unwrap();
