@@ -327,7 +327,10 @@ pub fn classify_with(
     // SNVs are bridged); exact k-mer hits then separate the true source from the donor copy.
     let key = |t: usize| (block_cover[t], hits[t]);
     let best = (0..n).max_by_key(|&t| key(t)).unwrap_or(0);
-    let exclusive_flank_mask: u8 = if n > 1 && p.numt_min_block < usize::MAX {
+    // CLR uses wide gaps and low hit fractions to detect its primary target. A block
+    // bridged under those rules is not independent evidence for a second target or
+    // its frontier. Keep exact ties and ordinary partial calls in high-error mode.
+    let exclusive_flank_mask: u8 = if !bait.high_error && n > 1 && p.numt_min_block < usize::MAX {
         (0..n)
             .filter(|&t| exclusive_longest[t] >= p.numt_min_block)
             .fold(0, |m, t| m | (1 << t))
@@ -343,10 +346,10 @@ pub fn classify_with(
     // coverage than mitochondrial coverage while its bait is still walking the insertion, yet
     // carries a >= numt_min_block stretch of mitochondrial-exclusive flank that no plastid read
     // can possess. Once `t` already covers `min_cover` of the read, include `t` in the call.
-    if n > 1 && p.numt_min_block < usize::MAX && total > 0 && seq.len() > 0 {
+    if exclusive_flank_mask != 0 && total > 0 && !seq.is_empty() {
         for t in 0..n {
             if tied & (1 << t) == 0
-                && exclusive_longest[t] >= p.numt_min_block
+                && exclusive_flank_mask & (1 << t) != 0
                 && (block_cover[t] as f64 / seq.len() as f64) >= p.min_cover
                 && (hits[t] as f64 / total as f64) >= p.min_hit_frac
             {
@@ -6929,6 +6932,27 @@ mod tests {
         let (call, score) = classify_with(&read, &bait, &p, None);
         assert_eq!(score.exclusive_flank_mask & (1 << mt), 1 << mt);
         assert_eq!(call, Call::Organelle((1 << mt) | (1 << pt)));
+
+        // Same evidence with the permissive CLR classifier must not copy the donor
+        // read into the recipient pool (including the recipient's partial frontier).
+        bait.high_error = true;
+        let clr = ClassifyParams {
+            min_cover: crate::longread::HIGH_ERROR_MIN_COVER,
+            min_hit_frac: crate::longread::HIGH_ERROR_MIN_HIT_FRAC,
+            block_gap: crate::longread::HIGH_ERROR_BLOCK_GAP,
+            numt_min_block: crate::longread::HIGH_ERROR_PARTIAL_MIN_BLOCK,
+            min_distinct: 0.30,
+        };
+        let (call, score) = classify_with(&read, &bait, &clr, None);
+        assert_eq!(call, Call::Organelle(1 << pt));
+        assert_eq!(score.exclusive_flank_mask | score.trans_mtpt_mask, 0);
+        let partial = ClassifyParams { min_cover: 0.90, ..clr.clone() };
+        assert_eq!(classify(&read, &bait, &partial).0, Call::NumtCandidate(pt));
+        // A sequence shared exactly by the two baits still has a legitimate two-way tie.
+        assert_eq!(
+            classify(&read[1_500..8_100], &bait, &clr).0,
+            Call::Organelle((1 << mt) | (1 << pt))
+        );
     }
 
     #[test]
