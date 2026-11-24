@@ -1606,6 +1606,10 @@ struct AssembleArgs {
 }
 
 fn assemble(args: AssembleArgs) -> Result<()> {
+    assemble_with_mtpt(args, None)
+}
+
+fn assemble_with_mtpt(args: AssembleArgs, mtpt: Option<&graph_end_addback::MtptReadSupport<'_>>) -> Result<()> {
     if let Some(n) = args.threads {
         rayon::ThreadPoolBuilder::new()
             .num_threads(n)
@@ -1622,6 +1626,7 @@ fn assemble(args: AssembleArgs) -> Result<()> {
         assemble::EngineParams {
             cleaning_audit_only: args.cleaning_audit_only,
             experimental_deep_bubble_fraction: args.experimental_deep_bubble_fraction,
+            mtpt,
             coordinates,
             k: args.k,
             s: args.s,
