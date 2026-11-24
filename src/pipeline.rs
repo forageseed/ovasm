@@ -3611,9 +3611,21 @@ fn addback_walks(dir: &Path, g: &crate::evidence::Graph) -> Result<Vec<(Vec<crat
     }).collect())
 }
 
+/// Fingerprint the representative paths and sequences, not downstream FASTA annotations.
+/// `solve chromosomes` adds chromosome/conformation/share to each header in place.
 fn representative_digest(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
-    Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
+    let mut hash = Sha256::new();
+    for (header, seq) in parse_fasta_records(path)? {
+        let fields = |key| header.split_whitespace().find_map(|field| field.strip_prefix(key)).unwrap_or("");
+        let path = fields("path=").as_bytes();
+        hash.update([u8::from(fields("circular=") == "true")]);
+        hash.update((path.len() as u64).to_le_bytes());
+        hash.update(path);
+        hash.update((seq.len() as u64).to_le_bytes());
+        hash.update(seq);
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 fn finalize_graph_end_addback(dir: &Path, status: &str) -> Result<()> {
@@ -4733,15 +4745,13 @@ mod tests {
         fs::create_dir_all(&rescue).unwrap();
         let audit = rescue.join("rescue.json");
         let fasta = dir.join("molecules.fasta");
-        fs::write(&fasta, ">retry
-ACGT
-").unwrap();
+        fs::write(&fasta, ">m circular=true path=u0+,u1+\nACGT\n").unwrap();
         write_json(&audit, &json!({"retry_accepted": true, "retry_representative_sha256": representative_digest(&fasta).unwrap()})).unwrap();
+        fs::write(&fasta, ">m circular=true path=u0+,u1+ chromosome=1 conformation=2 share=1.000\nACGT\n").unwrap();
         finalize_graph_end_addback(&dir, "assembled").unwrap();
         assert_eq!(read_json(&audit).unwrap()["kept"], true);
-        fs::write(&fasta, ">pruned
-TGCA
-").unwrap();
+        // A different path with identical bases is still a different representative.
+        fs::write(&fasta, ">m circular=true path=u0+,u2+ chromosome=1 conformation=2 share=1.000\nACGT\n").unwrap();
         finalize_graph_end_addback(&dir, "assembled").unwrap();
         let report = read_json(&audit).unwrap();
         assert_eq!(report["retry_accepted"], true);
