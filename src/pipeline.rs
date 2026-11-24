@@ -688,6 +688,62 @@ fn median_of_histogram(hist: &BTreeMap<usize, u64>) -> Option<usize> {
     None
 }
 
+/// Set each molecule entry of the linearization (components' best molecules and the top-level
+/// `best`) to the length and `circular=` topology of its record in molecules.fasta, found by the
+/// entry's `name` (linearize writes it; molecules.fasta is ordered by length, the components are
+/// not), or failing that by `path=`; an entry no record matches is left as it is, and so is one
+/// whose name or path more than one record carries, or whose record has no sequence (a header
+/// alone is not a molecule of 0 bp). True when anything changed.
+fn sync_molecules_with_fasta(linearization: &mut Value, fasta: &Path) -> Result<bool> {
+    if !fasta.exists() {
+        return Ok(false);
+    }
+    // name -> (path, circular, length)
+    let mut recs: Vec<(String, Option<String>, bool, usize)> = Vec::new();
+    for line in fs::read_to_string(fasta)?.lines() {
+        if let Some(h) = line.strip_prefix('>') {
+            let mut f = h.split_whitespace();
+            let name = f.next().unwrap_or("").to_string();
+            let toks: Vec<&str> = h.split_whitespace().collect();
+            let path = toks.iter().find_map(|t| t.strip_prefix("path=")).map(|p| p.replace(',', " "));
+            recs.push((name, path, toks.iter().any(|t| *t == "circular=true"), 0));
+        } else if let Some(r) = recs.last_mut() {
+            r.3 += line.trim().len();
+        }
+    }
+    let find = |m: &Value| -> Option<(bool, usize)> {
+        let hits: Vec<_> = match m["name"].as_str() {
+            Some(n) => recs.iter().filter(|r| r.0 == n).collect(),
+            None => {
+                let p = m["path"].as_str()?;
+                recs.iter().filter(|r| r.1.as_deref() == Some(p)).collect()
+            }
+        };
+        (hits.len() == 1 && hits[0].3 > 0).then(|| (hits[0].2, hits[0].3))
+    };
+    let mut changed = false;
+    let mut set = |m: &mut Value| {
+        if let Some((circ, len)) = find(m) {
+            if m["length"].as_u64() != Some(len as u64) || m["circular"].as_bool() != Some(circ) {
+                m["length"] = json!(len);
+                m["circular"] = json!(circ);
+                changed = true;
+            }
+        }
+    };
+    if let Some(comps) = linearization["components"].as_array_mut() {
+        for c in comps {
+            if let Some(mols) = c["best"]["molecules"].as_array_mut() {
+                mols.iter_mut().for_each(&mut set);
+            }
+        }
+    }
+    if linearization["best"].is_object() {
+        set(&mut linearization["best"]);
+    }
+    Ok(changed)
+}
+
 fn molecules_of(linearization: &Value) -> Vec<&Value> {
     linearization["components"]
         .as_array()
@@ -3257,20 +3313,51 @@ fn prune_contaminant_mt_components(
     Ok(true)
 }
 
-/// Synchronize `linearization.json` when local k-stepdown replaces a linear molecule (at flat index
-/// `replaced_flat_idx`) and drops extra merged fragments (`drop_flat_indices`) in `molecules.fasta`.
+/// Synchronize `linearization.json` when local k-stepdown replaces a linear molecule and drops
+/// extra merged fragments in `molecules.fasta`. Each update/drop names its record (and its flat
+/// position in the FASTA): an entry carrying a record name (`name_molecule_entries`) is matched
+/// by it, since the FASTA is by length and the components are not (review C37: dropping A short,
+/// record 3, must not drop B, the third entry in component order); an entry without a name
+/// (older reports) by its flat position.
 /// Note: `circular` in `linearization.json` stays aligned with `assembly.gfa` links so `assemble unify`
-/// does not look for missing primary-graph edges; length and flat indexing remain 1:1 with `molecules.fasta`.
+/// does not look for missing primary-graph edges.
 fn sync_linearization_with_closed_molecules(
     linear: &mut Value,
-    updates: &[(usize, usize, usize)],
-    drop_flat_indices: &[usize],
+    updates: &[(usize, String, usize, usize)],
+    drops: &[(usize, String)],
 ) {
-    let drop_set: FxHashSet<usize> = drop_flat_indices.iter().copied().collect();
-    let update_map: rustc_hash::FxHashMap<usize, (usize, usize)> = updates
-        .iter()
-        .map(|&(idx, len, k_used)| (idx, (len, k_used)))
-        .collect();
+    let is = |m: &Value, flat: usize, idx: usize, name: &str| match m["name"].as_str() {
+        Some(n) => n == name,
+        None => flat == idx,
+    };
+    // returns the paths of the molecules it dropped
+    let sync = |mols: &mut Vec<Value>, flat: &mut usize| -> Vec<String> {
+        let mut kept = Vec::with_capacity(mols.len());
+        let mut dropped = Vec::new();
+        for mut m in mols.drain(..) {
+            let cur = *flat;
+            *flat += 1;
+            if drops.iter().any(|(i, n)| is(&m, cur, *i, n)) {
+                dropped.extend(m["path"].as_str().map(String::from));
+                continue;
+            }
+            if let Some((_, _, new_len, k_used)) = updates.iter().find(|(i, n, _, _)| is(&m, cur, *i, n)) {
+                m["length"] = json!(new_len);
+                m["local_closed_circular"] = json!(true);
+                m["local_k"] = json!(k_used);
+            }
+            kept.push(m);
+        }
+        *mols = kept;
+        dropped
+    };
+    // a configuration (witness, ambiguity, alternative) through a dropped molecule's path names a
+    // molecule the FASTA no longer holds: it goes too (review C41: `assemble unify` wrote the
+    // witness [a+, d+, c+] as haplotype 2 through c+ after c+, merged into a+, had left)
+    let through = |config: &Value, gone: &[String]| {
+        config["molecules"].as_array().into_iter().flatten()
+            .any(|m| m["path"].as_str().is_some_and(|p| gone.iter().any(|g| g == p)))
+    };
     let mut flat_idx = 0usize;
     let mut total_kept = 0usize;
     if let Some(comps) = linear.get_mut("components").and_then(|v| v.as_array_mut()) {
@@ -3281,23 +3368,16 @@ fn sync_linearization_with_closed_molecules(
                 .and_then(|b| b.get_mut("molecules"))
                 .and_then(|m| m.as_array_mut())
             {
-                let mut kept = Vec::with_capacity(mols.len());
-                for mut m in mols.drain(..) {
-                    let cur_idx = flat_idx;
-                    flat_idx += 1;
-                    if drop_set.contains(&cur_idx) {
-                        continue;
+                let gone = sync(mols, &mut flat_idx);
+                comp_count = Some(mols.len());
+                total_kept += mols.len();
+                if !gone.is_empty() {
+                    for key in ["witness_configurations", "ambiguity_configurations", "alternatives"] {
+                        if let Some(configs) = c.get_mut(key).and_then(|v| v.as_array_mut()) {
+                            configs.retain(|x| !through(x, &gone));
+                        }
                     }
-                    if let Some(&(new_len, k_used)) = update_map.get(&cur_idx) {
-                        m["length"] = json!(new_len);
-                        m["local_closed_circular"] = json!(true);
-                        m["local_k"] = json!(k_used);
-                    }
-                    kept.push(m);
                 }
-                comp_count = Some(kept.len());
-                total_kept += kept.len();
-                *mols = kept;
             }
             if let Some(n) = comp_count {
                 c["molecules"] = json!(n);
@@ -3309,22 +3389,12 @@ fn sync_linearization_with_closed_molecules(
         .and_then(|b| b.get_mut("molecules"))
         .and_then(|m| m.as_array_mut())
     {
-        let mut flat_b = 0usize;
-        let mut kept_b = Vec::with_capacity(best_mols.len());
-        for mut m in best_mols.drain(..) {
-            let cur_idx = flat_b;
-            flat_b += 1;
-            if drop_set.contains(&cur_idx) {
-                continue;
+        let gone = sync(best_mols, &mut 0);
+        if !gone.is_empty() {
+            if let Some(configs) = linear.get_mut("alternatives").and_then(|v| v.as_array_mut()) {
+                configs.retain(|x| !through(x, &gone));
             }
-            if let Some(&(new_len, k_used)) = update_map.get(&cur_idx) {
-                m["length"] = json!(new_len);
-                m["local_closed_circular"] = json!(true);
-                m["local_k"] = json!(k_used);
-            }
-            kept_b.push(m);
         }
-        *best_mols = kept_b;
     }
     if linear.get("molecules").and_then(|v| v.as_u64()).is_some() && flat_idx > 0 {
         linear["molecules"] = json!(total_kept);
@@ -3404,7 +3474,8 @@ fn close_remaining_open_mt_components(
     let work = dir.join(LOCAL_OPEN_CLOSE_DIR);
     fs::create_dir_all(&work)?;
 
-    let pool_fq = match recruited.recruitment["numt_pool"].as_str().map(PathBuf::from).filter(|p| p.exists()) {
+    // an empty pool (no read partly covered) is no FASTQ to parse
+    let pool_fq = match recruited.recruitment["numt_pool"].as_str().map(PathBuf::from).filter(|p| fs::metadata(p).is_ok_and(|m| m.len() > 0)) {
         Some(p) => p,
         None => return Ok(None),
     };
@@ -3417,8 +3488,9 @@ fn close_remaining_open_mt_components(
         .enumerate()
         .map(|(i, (h, s))| (i, h, s))
         .collect();
-    let mut lin_updates: Vec<(usize, usize, usize)> = Vec::new();
-    let mut lin_drops: Vec<usize> = Vec::new();
+    // (flat position, record name, ...): linearization.json is synced by name (review C37)
+    let mut lin_updates: Vec<(usize, String, usize, usize)> = Vec::new();
+    let mut lin_drops: Vec<(usize, String)> = Vec::new();
 
     for (idx, comp) in open_comps.iter().enumerate() {
         let cdir = work.join(format!("comp_{idx}_{}", comp.comp_id));
@@ -3509,14 +3581,15 @@ fn close_remaining_open_mt_components(
                         }
                     }
                     if mtot > 0 && (mhit as f64 / mtot as f64) >= 0.80 {
+                        let record = mh.split_whitespace().next().unwrap_or_default().to_string();
                         if replaced == 0 {
                             let name_tok = mh.split_whitespace().next().unwrap_or("linear.closed").to_string();
                             *mh = format!("{name_tok} circular=true length={} local_k={k_used}", seq.len());
                             *ms = seq.clone();
-                            lin_updates.push((*orig_idx, seq.len(), *k_used));
+                            lin_updates.push((*orig_idx, record, seq.len(), *k_used));
                             replaced += 1;
                         } else {
-                            lin_drops.push(*orig_idx);
+                            lin_drops.push((*orig_idx, record));
                             drop_pos.push(pos);
                         }
                     }
@@ -3560,6 +3633,14 @@ fn close_remaining_open_mt_components(
 /// Fewest reads of a homopolymer run for the shallow uncorrected HiFi polish to judge it (the
 /// noisy-read default, `hp_polish::MIN_OBSERVATIONS`, is 10: more than such a run's reads).
 const SHALLOW_POLISH_MIN_OBS: u32 = 3;
+
+/// Node depth under which a graph of self-corrected HiFi reads is polished like an uncorrected
+/// shallow one: correction at a few reads keeps its solid k-mers from those reads, and a
+/// homopolymer run's length is then whatever the few reads that set it held. Limnoperna fortunei
+/// (PMAT2 panel, the run's first 0.13 Gbp): 9 mitochondrial reads, correction kept all 6 it
+/// assembled at node depth 5 (k 101), and two runs came out short (T x6 for 7, G x12 for 13);
+/// the recruited reads' majority gives the 18,516 bp of PMAT2 and HiMT, base for base.
+const SHALLOW_CORRECTED_MAX_DEPTH: f64 = 10.0;
 
 /// The depth gate's organelle threshold for `shallow_gate_retry`, in multiples of the nuclear
 /// peak: half the default 3, still above the nucleus.
@@ -3994,7 +4075,7 @@ fn assemble_organelle(
     let pool = recruited.recruitment["numt_pool"]
         .as_str()
         .map(PathBuf::from)
-        .filter(|p| p.exists());
+        .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() > 0));
     if let (ReadType::Hifi, "mitochondrion", true, Some(pool), Some((_, bases))) =
         (cfg.read_type, organelle, ladder.accepted, pool, recruited.kept)
     {
@@ -4293,7 +4374,7 @@ fn assemble_organelle(
     }
     let assembly = read_json(&dir.join("assembly.json"))?;
     let evidence = read_json(&dir.join("evidence.json"))?;
-    let linear = read_json(&dir.join("linearization.json"))?;
+    let mut linear = read_json(&dir.join("linearization.json"))?;
     // the graph evidence, molecules and the unified graph are about
     let graph = if filter.is_some() {
         dir.join("assembly.filtered.gfa")
@@ -4328,28 +4409,94 @@ fn assemble_organelle(
     // recruited reads (`hp_polish`, its error model learned from them) where a run is read
     // `SHALLOW_POLISH_MIN_OBS` times: four of the five came back to the reads' majority; the
     // A x10 at 342, read 16 x 9 and 11 x 10, stays 10. Deep HiFi runs, which correct, are not polished.
+    // A judged run changes only where the model and the lower median of its calls agree
+    // (`hp_polish::polish_shallow`): Gibbula magus (v3 draw, 8 reads) had three right runs moved
+    // by the model on a tie or a split.
+    // a single molecule's gap between the ends of its longest anchor, from the reads across it
+    // where the graph laid it otherwise (`span_fill`); before the polish, which then sees it
+    let span_fill = if cfg.read_type == ReadType::Hifi && dir.join("molecules.fasta").exists() {
+        let anchors = crate::span_fill::anchors_of(&graph, &linear)?;
+        let molecules_fa = dir.join("molecules.fasta");
+        let filled = dir.join("molecules.span_fill.fasta");
+        match crate::span_fill::fill(&molecules_fa, &anchors, &reads_used, &filled)? {
+            Some(rep) => {
+                if rep.filled {
+                    let prefill = dir.join("molecules.prefill.fasta");
+                    fs::rename(&molecules_fa, &prefill)?;
+                    fs::rename(&filled, &molecules_fa)?;
+                    files.insert("prefill_molecules".into(), path_str(&prefill));
+                }
+                log(&format!(
+                    "span fill: {} (anchor {} {} bp; {} reads across, majority {}, laid {}; {} and {} reads entering)",
+                    rep.reason,
+                    rep.anchor,
+                    rep.anchor_length,
+                    rep.spanning_gaps.len(),
+                    rep.majority_gap.map_or("-".into(), |x| format!("{x} bp")),
+                    rep.laid_gap.map_or("- (linear)".into(), |x| format!("{x} bp")),
+                    rep.entering_left,
+                    rep.entering_right
+                ));
+                Some(serde_json::to_value(&rep)?)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     let homopolymer_polish = if cfg.read_type == ReadType::Hifi
-        && assembly["uncorrected_shallow"].as_bool() == Some(true)
+        && (assembly["uncorrected_shallow"].as_bool() == Some(true)
+            || (assembly["corrected_reads"].is_string()
+                && assembly["node_depth"].as_f64().is_some_and(|d| d < SHALLOW_CORRECTED_MAX_DEPTH)))
         && dir.join("molecules.fasta").exists()
     {
         let molecules_fa = dir.join("molecules.fasta");
         let unpolished = dir.join("molecules.unpolished.fasta");
         log(&format!("polishing the homopolymer runs of the {organelle} molecules with the recruited reads (assembled uncorrected at low depth)"));
         fs::rename(&molecules_fa, &unpolished)?;
-        let rep = crate::hp_polish::polish(&unpolished, &reads_used, &molecules_fa, SHALLOW_POLISH_MIN_OBS)?;
+        let rep = crate::hp_polish::polish_shallow(&unpolished, &reads_used, &molecules_fa, SHALLOW_POLISH_MIN_OBS)?;
         let (added, removed) = rep.molecules.iter().fold((0, 0), |a, m| (a.0 + m.bases_added, a.1 + m.bases_removed));
         log(&format!(
-            "{} runs judged from {} reads; {} bases added, {} removed",
+            "{} runs judged from {} reads; {} bases added, {} removed; {} held, the model and the median apart",
             rep.molecules.iter().map(|m| m.runs_judged).sum::<usize>(),
             rep.reads_placed,
             added,
-            removed
+            removed,
+            rep.runs_held_model_and_median_apart
         ));
         files.insert("unpolished_molecules".into(), path_str(&unpolished));
         Some(serde_json::to_value(&rep)?)
     } else {
         None
     };
+    // stretches most of the reads hold otherwise (`tile_polish`): a low-count path through a short
+    // repeat at a fallback k or node threshold, which neither of the above sees
+    let tile_polish = if cfg.read_type == ReadType::Hifi && dir.join("molecules.fasta").exists() {
+        let molecules_fa = dir.join("molecules.fasta");
+        let before = dir.join("molecules.pretile.fasta");
+        fs::rename(&molecules_fa, &before)?;
+        let rep = crate::tile_polish::polish(&before, &reads_used, &molecules_fa)?;
+        log(&format!(
+            "tile polish: {} of {} tiles read, {} edit(s){}",
+            rep.tiles_read,
+            rep.tiles,
+            rep.edits.len(),
+            rep.edits.iter().map(|e| format!("; {} {} {}->{} ({}/{} reads)", e.molecule, e.at, e.from, e.to, e.holding_new, e.reads)).collect::<String>()
+        ));
+        if rep.edits.is_empty() {
+            fs::rename(&before, &molecules_fa)?;
+        } else {
+            files.insert("pretile_molecules".into(), path_str(&before));
+        }
+        Some(serde_json::to_value(&rep)?)
+    } else {
+        None
+    };
+    // the molecules' lengths and topology after the steps above (a gap rebuilt into a circle,
+    // runs polished) into the linearization, which chromosomes and the summary read
+    if sync_molecules_with_fasta(&mut linear, &dir.join("molecules.fasta"))? {
+        write_json(&dir.join("linearization.json"), &linear)?;
+    }
     log("calling chromosomes and conformations");
     // a short-read run does not deliver free fragments without seed sequence
     // (`chromosomes::WITHHOLD_READS` read lengths)
@@ -4587,6 +4734,12 @@ fn assemble_organelle(
     });
     if let Some(pl) = plastid_layout_summary {
         report["plastid_layout"] = pl;
+    }
+    if let Some(f) = span_fill {
+        report["span_fill"] = f;
+    }
+    if let Some(t) = tile_polish {
+        report["tile_polish"] = t;
     }
     if let Some(h) = homopolymer_polish {
         report["homopolymer_polish"] = h;
@@ -5349,6 +5502,73 @@ mod tests {
         assert!(!verified.exists() && !nested.exists());
         assert!(kept.exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Entries are matched to records by name, not position: component A holds a 100 bp and a
+    /// 10 kb molecule, B an 80 kb one, and molecules.fasta is by length (B's first). A gap rebuilt
+    /// into a circle in A's 10 kb molecule changes that entry only, and the top-level best (B's)
+    /// keeps its own record's values; entries without a name match by a unique path.
+    #[test]
+    fn molecule_entries_follow_their_own_record_not_their_position() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("ovasm-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("m.fa");
+        let rec = |name: &str, circ: bool, path: &str, len: usize| {
+            format!(">{name} circular={circ} length={len} path={path}\n{}\n", "A".repeat(len))
+        };
+        // B's 80 kb first, then A's 10 kb (now a 10,050 bp circle), then A's 100 bp
+        std::fs::write(&fa, rec("linear.1", true, "u9+", 80_000) + &rec("linear.2", true, "u0+,u1+", 10_050) + &rec("linear.3", false, "u2+", 100)).unwrap();
+        let mut lin = json!({
+            "components": [
+                {"best": {"molecules": [
+                    {"name": "linear.2", "path": "u0+ u1+", "length": 10_000, "circular": false},
+                    {"name": "linear.3", "path": "u2+", "length": 100, "circular": false}]}},
+                {"best": {"molecules": [{"name": "linear.1", "path": "u9+", "length": 80_000, "circular": true}]}}
+            ],
+            "best": {"name": "linear.1", "path": "u9+", "length": 80_000, "circular": true}
+        });
+        assert!(super::sync_molecules_with_fasta(&mut lin, &fa).unwrap());
+        let a = &lin["components"][0]["best"]["molecules"];
+        assert_eq!((a[0]["length"].clone(), a[0]["circular"].clone()), (json!(10_050), json!(true)));
+        assert_eq!((a[1]["length"].clone(), a[1]["circular"].clone()), (json!(100), json!(false)));
+        let b = &lin["components"][1]["best"]["molecules"][0];
+        assert_eq!((b["length"].clone(), b["circular"].clone()), (json!(80_000), json!(true)));
+        assert_eq!(lin["best"]["length"], json!(80_000));
+        assert!(!super::sync_molecules_with_fasta(&mut lin, &fa).unwrap());
+        // an older report without names: matched by a unique path, the top-level best too
+        let mut old = json!({
+            "components": [{"best": {"molecules": [{"path": "u0+ u1+", "length": 10_000, "circular": false}]}}],
+            "best": {"path": "u0+ u1+", "length": 10_000, "circular": false}
+        });
+        assert!(super::sync_molecules_with_fasta(&mut old, &fa).unwrap());
+        assert_eq!(old["best"]["length"], json!(10_050));
+        assert_eq!(old["best"]["circular"], json!(true));
+        assert_eq!(old["components"][0]["best"]["molecules"][0]["length"], json!(10_050));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Review C24: an entry whose name two records carry, or whose record is a header without
+    /// sequence, is left as it is (not the first record's values, not 0 bp); so is an entry
+    /// without a name whose path two records carry.
+    #[test]
+    fn ambiguous_or_empty_records_leave_entries_as_they_are() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("ovasm-sync-amb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("m.fa");
+        std::fs::write(&fa, ">linear.1 circular=true path=u1+\nAAAA\n>linear.1 circular=false path=u2+\nAAAAAA\n>linear.2 circular=true path=u3+\n>linear.3 circular=true path=u4+\nAA\n>linear.4 circular=true path=u4+\nAAA\n").unwrap();
+        let mut lin = json!({
+            "components": [{"best": {"molecules": [
+                {"name": "linear.1", "path": "u1+", "length": 3, "circular": false},
+                {"name": "linear.2", "path": "u3+", "length": 7, "circular": false},
+                {"path": "u4+", "length": 9, "circular": false}]}}],
+            "best": {"name": "linear.1", "path": "u1+", "length": 3, "circular": false}
+        });
+        let before = lin.clone();
+        assert!(!super::sync_molecules_with_fasta(&mut lin, &fa).unwrap());
+        assert_eq!(lin, before);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -6564,12 +6784,92 @@ mod tests {
                 }
             ]
         });
-        sync_linearization_with_closed_molecules(&mut lin, &[(0, 1600, 501)], &[1]);
+        sync_linearization_with_closed_molecules(&mut lin, &[(0, String::new(), 1600, 501)], &[(1, String::new())]);
         assert_eq!(lin["molecules"], json!(2));
         assert_eq!(lin["components"][0]["molecules"], json!(1));
         assert_eq!(lin["components"][0]["best"]["molecules"].as_array().unwrap().len(), 1);
         assert_eq!(lin["components"][0]["best"]["molecules"][0]["length"], json!(1600));
         assert_eq!(lin["components"][0]["best"]["molecules"][0]["circular"], json!(false));
         assert_eq!(lin["components"][0]["best"]["molecules"][0]["local_k"], json!(501));
+    }
+
+    /// Review C41: closing A long (linear.1) and dropping A short (linear.3, path c+) also drops
+    /// A's configurations through c+ (the witness [a+, d+, c+], the ambiguity [c+], the
+    /// alternative [a+, c+]); [a+, e+] and B stay. `assemble unify` on the result writes no path
+    /// through c.
+    #[test]
+    fn local_closure_drops_configurations_through_the_dropped_molecule() {
+        let mol = |p: &str| json!({"path": p, "circular": true});
+        let mut lin = json!({
+            "molecules": 3,
+            "components": [
+                {"molecules": 2, "decisive": false,
+                 "best": {"molecules": [
+                    {"path": "a+", "length": 1000, "circular": true, "name": "linear.1"},
+                    {"path": "c+", "length": 100, "circular": true, "name": "linear.3"}], "score": 0.0},
+                 "witness_configurations": [{"molecules": [mol("a+"), mol("d+"), mol("c+")], "score": 0.0},
+                                            {"molecules": [mol("a+"), mol("e+")], "score": 0.0}],
+                 "ambiguity_configurations": [{"molecules": [mol("c+")], "score": 0.0}],
+                 "alternatives": [{"molecules": [mol("a+"), mol("c+")], "score": 0.0}]},
+                {"molecules": 1, "decisive": true,
+                 "best": {"molecules": [{"path": "b+", "length": 800, "circular": true, "name": "linear.2"}], "score": 0.0}}
+            ]
+        });
+        sync_linearization_with_closed_molecules(&mut lin, &[(0, "linear.1".into(), 1050, 301)], &[(2, "linear.3".into())]);
+        let c0 = &lin["components"][0];
+        assert_eq!(c0["witness_configurations"], json!([{"molecules": [mol("a+"), mol("e+")], "score": 0.0}]));
+        assert_eq!(c0["ambiguity_configurations"], json!([]));
+        assert_eq!(c0["alternatives"], json!([]));
+        assert_eq!(lin["components"][1]["best"]["molecules"][0]["name"], json!("linear.2"));
+        // unify writes no path through c
+        let dir = std::env::temp_dir().join(format!("ovasm-closure-unify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut gfa = String::new();
+        for (k, name) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            let sq: String = (0..300 + 17 * k).map(|j| b"ACGT"[(j * 7 + k * 13 + j / 5 + j / 11) % 4] as char).collect();
+            gfa.push_str(&format!("S\t{name}\t{sq}\nL\t{name}\t+\t{name}\t+\t0M\n"));
+        }
+        std::fs::write(dir.join("g.gfa"), gfa).unwrap();
+        std::fs::write(dir.join("lin.json"), lin.to_string()).unwrap();
+        let report = crate::unify::run(&dir.join("g.gfa"), None, Some(&dir.join("lin.json")),
+            &crate::unify::UnifyParams { sample: "s", backend: "ovasm", organelle: "mitochondrion", molecule: "mt", max_alternatives: 3 },
+            &dir.join("out.gfa"), &dir.join("out.json")).unwrap();
+        let text = std::fs::read_to_string(dir.join("out.gfa")).unwrap();
+        let c_seq: String = (0..300 + 17 * 2).map(|j| b"ACGT"[(j * 7 + 2 * 13 + j / 5 + j / 11) % 4] as char).collect();
+        let c_pieces: Vec<&str> = text.lines().filter(|l| l.starts_with("S\t"))
+            .filter_map(|l| { let f: Vec<&str> = l.split('\t').collect(); (c_seq.contains(f[2]) && f[2].len() > 50).then_some(f[1]) }).collect();
+        assert!(!c_pieces.is_empty(), "{text}");
+        for l in text.lines().filter(|l| l.starts_with("P\t")) {
+            let steps: Vec<&str> = l.split('\t').nth(2).unwrap().split(',').map(|x| &x[..x.len() - 1]).collect();
+            assert!(!steps.iter().any(|x| c_pieces.contains(x)), "{l} {:?}", report.paths);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Review C37: A long (linear.1) and A short (linear.3) in one component, B (linear.2) in
+    /// another; the FASTA is A long, B, A short. Closing A long and dropping A short (FASTA
+    /// position 2) leaves B, the third entry in component order.
+    #[test]
+    fn local_closure_drops_the_record_it_names() {
+        let mut lin = json!({
+            "molecules": 3,
+            "components": [
+                {"molecules": 2, "best": {"molecules": [
+                    {"path": "u1+", "length": 1000, "circular": false, "name": "linear.1"},
+                    {"path": "u3+", "length": 100, "circular": false, "name": "linear.3"}]}},
+                {"molecules": 1, "best": {"molecules": [
+                    {"path": "u2+", "length": 800, "circular": true, "name": "linear.2"}]}}
+            ]
+        });
+        sync_linearization_with_closed_molecules(&mut lin, &[(0, "linear.1".into(), 1050, 301)], &[(2, "linear.3".into())]);
+        assert_eq!(lin["molecules"], json!(2));
+        let names = |c: usize| -> Vec<String> { lin["components"][c]["best"]["molecules"].as_array().unwrap()
+            .iter().map(|m| m["name"].as_str().unwrap().to_string()).collect() };
+        assert_eq!(names(0), vec!["linear.1"]);
+        assert_eq!(names(1), vec!["linear.2"]);
+        assert_eq!(lin["components"][0]["best"]["molecules"][0]["length"], json!(1050));
+        assert_eq!(lin["components"][1]["best"]["molecules"][0]["length"], json!(800));
+        assert_eq!(lin["components"][0]["molecules"], json!(1));
+        assert_eq!(lin["components"][1]["molecules"], json!(1));
     }
 }

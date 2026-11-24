@@ -86,6 +86,7 @@ fn all_circular_covers(g: &Graph, ev: &Value) -> Vec<CoverReport> {
                     let walk = candidate_walk(&br, f);
                     let fs: Vec<_> = f.bridges.iter().map(|&i| fractions[i]).collect();
                     Linearization {
+                        name: None,
                         path: walk
                             .iter()
                             .map(|&o| g.label(o))
@@ -358,6 +359,7 @@ fn audit_existing_graphs_across_cover_sizes() {
                             let walk = candidate_walk(&br, f);
                             let fs: Vec<_> = f.bridges.iter().map(|&i| fractions[i]).collect();
                             Linearization {
+                                name: None,
                                 path: walk
                                     .iter()
                                     .map(|&o| g.label(o))
@@ -415,6 +417,7 @@ fn audit_existing_graphs_across_cover_sizes() {
                     let walk = candidate_walk(&br, &f);
                     let fs: Vec<_> = f.bridges.iter().map(|&i| fractions[i]).collect();
                     let m = Linearization {
+                        name: None,
                         path: walk
                             .iter()
                             .map(|&o| g.label(o))

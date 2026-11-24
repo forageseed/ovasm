@@ -14,6 +14,8 @@ mod frontier;
 mod gpu;
 mod genotype;
 mod hp_polish;
+mod span_fill;
+mod tile_polish;
 mod hpc;
 mod identify;
 mod junction_support;
@@ -162,6 +164,9 @@ enum AssembleCommand {
     /// Set the homopolymer run lengths of assembled molecules (FASTA) to the most frequent call
     /// of the uncorrected noisy reads (`run ont` and `run hybrid` do it to their molecules).
     Polish(PolishArgs),
+    /// Set the short stretches of HiFi molecules (FASTA) that most of the reads hold otherwise to
+    /// what they hold, tile by tile (`run hifi` does it after the homopolymer polish).
+    TilePolish(TilePolishArgs),
     /// Assemble HiFi organelle reads on a closed-syncmer sparse de Bruijn graph (GFA out).
     Graph(AssembleArgs),
     /// Keep the connected components of an assembly graph that are the target organelle (by
@@ -182,6 +187,10 @@ struct PolishArgs {
     /// Fewest observations for a run to be judged.
     #[arg(long, default_value_t = hp_polish::MIN_OBSERVATIONS)]
     min_observations: u32,
+    /// The shallow HiFi polish of `run`: every read, and a judged run changes only where the
+    /// error model and the lower median of its calls agree.
+    #[arg(long)]
+    shallow: bool,
     #[arg(long)]
     threads: Option<usize>,
     /// Polished molecules (FASTA).
@@ -191,11 +200,39 @@ struct PolishArgs {
     out_json: PathBuf,
 }
 
+#[derive(clap::Args)]
+struct TilePolishArgs {
+    /// Molecules (FASTA; `circular=true` in a header marks a circle).
+    #[arg(long)]
+    molecules: PathBuf,
+    /// The organelle's HiFi reads (repeat the flag for several files).
+    #[arg(long = "reads", required = true)]
+    reads: Vec<PathBuf>,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long)]
+    out_json: PathBuf,
+}
+
+fn tile_polish_cmd(args: TilePolishArgs) -> Result<()> {
+    let r = tile_polish::polish(&args.molecules, &args.reads, &args.out)?;
+    eprintln!("[ovasm] tile polish: {} of {} tiles read, {} edits", r.tiles_read, r.tiles, r.edits.len());
+    for e in &r.edits {
+        eprintln!("[ovasm]   {} {}: {:?} -> {:?} ({} of {} reads; {} the old)", e.molecule, e.at, e.from, e.to, e.holding_new, e.reads, e.holding_old);
+    }
+    std::fs::write(&args.out_json, serde_json::to_string_pretty(&r)?)?;
+    Ok(())
+}
+
 fn polish(args: PolishArgs) -> Result<()> {
     if let Some(n) = args.threads {
         rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;
     }
-    let r = hp_polish::polish(&args.molecules, &args.reads, &args.out, args.min_observations)?;
+    let r = if args.shallow {
+        hp_polish::polish_shallow(&args.molecules, &args.reads, &args.out, args.min_observations)?
+    } else {
+        hp_polish::polish(&args.molecules, &args.reads, &args.out, args.min_observations)?
+    };
     for m in &r.molecules {
         eprintln!(
             "[ovasm] polish {}: {} -> {} bp; {} of {} runs judged, {} lengthened (+{} bp), {} shortened (-{} bp)",
@@ -298,6 +335,41 @@ enum SolveCommand {
     /// those the reads rank alike, as `pan reconstruct` takes it, from files a reconstruction
     /// left (no reads): its molecules and the panel's support of every junction.
     PanConfiguration(PanConfigurationArgs),
+    /// The gap of a single molecule between the ends of its longest anchor, rebuilt from the HiFi
+    /// reads across it where the graph laid it at another length or left the molecule linear
+    /// (as `run hifi` does before the homopolymer polish). Writes `--out` only when it is rebuilt.
+    SpanFill(SpanFillArgs),
+}
+
+#[derive(clap::Args)]
+struct SpanFillArgs {
+    /// Molecules (FASTA) of `solve linearize`.
+    #[arg(long)]
+    molecules: PathBuf,
+    /// The graph the molecules were laid through.
+    #[arg(long)]
+    gfa: PathBuf,
+    /// The `solve linearize` report (its anchors).
+    #[arg(long)]
+    linearization: PathBuf,
+    /// The organelle's HiFi reads (repeat the flag for several files).
+    #[arg(long = "reads", required = true)]
+    reads: Vec<PathBuf>,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long)]
+    out_json: PathBuf,
+}
+
+fn span_fill_cmd(args: SpanFillArgs) -> Result<()> {
+    let lin: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args.linearization)?)?;
+    let anchors = span_fill::anchors_of(&args.gfa, &lin)?;
+    let r = span_fill::fill(&args.molecules, &anchors, &args.reads, &args.out)?;
+    if let Some(r) = &r {
+        eprintln!("[ovasm] span fill: {} (anchor {} {} bp, trimmed {}; reads across {:?})", r.reason, r.anchor, r.anchor_length, r.anchor_trimmed, r.spanning_gaps);
+    }
+    std::fs::write(&args.out_json, serde_json::to_string_pretty(&r)?)?;
+    Ok(())
 }
 
 #[derive(clap::Args)]
@@ -3021,6 +3093,7 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Find(FindCommand::Label(args)) => label(args),
         Command::Assemble(AssembleCommand::Correct(args)) => correct(args),
         Command::Assemble(AssembleCommand::Polish(args)) => polish(args),
+        Command::Assemble(AssembleCommand::TilePolish(args)) => tile_polish_cmd(args),
         Command::Assemble(AssembleCommand::Graph(args)) => assemble(args),
         Command::Assemble(AssembleCommand::Filter(args)) => components(args),
         Command::Assemble(AssembleCommand::Unify(args)) => unify(args),
@@ -3032,6 +3105,7 @@ fn dispatch(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Solve(SolveCommand::Linearize(args)) => linearize(args),
+        Command::Solve(SolveCommand::SpanFill(args)) => span_fill_cmd(args),
         Command::Solve(SolveCommand::PlastidLayout(args)) => {
             if args.fasta != args.out {
                 std::fs::copy(&args.fasta, &args.out)?;

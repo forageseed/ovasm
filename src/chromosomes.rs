@@ -234,6 +234,8 @@ pub struct ChromosomeReport {
 
 struct Molecule {
     name: String,
+    /// Its record in molecules.fasta (from 1): `molecule_records`.
+    number: usize,
     path: Vec<(String, bool)>,
     length: usize,
     circular: bool,
@@ -287,6 +289,41 @@ fn seed_bp(seq: &[u8], seeds: &FxHashSet<u64>) -> usize {
 
 /// The calls of one organelle's output: its graph, evidence and linearization (FASTA order of
 /// molecules), optional whole-library depths per segment and optional seed k-mers.
+/// The record (from 1) and name in molecules.fasta of each molecule entry of the components'
+/// best covers, in the components' order. linearize names every entry after its record
+/// (`linear` when it is the only one, else `linear.N`, numbered by length, not by component);
+/// a report without names keeps the components' order, as before names were written.
+/// The molecule number a record name in molecules.fasta stands for, of `n` molecules: `linear`
+/// (the only one) is 1, `linear.N` is N. Shared by chromosomes.json, the FASTA and GFA labels
+/// and the PanSN path names `assemble unify` writes, so all of them number a molecule alike.
+pub(crate) fn record_number(name: &str, n: usize) -> Option<usize> {
+    match name {
+        "linear" if n == 1 => Some(1),
+        _ => name.strip_prefix("linear.").and_then(|x| x.parse::<usize>().ok()).filter(|&x| (1..=n).contains(&x)),
+    }
+}
+
+fn molecule_records(linearization: &Value) -> Vec<(usize, String)> {
+    let entries: Vec<&Value> = linearization["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|c| c["best"]["molecules"].as_array().into_iter().flatten())
+        .collect();
+    let n = entries.len();
+    entries
+        .iter()
+        .enumerate()
+        .map(|(k, m)| {
+            let named = m["name"].as_str().and_then(|s| record_number(s, n));
+            match named {
+                Some(x) => (x, m["name"].as_str().unwrap_or_default().to_string()),
+                None => (k + 1, if n == 1 { "linear".to_string() } else { format!("linear.{}", k + 1) }),
+            }
+        })
+        .collect()
+}
+
 pub fn call(
     gfa: &Path,
     evidence: &Value,
@@ -343,10 +380,13 @@ pub fn call(
         members.entry(find(&mut parent, i)).or_default().push(s.clone());
     }
     let mut molecules = Vec::new();
+    let records = molecule_records(linearization);
     for c in linearization["components"].as_array().into_iter().flatten() {
         for m in c["best"]["molecules"].as_array().into_iter().flatten() {
+            let (number, name) = records[molecules.len()].clone();
             molecules.push(Molecule {
-                name: format!("linear.{}", molecules.len() + 1),
+                name,
+                number,
                 path: m["path"].as_str().unwrap_or_default().split_whitespace().map(oriented).collect(),
                 length: m["length"].as_u64().unwrap_or(0) as usize,
                 circular: m["circular"].as_bool().unwrap_or(false),
@@ -482,7 +522,7 @@ pub fn call(
                     pairings: None,
                     call: "not_crossed",
                     missing_share_upper: None,
-                    molecules: crossing.iter().map(|i| i + 1).collect(),
+                    molecules: crossing.iter().map(|&i| molecules[i].number).collect(),
                 });
                 continue;
             };
@@ -526,7 +566,7 @@ pub fn call(
                 pairings: Some(p),
                 call,
                 missing_share_upper: upper,
-                molecules: crossing.iter().map(|i| i + 1).collect(),
+                molecules: crossing.iter().map(|&i| molecules[i].number).collect(),
             });
         }
         // groups of the molecules that share repeats (the others join any of them): with the
@@ -566,7 +606,7 @@ pub fn call(
             report.reasons.push(format!(
                 "{} repeat(s) shared by molecules {:?} without enough reads across them",
                 open,
-                mine.iter().map(|i| i + 1).collect::<Vec<_>>()
+                mine.iter().map(|&i| molecules[i].number).collect::<Vec<_>>()
             ));
         }
         report.chromosomes.push(Chromosome {
@@ -574,7 +614,7 @@ pub fn call(
             conformations: mine
                 .iter()
                 .map(|&i| Conformation {
-                    molecule: i + 1,
+                    molecule: molecules[i].number,
                     name: molecules[i].name.clone(),
                     length: molecules[i].length,
                     circular: molecules[i].circular,
@@ -732,12 +772,18 @@ pub fn withhold_subcircles(
             seg_len.insert(f[1].to_string(), gfa_segment_length(&f));
         }
     }
-    let paths: Vec<Vec<(String, bool)>> = linearization["components"]
-        .as_array()
+    // each molecule's path by its record in molecules.fasta (`Conformation::molecule`)
+    let paths: BTreeMap<usize, Vec<(String, bool)>> = molecule_records(linearization)
         .into_iter()
-        .flatten()
-        .flat_map(|c| c["best"]["molecules"].as_array().into_iter().flatten())
-        .map(|m| m["path"].as_str().unwrap_or_default().split_whitespace().map(oriented).collect())
+        .map(|(number, _)| number)
+        .zip(
+            linearization["components"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|c| c["best"]["molecules"].as_array().into_iter().flatten())
+                .map(|m| m["path"].as_str().unwrap_or_default().split_whitespace().map(oriented).collect()),
+        )
         .collect();
     let mut link_reads: BTreeMap<((String, bool), (String, bool)), u64> = BTreeMap::new();
     for l in evidence["links"].as_array().into_iter().flatten() {
@@ -757,7 +803,7 @@ pub fn withhold_subcircles(
         let longest = c.conformations.iter().map(|m| m.length).max().unwrap_or(0);
         let main = c.conformations.iter().position(|m| m.length == longest).unwrap_or(0);
         let on_main: BTreeSet<&str> = paths
-            .get(c.conformations[main].molecule.wrapping_sub(1))
+            .get(&c.conformations[main].molecule)
             .into_iter()
             .flatten()
             .map(|s| s.0.as_str())
@@ -766,7 +812,7 @@ pub fn withhold_subcircles(
             if j == main || !m.circular || already.contains(&m.molecule) {
                 continue;
             }
-            let Some(path) = paths.get(m.molecule.wrapping_sub(1)) else {
+            let Some(path) = paths.get(&m.molecule) else {
                 continue;
             };
             if path.is_empty() {
@@ -1100,6 +1146,104 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn chromosome_labels_follow_molecule_names_not_component_order() {
+        // review C24: component A holds a long and a short circle, B one between them; the
+        // FASTA (by length) is A long, B, A short. Labels go to the records the names say.
+        let d = dir("names");
+        let g = gfa(&d, &[("a", 1000, 100.0), ("b", 800, 100.0), ("c", 100, 100.0)]);
+        let ev = json!({
+            "links": [link("a+", "a+", 40), link("a+", "c+", 40), link("c+", "c+", 40), link("b+", "b+", 40)],
+            "repeats": [], "repeat_segments": []});
+        let lin = json!({"components": [
+            {"best": {"molecules": [
+                {"path": "a+", "circular": true, "length": 1000, "name": "linear.1"},
+                {"path": "c+", "circular": true, "length": 100, "name": "linear.3"}]}},
+            {"best": {"molecules": [{"path": "b+", "circular": true, "length": 800, "name": "linear.2"}]}}]});
+        let r = call(&g, &ev, &lin, None, None).unwrap();
+        let of = |name: &str| r.chromosomes.iter()
+            .find_map(|c| c.conformations.iter().find(|m| m.name == name).map(|m| (c.index, m.molecule, m.length)))
+            .unwrap();
+        assert_eq!(of("linear.1"), (1, 1, 1000));
+        assert_eq!(of("linear.2"), (2, 2, 800));
+        assert_eq!(of("linear.3"), (1, 3, 100));
+        let fa = d.join("molecules.fasta");
+        fs::write(&fa, ">linear.1 circular=true\nACGT\n>linear.2 circular=true\nACGT\n>linear.3 circular=true\nACGT\n").unwrap();
+        annotate_fasta(&fa, &r).unwrap();
+        let heads: Vec<String> = fs::read_to_string(&fa).unwrap().lines().filter(|l| l.starts_with('>')).map(String::from).collect();
+        assert!(heads[0].contains("chromosome=1 "), "{}", heads[0]);
+        assert!(heads[1].contains("chromosome=2 "), "{}", heads[1]);
+        assert!(heads[2].contains("chromosome=1 "), "{}", heads[2]);
+        let paths = d.join("paths.gfa");
+        fs::write(&paths, "P\ts#1#mt.1\ta+\t*\nP\ts#1#mt.2\tb+\t*\nP\ts#1#mt.3\tc+\t*\n").unwrap();
+        annotate_gfa(&paths, &r).unwrap();
+        let p: Vec<String> = fs::read_to_string(&paths).unwrap().lines().map(String::from).collect();
+        assert!(p[0].contains("CH:i:1"), "{}", p[0]);
+        assert!(p[1].contains("CH:i:2"), "{}", p[1]);
+        assert!(p[2].contains("CH:i:1"), "{}", p[2]);
+        // a lone molecule is record `linear`
+        let one = json!({"components": [{"best": {"molecules": [
+            {"path": "b+", "circular": true, "length": 800, "name": "linear"}]}}]});
+        assert_eq!(molecule_records(&one), vec![(1, "linear".to_string())]);
+        // without names, the components' order (older reports)
+        let old = json!({"components": [{"best": {"molecules": [{"path": "a+"}, {"path": "c+"}]}}]});
+        assert_eq!(molecule_records(&old), vec![(1, "linear.1".to_string()), (2, "linear.2".to_string())]);
+        fs::remove_dir_all(&d).ok();
+    }
+
+    /// Review C37: the GFA `assemble unify` writes from the same linearization (A long, A short
+    /// in one component, B in another; FASTA A long, B, A short) carries the labels the names
+    /// say: unify numbers its paths by the record names, so mt.2 is B and mt.3 is A short.
+    #[test]
+    fn unify_paths_carry_the_labels_of_their_records() {
+        let d = dir("unify-names");
+        let g = gfa(&d, &[("a", 1000, 100.0), ("b", 800, 100.0), ("c", 100, 100.0)]);
+        let mut text = fs::read_to_string(&g).unwrap();
+        text.push_str("L\ta\t+\ta\t+\t0M\nL\tb\t+\tb\t+\t0M\nL\tc\t+\tc\t+\t0M\n");
+        fs::write(&g, text).unwrap();
+        let ev = json!({
+            "links": [link("a+", "a+", 40), link("a+", "c+", 40), link("c+", "c+", 40), link("b+", "b+", 40)],
+            "repeats": [], "repeat_segments": []});
+        let lin = json!({"components": [
+            {"decisive": true, "best": {"molecules": [
+                {"path": "a+", "circular": true, "length": 1000, "name": "linear.1"},
+                {"path": "c+", "circular": true, "length": 100, "name": "linear.3"}]}},
+            {"decisive": true, "best": {"molecules": [{"path": "b+", "circular": true, "length": 800, "name": "linear.2"}]}}]});
+        fs::write(d.join("lin.json"), lin.to_string()).unwrap();
+        let out = d.join("organelle.gfa");
+        crate::unify::run(&g, None, Some(&d.join("lin.json")),
+            &crate::unify::UnifyParams { sample: "s", backend: "ovasm", organelle: "mitochondrion", molecule: "mt", max_alternatives: 0 },
+            &out, &d.join("unify.json")).unwrap();
+        let r = call(&g, &ev, &lin, None, None).unwrap();
+        annotate_gfa(&out, &r).unwrap();
+        let text = fs::read_to_string(&out).unwrap();
+        let seg_len: BTreeMap<&str, usize> = text.lines().filter(|l| l.starts_with("S\t"))
+            .map(|l| { let f: Vec<&str> = l.split('\t').collect(); (f[1], f[2].len()) }).collect();
+        // (path name, length spelled, CH:i: label) of every path
+        let paths: Vec<(String, usize, String)> = text.lines().filter(|l| l.starts_with("P\t")).map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let len = f[2].split(',').map(|x| seg_len[&x[..x.len() - 1]]).sum();
+            let ch = f.iter().find(|x| x.starts_with("CH:i:")).map_or(String::new(), |x| x.to_string());
+            (f[1].to_string(), len, ch)
+        }).collect();
+        let of = |len: usize| paths.iter().find(|p| p.1 == len).cloned().unwrap();
+        assert_eq!(of(1000), ("s#1#mt.1".to_string(), 1000, "CH:i:1".to_string()), "{paths:?}");
+        assert_eq!(of(800), ("s#1#mt.2".to_string(), 800, "CH:i:2".to_string()), "{paths:?}");
+        assert_eq!(of(100), ("s#1#mt.3".to_string(), 100, "CH:i:1".to_string()), "{paths:?}");
+        // without names (older reports) unify keeps the components' order, as molecule_records does
+        let old = json!({"components": [
+            {"decisive": true, "best": {"molecules": [{"path": "a+", "circular": true}, {"path": "c+", "circular": true}]}},
+            {"decisive": true, "best": {"molecules": [{"path": "b+", "circular": true}]}}]});
+        fs::write(d.join("old.json"), old.to_string()).unwrap();
+        let rep = crate::unify::run(&g, None, Some(&d.join("old.json")),
+            &crate::unify::UnifyParams { sample: "s", backend: "ovasm", organelle: "mitochondrion", molecule: "mt", max_alternatives: 0 },
+            &d.join("old.gfa"), &d.join("old-unify.json")).unwrap();
+        assert_eq!(rep.paths, vec!["s#1#mt.1", "s#1#mt.2", "s#1#mt.3"]);
+        let records: Vec<usize> = molecule_records(&old).into_iter().map(|r| r.0).collect();
+        assert_eq!(records, vec![1, 2, 3]);
+        fs::remove_dir_all(&d).ok();
+    }
+
     fn gfa(dir: &Path, segs: &[(&str, usize, f64)]) -> std::path::PathBuf {
         let mut text = String::from("H\tVN:Z:1.0\n");
         for (i, (name, len, dp)) in segs.iter().enumerate() {
@@ -1265,7 +1409,11 @@ mod tests {
     /// The linearizations of the two subcircle tests: the longer molecule walks x (a tandem copy
     /// of the r-x unit) or does not (x only on the circle); y is a free minicircle.
     fn subcircle_case(circle_len: u64) -> (std::path::PathBuf, std::path::PathBuf, Value, Value) {
-        let d = dir(&format!("subcircle-{circle_len}"));
+        // a directory per call: two tests build the 40 bp case at once and must not share (and
+        // remove) one directory
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = dir(&format!("subcircle-{circle_len}-{n}"));
         let g = gfa(&d, &[("a", 3000, 130.0), ("r", 60, 130.0), ("x", 40, 130.0), ("y", 100, 125.0)]);
         let lin = |main: &str, len: u64| json!({"components": [
             {"best": {"molecules": [{"path": main, "circular": true, "length": len},

@@ -2153,6 +2153,10 @@ pub(crate) fn spell(g: &Graph, walk: &[Oriented], circular: bool) -> Result<Vec<
 
 #[derive(Clone, Serialize)]
 pub struct Linearization {
+    /// Its record in molecules.fasta (`linear`, or `linear.N` by length) for the molecules
+    /// linearize delivers (`name_molecule_entries`); none for candidates and partial paths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub path: String,
     pub circular: bool,
     pub length: usize,
@@ -2741,6 +2745,36 @@ pub struct LinearizeReport {
 
 /// FASTA records `{prefix}` (one record) or `{prefix}.N`, each with its topology, length and
 /// path, and `tag` appended to the header.
+/// The FASTA record name of `chosen[i]` as `fasta_records` writes `molecules.fasta`.
+fn record_name(i: usize, n: usize) -> String {
+    if n == 1 { "linear".to_string() } else { format!("linear.{}", i + 1) }
+}
+
+/// Each molecule entry of the report (components' best covers, longest first, and the top-level
+/// `best`) gets `name`: its record in molecules.fasta, which is in `chosen` order (by length), not
+/// the components' order. Steps after linearization (a gap rebuilt, runs polished) find an entry
+/// by it, never by position (a component's short molecule otherwise takes another's length).
+fn name_molecule_entries(out: &mut LinearizeReport, chosen: &[(Vec<Oriented>, Linearization)]) {
+    let key = |l: &Linearization| (l.path.clone(), l.length, l.circular);
+    let mut free: Vec<Option<(String, usize, bool)>> = chosen.iter().map(|(_, l)| Some(key(l))).collect();
+    let n = chosen.len();
+    for c in &mut out.components {
+        for m in c.best.iter_mut().flat_map(|b| b.molecules.iter_mut()) {
+            let k = key(m);
+            if let Some(i) = free.iter().position(|f| f.as_ref() == Some(&k)) {
+                m.name = Some(record_name(i, n));
+                free[i] = None;
+            }
+        }
+    }
+    // the top-level best is a copy of chosen[0]
+    if n > 0 {
+        if let Some(best) = out.best.as_mut() {
+            best.name = Some(record_name(0, n));
+        }
+    }
+}
+
 fn fasta_records(
     g: &Graph,
     records: &[(Vec<Oriented>, Linearization)],
@@ -3156,6 +3190,7 @@ fn run_inner(
         let walk = candidate_walk(&br, f);
         let fractions: Vec<f64> = f.bridges.iter().map(|&i| frac[i]).collect();
         let lin = Linearization {
+            name: None,
             path: label(&walk),
             circular: f.circular,
             length: spelled_length(&g, &walk, f.circular, &indexed_overlaps)?,
@@ -3793,6 +3828,7 @@ fn run_inner(
     for (a, model) in lone {
         let walk = vec![(a, true)];
         let lin = Linearization {
+            name: None,
             path: label(&walk),
             circular: false,
             length: spell(&g, &walk, false)?.len(),
@@ -3957,6 +3993,8 @@ fn run_inner(
         repeats_not_placed,
     };
     fs::create_dir_all(out_json.parent().unwrap_or(Path::new(".")))?;
+    let mut out = out;
+    name_molecule_entries(&mut out, &chosen);
     fs::write(out_json, serde_json::to_string_pretty(&out)?)?;
     Ok(out)
 }
@@ -4464,6 +4502,7 @@ mod tests {
     #[test]
     fn circles_rank_before_likelier_linear_covers() {
         let mol = |circular, score| Linearization {
+            name: None,
             path: String::new(),
             circular,
             length: 1,
@@ -5840,6 +5879,13 @@ mod tests {
         assert!(c.read_join_cover && c.partial.is_none());
         assert_eq!((report.molecules, report.unsolved_components), (1, 0));
         assert!(report.best.as_ref().unwrap().circular);
+        // review C24: the returned report names its molecules as the JSON and the FASTA do
+        assert_eq!(report.best.as_ref().unwrap().name.as_deref(), Some("linear"));
+        assert_eq!(c.best.as_ref().unwrap().molecules[0].name.as_deref(), Some("linear"));
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("l.json")).unwrap()).unwrap();
+        assert_eq!(json["best"]["name"], "linear");
+        assert_eq!(json["components"][0]["best"]["molecules"][0]["name"], "linear");
+        assert!(std::fs::read_to_string(dir.join("m.fa")).unwrap().starts_with(">linear "));
         // the same paths of 24 bp are stubs: partial, the component unsolved
         std::fs::write(dir.join("g.gfa"),
             "H\tVN:Z:1.0\nS\tA\tACGTACGT\nS\tB\tGCTAGCTA\nS\tC\tTGCATGCA\nL\tA\t+\tB\t+\t0M\nL\tB\t+\tC\t+\t0M\nL\tC\t+\tA\t+\t0M\n").unwrap();

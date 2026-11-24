@@ -665,7 +665,21 @@ pub fn run(
                 Some(comps) => {
                     let mut offset = 0;
                     let mut next_alternative_hap = 1;
+                    // a best molecule's number is its record's in molecules.fasta (`linear`,
+                    // `linear.N`), as chromosomes.json and the labels number it (review C37);
+                    // an entry without a name (older reports) keeps the components' order
+                    let n_best: usize = comps.iter()
+                        .map(|c| c["best"]["molecules"].as_array().map_or(0, Vec::len)).sum();
+                    // numbers no record of molecules.fasta carries (n_best + 1 on): a molecule of
+                    // an alternative cover whose number another molecule of that cover already
+                    // took gets the next of them, so no two paths share a name (review C41)
+                    let mut next_extra = n_best;
                     for c in comps.iter().filter(|c| c["best"].is_object()) {
+                        let numbers: Vec<usize> = c["best"]["molecules"].as_array().into_iter().flatten().enumerate()
+                            .map(|(j, m)| m["name"].as_str()
+                                .and_then(|x| crate::chromosomes::record_number(x, n_best))
+                                .map_or(offset + j, |x| x - 1))
+                            .collect();
                         let mut covers = vec![&c["best"]];
                         let key=|v:&Value| {
                             let mut paths:Vec<_>=v["molecules"].as_array().into_iter().flatten()
@@ -692,13 +706,25 @@ pub fn run(
                         }
                         for (hap, cover) in covers.iter().enumerate() {
                             let assigned_hap=if hap==0 {0} else {let h=next_alternative_hap;next_alternative_hap+=1;h};
+                            let mut used = BTreeSet::new();
                             for (j, m) in cover["molecules"]
                                 .as_array()
                                 .into_iter()
                                 .flatten()
                                 .enumerate()
                             {
-                                chosen.push((assigned_hap, offset + j, m, hap>0 || c["decisive"]!=Value::Bool(true)));
+                                // an alternative cover's j-th molecule stands for the best's j-th,
+                                // unless that number is taken in this cover
+                                let mut number = numbers.get(j).copied().unwrap_or(offset + j);
+                                if !used.insert(number) {
+                                    while used.contains(&next_extra) {
+                                        next_extra += 1;
+                                    }
+                                    number = next_extra;
+                                    next_extra += 1;
+                                    used.insert(number);
+                                }
+                                chosen.push((assigned_hap, number, m, hap>0 || c["decisive"]!=Value::Bool(true)));
                             }
                         }
                         offset += c["best"]["molecules"].as_array().map_or(0, Vec::len);
@@ -1031,6 +1057,40 @@ mod tests {
         assert!(valid_pansn_field("NIP_hifi.v1-2"));
         assert!(!valid_pansn_field("a#b"));
         assert!(!valid_pansn_field(""));
+    }
+    /// Review C41: A's best molecules are records 1 and 3, B's record 2; A's witness cover of
+    /// three molecules [a+, d+, c+] numbered by position was mt.1, mt.3 and mt.3 again (two
+    /// paths s#2#mt.3). Its third molecule now takes a number no record carries (mt.4).
+    #[test]
+    fn a_cover_with_more_molecules_than_its_best_names_every_path_once() {
+        let dir = std::env::temp_dir().join(format!("ovasm-unify-unique-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut gfa = String::new();
+        for (k, name) in ["a", "b", "c", "d"].iter().enumerate() {
+            gfa.push_str(&format!("S\t{name}\t{}\n", String::from_utf8(seq(300 + 10 * k, 20 + k as u64)).unwrap()));
+            gfa.push_str(&format!("L\t{name}\t+\t{name}\t+\t0M\n"));
+        }
+        fs::write(dir.join("g.gfa"), gfa).unwrap();
+        let mol = |path: &str, name: Option<&str>| {
+            let mut m = serde_json::json!({"path": path, "circular": true});
+            if let Some(n) = name { m["name"] = serde_json::json!(n); }
+            m
+        };
+        let lin = serde_json::json!({"components": [
+            {"decisive": true, "best": {"molecules": [mol("a+", Some("linear.1")), mol("c+", Some("linear.3"))], "score": 0.0},
+             "witness_configurations": [{"molecules": [mol("a+", None), mol("d+", None), mol("c+", None)], "score": 0.0}]},
+            {"decisive": true, "best": {"molecules": [mol("b+", Some("linear.2"))], "score": 0.0}}]});
+        fs::write(dir.join("lin.json"), lin.to_string()).unwrap();
+        let report = run(&dir.join("g.gfa"), None, Some(&dir.join("lin.json")),
+            &UnifyParams { sample: "s", backend: "ovasm", organelle: "plastid", molecule: "pt", max_alternatives: 0 },
+            &dir.join("out.gfa"), &dir.join("out.json")).unwrap();
+        let mut names = report.paths.clone();
+        names.sort();
+        let n = names.len();
+        names.dedup();
+        assert_eq!(names.len(), n, "{:?}", report.paths);
+        assert_eq!(report.paths, vec!["s#1#pt.1", "s#1#pt.3", "s#2#pt.1", "s#2#pt.3", "s#2#pt.4", "s#1#pt.2"]);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn read_path_family_survives_generic_alternative_cap_and_stays_unresolved() {

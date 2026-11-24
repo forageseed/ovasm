@@ -70,6 +70,21 @@ pub struct MoleculeReport {
     pub runs_shortened: usize,
     pub bases_added: usize,
     pub bases_removed: usize,
+    /// (shallow polish) every run it changed or where the median and the model differ: where in
+    /// the molecule before the polish, the base, its length before, the model's and the median's,
+    /// and the calls as (length, reads)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shallow_runs: Vec<ShallowRun>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ShallowRun {
+    pub at: usize,
+    pub base: char,
+    pub before: u32,
+    pub model: u32,
+    pub median: u32,
+    pub calls: Vec<(u32, u32)>,
 }
 
 #[derive(Default, Serialize)]
@@ -82,6 +97,9 @@ pub struct PolishReport {
     /// runs whose length the likelihood set apart from the most frequent call
     pub runs_moved_from_mode: usize,
     pub em_rounds: usize,
+    /// (shallow polish) runs kept at their length because the error model and the lower median
+    /// of their calls chose different lengths
+    pub runs_held_model_and_median_apart: usize,
     /// P(call = L | true length L), A/T runs, lengths 1 to 12 (the learned model)
     pub at_exact_call_rate: Vec<f64>,
     pub molecules: Vec<MoleculeReport>,
@@ -164,6 +182,19 @@ fn read_molecules(path: &Path) -> Result<Vec<Molecule>> {
         push(h0, s0, &mut out)?;
     }
     Ok(out)
+}
+
+/// The lower median of a run's calls: the shortest length with at least half of them at or below it.
+fn lower_median(seen: &[u32; MAX_RUN + 1]) -> Option<u32> {
+    let total: u32 = seen.iter().sum();
+    let mut below = 0;
+    for (l, &v) in seen.iter().enumerate() {
+        below += v;
+        if total > 0 && 2 * below >= total {
+            return Some(l as u32);
+        }
+    }
+    None
 }
 
 /// The run length a position takes: the most frequent call when read `min_obs` times or more.
@@ -364,6 +395,31 @@ fn em_lengths(runs: &[(usize, &[u32; MAX_RUN + 1])], start: &[u32]) -> (Vec<u32>
 /// Polish the homopolymer runs of the molecules in `fasta` with the uncorrected `reads`; write
 /// them to `out` (same headers, `length=` updated) and return the report.
 pub fn polish(fasta: &Path, reads: &[PathBuf], out: &Path, min_obs: u32) -> Result<PolishReport> {
+    polish_with(fasta, reads, out, min_obs, Some(MAX_DEPTH))
+}
+
+/// `polish` with every read seen when `max_depth` is None. A budget stops at the reads that come
+/// first in the files, placed or not, so the runs judged depend on their order; the HiFi shallow
+/// polish (a few reads per run) reads them all.
+pub fn polish_with(fasta: &Path, reads: &[PathBuf], out: &Path, min_obs: u32, max_depth: Option<f64>) -> Result<PolishReport> {
+    polish_inner(fasta, reads, out, min_obs, max_depth, false)
+}
+
+/// The polish of molecules assembled from a few uncorrected HiFi reads (`run`'s shallow polish):
+/// every read is seen, and a judged run changes only where the error model and the lower median
+/// of its calls choose the same length; where they differ it keeps its length. At 3 to 5 calls a
+/// run either may follow one or two stray calls. Gibbula magus (PMAT2 panel, v3 draw, 8 reads at
+/// ~4x): the model set T x9 called 9, 9, 10, 10 to 10, C x6 called 5, 6, 7, 7 to 7 and G x6
+/// called 6, 6, 7, 7 to 7 (the medians 9, 6, 6), all three wrong by the 33x prefix reads, and
+/// both set T x6 called 5, 5, 5, 6 to 5, right. The median alone lost Sterechinus' A x8 called
+/// 7, 7, 8, 8, 8 (prefix reads; the model's 7 is what the v3 draw's reads call, 7 x4 and 8 x1),
+/// which this rule keeps at 8; Limnoperna's G x13 called 13, 13, 14, 14, 15 goes to 14 by both,
+/// and Sterechinus' five runs of the v3 draw stay as both set them.
+pub fn polish_shallow(fasta: &Path, reads: &[PathBuf], out: &Path, min_obs: u32) -> Result<PolishReport> {
+    polish_inner(fasta, reads, out, min_obs, None, true)
+}
+
+fn polish_inner(fasta: &Path, reads: &[PathBuf], out: &Path, min_obs: u32, max_depth: Option<f64>, median: bool) -> Result<PolishReport> {
     let t0 = Instant::now();
     let mut mols = read_molecules(fasta)?;
     if mols.is_empty() {
@@ -391,7 +447,7 @@ pub fn polish(fasta: &Path, reads: &[PathBuf], out: &Path, min_obs: u32) -> Resu
         .iter()
         .map(|m| m.circular && m.bases.len() > 1 && m.bases.first() == m.bases.last())
         .collect();
-    let budget = (MAX_DEPTH * total_len as f64) as u64;
+    let budget = max_depth.map_or(u64::MAX, |d| (d * total_len as f64) as u64);
     let mut rep = PolishReport { min_observations: min_obs, ..Default::default() };
     let (rx, reader) = read_batches(reads);
     let mut stopped = false;
@@ -538,6 +594,7 @@ pub fn polish(fasta: &Path, reads: &[PathBuf], out: &Path, min_obs: u32) -> Resu
         call.insert(k, l);
     }
     let mut w = BufWriter::new(File::create(out)?);
+    let mut apart = 0usize;
     for (mi, m) in mols.iter().enumerate() {
         let mut r = MoleculeReport {
             name: m.name.clone(),
@@ -546,11 +603,30 @@ pub fn polish(fasta: &Path, reads: &[PathBuf], out: &Path, min_obs: u32) -> Resu
             ..Default::default()
         };
         let mut seq = Vec::with_capacity(r.length_before + 64);
+        let mut at = 0usize;
         for (i, (&b, &cur)) in m.bases.iter().zip(&m.runs).enumerate() {
             let mut len = cur;
             if b != b'N' {
                 if let Some(&l) = call.get(&(mi, i)) {
                     r.runs_judged += 1;
+                    let model = l;
+                    let l = match lower_median(&m.seen[i]).filter(|_| median) {
+                        Some(x) => {
+                            apart += usize::from(x != model);
+                            if x != cur || model != cur {
+                                r.shallow_runs.push(ShallowRun {
+                                    at,
+                                    base: b as char,
+                                    before: cur,
+                                    model,
+                                    median: x,
+                                    calls: m.seen[i].iter().enumerate().filter(|(_, &v)| v > 0).map(|(k, &v)| (k as u32, v)).collect(),
+                                });
+                            }
+                            if x == model { x } else { cur }
+                        }
+                        None => l,
+                    };
                     if l > cur {
                         r.runs_lengthened += 1;
                         r.bases_added += (l - cur) as usize;
@@ -562,6 +638,7 @@ pub fn polish(fasta: &Path, reads: &[PathBuf], out: &Path, min_obs: u32) -> Resu
                 }
             }
             seq.extend(std::iter::repeat(b).take(len as usize));
+            at += cur as usize;
         }
         r.length_after = seq.len();
         let header = header_with_length(&m.header, seq.len());
@@ -571,6 +648,7 @@ pub fn polish(fasta: &Path, reads: &[PathBuf], out: &Path, min_obs: u32) -> Resu
         rep.molecules.push(r);
     }
     w.flush()?;
+    rep.runs_held_model_and_median_apart = apart;
     rep.elapsed_seconds = t0.elapsed().as_secs_f64();
     Ok(rep)
 }
@@ -586,6 +664,148 @@ fn header_with_length(h: &str, len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unbudgeted, the same reads in either order give the same molecule (a budget stops at
+    /// whichever reads come first, placed or not).
+    #[test]
+    fn without_a_budget_the_read_order_does_not_matter() {
+        let mut seed = 77u64;
+        let mut base = |n: usize| -> Vec<u8> { (0..n).map(|_| b"ACGT"[(lcg(&mut seed) * 4.0) as usize % 4]).collect() };
+        let left = base(400);
+        let right = base(400);
+        let truth: Vec<u8> = [left.as_slice(), b"AAAAAAAA", &right].concat();
+        let short: Vec<u8> = [left.as_slice(), b"AAAAAAA", &right].concat();
+        let dir = std::env::temp_dir().join(format!("ovasm-hp-order-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("m.fa"), format!(">m circular=false length={}\n{}\n", short.len(), String::from_utf8(short.clone()).unwrap())).unwrap();
+        // reads: 4 with the truth, 2 one A short, and 30 that place nowhere
+        let mut recs: Vec<String> = Vec::new();
+        for i in 0..4 { recs.push(format!("@t{i}\n{}\n+\n{}\n", String::from_utf8(truth.clone()).unwrap(), "I".repeat(truth.len()))); }
+        for i in 0..2 { recs.push(format!("@s{i}\n{}\n+\n{}\n", String::from_utf8(short.clone()).unwrap(), "I".repeat(short.len()))); }
+        let junk = "C".repeat(800);
+        for i in 0..30 { recs.push(format!("@x{i}\n{junk}\n+\n{}\n", "I".repeat(800))); }
+        fs::write(dir.join("a.fq"), recs.concat()).unwrap();
+        recs.reverse();
+        fs::write(dir.join("b.fq"), recs.concat()).unwrap();
+        polish_with(&dir.join("m.fa"), &[dir.join("a.fq")], &dir.join("oa.fa"), 3, None).unwrap();
+        polish_with(&dir.join("m.fa"), &[dir.join("b.fq")], &dir.join("ob.fa"), 3, None).unwrap();
+        assert_eq!(fs::read(dir.join("oa.fa")).unwrap(), fs::read(dir.join("ob.fa")).unwrap());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Review C24: above `MAX_DEPTH`. 600 reads over an 807 bp molecule (about 600x): the first
+    /// 200x hold its 7 A (180 reads) over 8 (20), the 400 after them 8. Budgeted, the run stops
+    /// within the first 200x and keeps 7; unbudgeted (the shallow HiFi polish) every read counts
+    /// and the run is 8.
+    #[test]
+    fn unbudgeted_polish_reads_past_200x() {
+        let mut seed = 91u64;
+        let mut base = |n: usize| -> Vec<u8> { (0..n).map(|_| b"ACGT"[(lcg(&mut seed) * 4.0) as usize % 4]).collect() };
+        let left = base(400);
+        let right = base(400);
+        let truth: Vec<u8> = [left.as_slice(), b"AAAAAAAA", &right].concat();
+        let short: Vec<u8> = [left.as_slice(), b"AAAAAAA", &right].concat();
+        let dir = std::env::temp_dir().join(format!("ovasm-hp-deep-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("m.fa"), format!(">m circular=false length={}\n{}\n", short.len(), String::from_utf8(short.clone()).unwrap())).unwrap();
+        let rec = |i: usize, s: &[u8]| format!("@r{i}\n{}\n+\n{}\n", String::from_utf8(s.to_vec()).unwrap(), "I".repeat(s.len()));
+        let mut fq = String::new();
+        for i in 0..600 {
+            let s = if i < 200 { if i % 10 == 0 { &truth } else { &short } } else { &truth };
+            fq.push_str(&rec(i, s));
+        }
+        fs::write(dir.join("r.fq"), fq).unwrap();
+        let seq_of = |p: &Path| -> Vec<u8> { fs::read_to_string(p).unwrap().lines().skip(1).collect::<String>().into_bytes() };
+        let capped = polish_with(&dir.join("m.fa"), &[dir.join("r.fq")], &dir.join("capped.fa"), 3, Some(MAX_DEPTH)).unwrap();
+        let all = polish_with(&dir.join("m.fa"), &[dir.join("r.fq")], &dir.join("all.fa"), 3, None).unwrap();
+        assert!(all.read_bases > (MAX_DEPTH * short.len() as f64) as u64, "{}", all.read_bases);
+        assert!(capped.read_bases < all.read_bases);
+        assert_eq!(seq_of(&dir.join("capped.fa")), short);
+        assert_eq!(seq_of(&dir.join("all.fa")), truth);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The shallow polish: a run changes only where the error model and the lower median of its
+    /// calls agree. Gibbula magus (v3 draw): T x9 called 9, 9, 10, 10 (a tie) and C x6 called 5,
+    /// 6, 7, 7 (a split) stay, T x6 called 5, 5, 5, 6 goes to 5; with them G x6 called 6, 6, 6, 7,
+    /// Limnoperna's G x13 called 13, 13, 14, 14, 15 and Sterechinus' A x8 called 7, 7, 8, 8. Every
+    /// run comes out as the rule says from the model and median the report gives; the plain
+    /// polish (most frequent call, then the model) moves the split run.
+    #[test]
+    fn the_shallow_polish_changes_a_run_only_where_model_and_median_agree() {
+        let mut seed = 77u64;
+        let mut base = |n: usize| -> Vec<u8> {
+            // no homopolymer run longer than 2 in the random stretches, none of the four bases
+            let mut v: Vec<u8> = Vec::new();
+            while v.len() < n {
+                let b = b"ACGT"[(lcg(&mut seed) * 4.0) as usize % 4];
+                if v.len() >= 2 && v[v.len() - 1] == b && v[v.len() - 2] == b {
+                    continue;
+                }
+                v.push(b);
+            }
+            v
+        };
+        let flank: Vec<Vec<u8>> = (0..7).map(|_| base(150)).collect();
+        // the molecule's runs and the four reads' calls of each
+        // five reads; a run read four times is missing from the fifth read's calls (0: not spelled)
+        let runs: [(u8, usize, [usize; 5]); 6] = [
+            (b'T', 9, [9, 9, 10, 10, 0]),
+            (b'C', 6, [5, 6, 7, 7, 0]),
+            (b'G', 6, [6, 6, 6, 7, 0]),
+            (b'T', 6, [5, 5, 5, 6, 0]),
+            (b'G', 13, [13, 13, 14, 14, 15]),
+            (b'A', 8, [7, 7, 8, 8, 0]),
+        ];
+        let spell = |lens: [usize; 6]| -> Vec<u8> {
+            let mut v = flank[0].clone();
+            for (k, (b, _, _)) in runs.iter().enumerate() {
+                // a flank base unlike the run on each side
+                let pad = if *b == b'A' { b'C' } else { b'A' };
+                v.push(pad);
+                v.extend(std::iter::repeat(*b).take(lens[k]));
+                v.push(pad);
+                v.extend(&flank[k + 1]);
+            }
+            v
+        };
+        let mol = spell(runs.map(|r| r.1));
+        let dir = std::env::temp_dir().join(format!("ovasm-hp-shallow-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("m.fa"), format!(">m circular=false length={}\n{}\n", mol.len(), String::from_utf8(mol.clone()).unwrap())).unwrap();
+        let mut fq = String::new();
+        for r in 0..5 {
+            // the fifth read covers only the G x13 run (from the flank before it)
+            let s = if r < 4 { spell(runs.map(|x| x.2[r])) } else {
+                let full = spell(runs.map(|x| if x.2[4] > 0 { x.2[4] } else { x.1 }));
+                let at = (150 + 2) * 4 + runs[..4].iter().map(|x| x.1).sum::<usize>() + 150;
+                full[at - 100..at + 2 + 15 + 100].to_vec()
+            };
+            fq.push_str(&format!("@r{r}\n{}\n+\n{}\n", String::from_utf8(s.clone()).unwrap(), "I".repeat(s.len())));
+        }
+        fs::write(dir.join("r.fq"), fq).unwrap();
+        let seq_of = |p: &Path| -> Vec<u8> { fs::read_to_string(p).unwrap().lines().skip(1).collect::<String>().into_bytes() };
+        let rep = polish_shallow(&dir.join("m.fa"), &[dir.join("r.fq")], &dir.join("s.fa"), 3).unwrap();
+        let report = serde_json::to_string(&rep).unwrap();
+        let shallow = &rep.molecules[0].shallow_runs;
+        let want = runs.map(|(b, before, _)| {
+            shallow.iter().find(|r| r.base == b as char && r.before == before as u32)
+                .map_or(before, |r| if r.model == r.median { r.median as usize } else { before })
+        });
+        assert_eq!((want[0], want[1], want[3]), (9, 6, 5), "{report}");
+        assert_eq!(seq_of(&dir.join("s.fa")), spell(want), "{report}");
+        // every listed run: its median is the lower median of its calls
+        for r in shallow {
+            let n: u32 = r.calls.iter().map(|c| c.1).sum();
+            let mut below = 0;
+            let m = r.calls.iter().find(|c| { below += c.1; 2 * below >= n }).unwrap().0;
+            assert_eq!(r.median, m, "{report}");
+        }
+        // the plain polish (most frequent call, then the model) moves the split run
+        polish_with(&dir.join("m.fa"), &[dir.join("r.fq")], &dir.join("p.fa"), 3, None).unwrap();
+        assert_ne!(seq_of(&dir.join("p.fa")), spell(want));
+        fs::remove_dir_all(&dir).ok();
+    }
 
     fn lcg(seed: &mut u64) -> f64 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
