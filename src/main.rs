@@ -25,6 +25,7 @@ mod label;
 mod linearize;
 mod low_copy;
 mod longread;
+mod master;
 mod methylation;
 mod pan;
 mod pan_external;
@@ -229,7 +230,7 @@ fn polish(args: PolishArgs) -> Result<()> {
         rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;
     }
     let r = if args.shallow {
-        hp_polish::polish_shallow(&args.molecules, &args.reads, &args.out, args.min_observations)?
+        hp_polish::polish_shallow(&args.molecules, &args.reads, &args.out, args.min_observations, None)?.0
     } else {
         hp_polish::polish(&args.molecules, &args.reads, &args.out, args.min_observations)?
     };
@@ -2099,6 +2100,11 @@ struct LinearizeArgs {
     /// an explicit limit; omitted cover sizes remain reported and preclude decisive output.
     #[arg(long, default_value_t = 0)]
     max_molecules: usize,
+    /// Plant mitochondrion output rule: report a component's master circle (one circle through
+    /// every anchor, each junction read-spanned) and write the sub-circles of its best
+    /// multi-circle cover that pass the isoform rule to `<out-fasta stem>.isoforms.fasta`.
+    #[arg(long)]
+    master_circle: bool,
 }
 
 fn linearize(args: LinearizeArgs) -> Result<()> {
@@ -2112,6 +2118,7 @@ fn linearize(args: LinearizeArgs) -> Result<()> {
             max_alternatives: args.max_alternatives,
             optional_below: args.optional_below,
             max_molecules: args.max_molecules,
+            master_circle: args.master_circle,
         },
         &args.out_fasta,
         args.out_partial_fasta.as_deref(),

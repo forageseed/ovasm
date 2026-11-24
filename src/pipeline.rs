@@ -532,8 +532,10 @@ fn sr_ladder_with_evidence_floor(a: &mut impl Attempts, floor: Option<u64>, clos
     })
 }
 
-/// Files of one attempt, all in the organelle's output directory.
-const ATTEMPT_FILES: [&str; 10] = [
+/// Files of one attempt, all in the organelle's output directory. They are stashed, restored and
+/// swapped as one set, the absence of a file included, so `molecules.isoforms.fasta` always belongs
+/// to the same graph as `molecules.fasta` (`master::finish` appends it).
+const ATTEMPT_FILES: [&str; 11] = [
     "assembly.gfa",
     "assembly.backbone.gfa",
     "assembly.json",
@@ -542,6 +544,7 @@ const ATTEMPT_FILES: [&str; 10] = [
     "evidence.json",
     "linearization.json",
     "molecules.fasta",
+    "molecules.isoforms.fasta",
     "molecules.configurations.fasta",
     "molecules.partial.fasta",
 ];
@@ -656,6 +659,16 @@ struct GraphAttempts<'a> {
     /// `assemble graph --depth-reference` (`RunConfig::depth_reference`).
     depth_reference: Option<&'a Path>,
     experimental_deep_bubble_fraction: Option<f64>,
+    /// `solve linearize --master-circle` (`master_circle_rule`).
+    master_circle: bool,
+}
+
+/// The plant mitochondrion output rule (`master` module, `linearize::promote_master_circle`):
+/// land-plant HiFi mitochondria only; animals, fungi, plastids and other read types as before.
+fn master_circle_rule(cfg: &RunConfig, organelle: &str) -> bool {
+    cfg.read_type == ReadType::Hifi
+        && organelle == "mitochondrion"
+        && cfg.seed_lineage == crate::seeddb::Lineage::Landplants
 }
 
 /// The median length of the first reads of `reads` (up to 100,000 of the first file).
@@ -846,13 +859,16 @@ impl Attempts for GraphAttempts<'_> {
         log("evaluating read support and repeat pairings");
         evidence_argv(&graph, self.reads, &d.join("evidence.json"), self.read_type).run()?;
         log("generating representative sequences and retaining configuration uncertainty");
-        Argv::new("solve linearize")
+        let mut linearize = Argv::new("solve linearize")
             .opt("--gfa", &graph)
             .opt("--evidence", d.join("evidence.json"))
             .opt("--out-fasta", &fasta)
             .opt("--out-json", d.join("linearization.json"))
-            .opt("--min-reads", "2")
-            .run()?;
+            .opt("--min-reads", "2");
+        if self.master_circle {
+            linearize = linearize.arg("--master-circle");
+        }
+        linearize.run()?;
         let linearization = read_json(&d.join("linearization.json"))?;
         let molecules = molecules_of(&linearization);
         let o = Outcome {
@@ -2706,6 +2722,7 @@ fn try_local_k_stepdown_close(
             nuclear_share: None,
             depth_reference: None,
             experimental_deep_bubble_fraction: None,
+            master_circle: false,
         };
         let Ok(o) = ga.attempt(Some(k_try)) else {
             continue;
@@ -2923,6 +2940,7 @@ fn rescue_autonomous_closed_circles(
         nuclear_share: None,
         depth_reference: None,
         experimental_deep_bubble_fraction: None,
+        master_circle: false,
     };
     let sub_ladder = k_ladder(&mut sub_attempts, true, None)?;
     let mol_path = asm_dir.join("molecules.fasta");
@@ -3287,13 +3305,16 @@ fn prune_contaminant_mt_components(
         }
     }
     evidence_argv(&graph_path, reads_used, &dir.join("evidence.json"), cfg.read_type).run()?;
-    Argv::new("solve linearize")
+    let mut linearize = Argv::new("solve linearize")
         .opt("--gfa", &graph_path)
         .opt("--evidence", dir.join("evidence.json"))
         .opt("--out-fasta", &mol_fasta)
         .opt("--out-json", dir.join("linearization.json"))
-        .opt("--min-reads", "2")
-        .run()?;
+        .opt("--min-reads", "2");
+    if master_circle_rule(cfg, "mitochondrion") {
+        linearize = linearize.arg("--master-circle");
+    }
+    linearize.run()?;
 
     let linearization = read_json(&dir.join("linearization.json"))?;
     let molecules = molecules_of(&linearization);
@@ -4064,6 +4085,7 @@ fn assemble_organelle(
             .or_else(|| cfg.seeds.get(organelle).and_then(|v| v.first()))
             .map(PathBuf::as_path),
         experimental_deep_bubble_fraction,
+        master_circle: master_circle_rule(cfg, organelle),
     };
     let mut ladder = match cfg.read_type {
         ReadType::Hifi => k_ladder(&mut attempts, true, start)?,
@@ -4454,7 +4476,20 @@ fn assemble_organelle(
         let unpolished = dir.join("molecules.unpolished.fasta");
         log(&format!("polishing the homopolymer runs of the {organelle} molecules with the recruited reads (assembled uncorrected at low depth)"));
         fs::rename(&molecules_fa, &unpolished)?;
-        let rep = crate::hp_polish::polish_shallow(&unpolished, &reads_used, &molecules_fa, SHALLOW_POLISH_MIN_OBS)?;
+        let (rep, model) = crate::hp_polish::polish_shallow(&unpolished, &reads_used, &molecules_fa, SHALLOW_POLISH_MIN_OBS, None)?;
+        // master-circle isoforms (`master::finish` appends them to the molecules later): the same
+        // reads, the molecules' error model and the same median rule, so a run they share with the
+        // molecules gets the same length
+        let iso_fa = crate::linearize::isoform_fasta_path(&molecules_fa);
+        let iso_rep = if iso_fa.exists() {
+            let iso_unpolished = dir.join("molecules.isoforms.unpolished.fasta");
+            fs::rename(&iso_fa, &iso_unpolished)?;
+            let (r, _) = crate::hp_polish::polish_shallow(&iso_unpolished, &reads_used, &iso_fa, SHALLOW_POLISH_MIN_OBS, Some(&model))?;
+            files.insert("unpolished_isoforms".into(), path_str(&iso_unpolished));
+            Some(r)
+        } else {
+            None
+        };
         let (added, removed) = rep.molecules.iter().fold((0, 0), |a, m| (a.0 + m.bases_added, a.1 + m.bases_removed));
         log(&format!(
             "{} runs judged from {} reads; {} bases added, {} removed; {} held, the model and the median apart",
@@ -4465,7 +4500,11 @@ fn assemble_organelle(
             rep.runs_held_model_and_median_apart
         ));
         files.insert("unpolished_molecules".into(), path_str(&unpolished));
-        Some(serde_json::to_value(&rep)?)
+        let mut v = serde_json::to_value(&rep)?;
+        if let Some(r) = iso_rep {
+            v["isoforms"] = serde_json::to_value(&r)?;
+        }
+        Some(v)
     } else {
         None
     };
@@ -4564,6 +4603,15 @@ fn assemble_organelle(
         let panel = Panel::embedded(6, &[])?;
         Some(json!(crate::plastid_layout::rewrite_fasta(&fasta, &panel)?))
     } else {
+        None
+    };
+    // plant mitochondrion: the master circle from its anchor gene, isoforms appended (`master`);
+    // like the plastid layout, before methylation projects coordinates onto molecules.fasta
+    let master_circle_summary = if master_circle_rule(cfg, organelle) {
+        let panel = Panel::embedded(6, &[])?;
+        Some(crate::master::finish(dir, &panel)?)
+    } else {
+        fs::remove_file(crate::linearize::isoform_fasta_path(&fasta)).ok();
         None
     };
     let meth_bams: Vec<PathBuf> = if !cfg.methylation_bam.is_empty() {
@@ -4740,6 +4788,9 @@ fn assemble_organelle(
     }
     if let Some(t) = tile_polish {
         report["tile_polish"] = t;
+    }
+    if let Some(mc) = master_circle_summary {
+        report["master_circle"] = mc;
     }
     if let Some(h) = homopolymer_polish {
         report["homopolymer_polish"] = h;
@@ -5660,11 +5711,42 @@ mod tests {
     }
 
     #[test]
+    fn retry_restore_keeps_the_isoforms_of_the_chosen_molecules() {
+        let dir = tmpdir("isoform-restore");
+        let reads = Vec::new();
+        let mut attempts = GraphAttempts {reads: &reads, read_context: None, dir: &dir,
+            read_type: ReadType::Hifi, filter: None, nuclear_share: None, depth_reference: None,
+            experimental_deep_bubble_fraction: None, master_circle: true};
+        let mol = dir.join("molecules.fasta");
+        let iso = crate::linearize::isoform_fasta_path(&mol);
+        assert!(ATTEMPT_FILES.contains(&iso.file_name().unwrap().to_str().unwrap()));
+        // the best attempt had isoforms; a later, rejected attempt wrote other ones
+        fs::write(&mol, "best molecules").unwrap();
+        fs::write(&iso, "best isoforms").unwrap();
+        attempts.stash().unwrap();
+        assert!(!mol.exists() && !iso.exists());
+        fs::write(&mol, "rejected molecules").unwrap();
+        fs::write(&iso, "rejected isoforms").unwrap();
+        attempts.restore().unwrap();
+        assert_eq!(fs::read_to_string(&mol).unwrap(), "best molecules");
+        assert_eq!(fs::read_to_string(&iso).unwrap(), "best isoforms");
+        // the best attempt had none: the rejected attempt's isoforms must not stay
+        fs::remove_file(&iso).unwrap();
+        attempts.stash().unwrap();
+        fs::write(&mol, "rejected molecules").unwrap();
+        fs::write(&iso, "rejected isoforms").unwrap();
+        attempts.restore().unwrap();
+        assert_eq!(fs::read_to_string(&mol).unwrap(), "best molecules");
+        assert!(!iso.exists());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn retry_restore_keeps_only_the_chosen_configuration_family() {
         let dir=tmpdir("configuration-family-restore");
         let reads=Vec::new();
         let mut attempts=GraphAttempts {reads:&reads,read_context:None,dir:&dir,
-            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None};
+            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,master_circle:false};
         // Restoring a retry must restore its family, including the absence of one.
         let family=dir.join("molecules.configurations.fasta");
         fs::write(&family,"best family").unwrap();
