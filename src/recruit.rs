@@ -3710,7 +3710,7 @@ pub(crate) fn run_with_options_and_gate(
                     &cfg.inputs, &bait, &cfg.params,
                     &Writes {
                         out_dir: &cfg.out_dir, numt_path: &numt_path, used: &used,
-                        keep: None, mates: None, pt_guarded_targets: 0, pt_targets_mask,
+                        keep: None, mates: None, pt_targets_mask,
                         anchors: None,
                     },
                     None, None, false, None, None, restored_tandem.as_ref(),
