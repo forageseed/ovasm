@@ -1128,7 +1128,8 @@ impl DepthGate {
         min_supported: usize,
     ) -> bool {
         let mut depths: Vec<u32> = sampled(seq, self.params.k, self.threshold)
-            .filter_map(|km| self.sketch.counts.get(&km).copied().filter(|&d| d >= 2))
+            .map(|km| self.sketch.count(km))
+            .filter(|&d| d >= 2)
             .collect();
         Self::depths_in_band(&mut depths, lo, hi, min_supported)
     }
@@ -1157,7 +1158,7 @@ impl DepthGate {
         let mut all_d: Vec<u32> = Vec::new();
         let mut pt_seq: Vec<u32> = Vec::new();
         for km in sampled(seq, self.params.k, self.threshold) {
-            let d = self.sketch.counts.get(&km).copied().unwrap_or(0);
+            let d = self.sketch.count(km);
             if d >= 2 {
                 all_d.push(d);
                 if is_pt(km) {
