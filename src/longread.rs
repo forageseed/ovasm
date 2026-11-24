@@ -1501,6 +1501,7 @@ fn split_partial(
     round: usize,
 ) -> Result<BTreeMap<String, (PathBuf, u64, u64)>> {
     let mut bait = BaitSet::new(k);
+    bait.high_error = high_error;
     for (name, paths) in seeds {
         let t = bait.target(name)?;
         for p in paths {
@@ -1751,6 +1752,7 @@ fn correct(
     short: Option<&Path>,
     chemistry: crate::r10_correct::OntChemistry,
     ks: &[usize],
+    high_error: bool,
     peak_fraction: Option<f64>,
     local_depth: bool,
     fasta: &Path,
@@ -1781,6 +1783,9 @@ fn correct(
         if local_depth && !ks.is_empty() {
             argv = argv.arg("--local-depth");
         }
+    }
+    if high_error {
+        argv = argv.arg("--high-error");
     }
     argv.run()?;
     let report = read_json(&json)?;
@@ -1913,7 +1918,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
             let organelle = organelles[0];
             log(&format!("correcting the supplied {organelle} long reads"));
             let fasta = o.out.join(format!("correct/{organelle}.fasta"));
-            let mut c = correct(long, None, self_chemistry, correct_ks, None, true, &fasta, o.salt)?;
+            let mut c = correct(long, None, self_chemistry, correct_ks, high_error.is_some(), None, true, &fasta, o.salt)?;
             c["purpose"] = "assembly".into();
             reads.insert(
                 organelle,
@@ -1965,7 +1970,8 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                         .opt("--min-hit-frac", HIGH_ERROR_MIN_HIT_FRAC.to_string())
                         .opt("--numt-min-block", HIGH_ERROR_PARTIAL_MIN_BLOCK.to_string())
                         .opt("--min-distinct", "0.30")
-                        .opt("--extend-peak-fraction", high_error_seed_peak_fraction(round).to_string());
+                        .opt("--extend-peak-fraction", high_error_seed_peak_fraction(round).to_string())
+                        .arg("--high-error");
                 }
                 let effective_max_meth = o.max_read_methylation.or_else(|| {
                     if !o.methylation {
@@ -2134,7 +2140,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     let fasta = o.out.join(format!("correct/round{round}/{organelle}.bait.fasta"));
                     let result = (|| -> Result<(Value, Option<PathBuf>)> {
                         let bait_peak_fraction = high_error.is_some().then_some(HIGH_ERROR_BAIT_PEAK_FRACTION);
-                        let mut c = correct(&inputs, None, self_chemistry, correct_ks, bait_peak_fraction, round == 1, &fasta, o.salt)?;
+                        let mut c = correct(&inputs, None, self_chemistry, correct_ks, high_error.is_some(), bait_peak_fraction, round == 1, &fasta, o.salt)?;
                         c["purpose"] = "bait".into();
                         c["partial_reads"] = partial.get(organelle).map(|x| x.1).into();
                         let masked = fasta.with_extension("masked.fasta");
@@ -2167,7 +2173,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     ));
                     let fasta = o.out.join(format!("correct/{organelle}.fasta"));
                     let result = (|| -> Result<(Value, Option<PathBuf>)> {
-                        let mut c = correct(&r.raw, None, self_chemistry, correct_ks, None, true, &fasta, o.salt)?;
+                        let mut c = correct(&r.raw, None, self_chemistry, correct_ks, high_error.is_some(), None, true, &fasta, o.salt)?;
                         c["purpose"] = "assembly".into();
                         let masked = fasta.with_extension("masked.fasta");
                         let (masked_bases, any_kept) = if high_error.is_some() {
@@ -2207,7 +2213,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                 }
                 log(&format!("self-correcting the {organelle} long reads to assemble"));
                 let fasta = o.out.join(format!("correct/{organelle}.fasta"));
-                match correct(&r.raw, None, self_chemistry, correct_ks, None, true, &fasta, o.salt) {
+                match correct(&r.raw, None, self_chemistry, correct_ks, high_error.is_some(), None, true, &fasta, o.salt) {
                     Ok(mut c) => { c["purpose"] = "assembly".into(); r.corrected = fasta; r.corrections.push(c); }
                     Err(e) => { *entry = Err(e.context("self correction for assembly")); }
                 }
@@ -2277,6 +2283,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                         Some(&dir.join(format!("{organelle}.fastq"))),
                         crate::r10_correct::OntChemistry::Legacy,
                         &[],
+                        false,
                         None,
                         false,
                         &fasta,
@@ -2349,6 +2356,7 @@ fn choose_assemble_k(
     dir: &Path,
     depth_reference: Option<&Path>,
     is_r10: bool,
+    high_error: bool,
 ) -> Result<usize> {
     let length = |k: usize| -> Result<f64> {
         let (gfa, json) = (
@@ -2365,6 +2373,9 @@ fn choose_assemble_k(
         // nodes), the minimum count falls to 3 and both graphs fill with noise
         if let Some(reference) = depth_reference {
             probe = probe.opt("--depth-reference", reference);
+        }
+        if high_error {
+            probe = probe.arg("--high-error");
         }
         probe.run()?;
         let total = read_json(&json)?["total_length"].as_f64().unwrap_or(0.0);
@@ -2441,11 +2452,13 @@ fn assemble(
             dir,
             own_seeds.get(organelle).and_then(|v| v.first()).map(PathBuf::as_path),
             used_r10,
+            high_error.is_some(),
         )?,
     };
     log(&format!("assembling the corrected {organelle} reads from k {assemble_k}"));
     let mut summary = pipeline::run(&pipeline::RunConfig {
         reads: vec![r.corrected.clone()],
+        high_error: high_error.is_some(),
         organelle: organelle_choice,
         out: dir.to_path_buf(),
         read_type: ReadType::Hifi,

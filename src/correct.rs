@@ -49,7 +49,18 @@ pub struct CorrectParams {
     /// a stretch at a fifth of the organelle's depth has no k-mer at the global threshold and was
     /// trimmed away whole (Nipponbare CLR: 76 kb at 24-88x beside 283x elsewhere).
     pub local_depth: bool,
+    /// High-error long reads (PacBio CLR; `assemble correct --high-error`, set only by
+    /// `ovasm run ont` when it detects them): the solid peak comes from the knee-guarded
+    /// histogram scan (`valley_and_peak_hist`), anchors pulled back for a bridge stop at the
+    /// previous bridge, anchored bases are not counted twice, and the bridge search visits each
+    /// (k-mer, depth) state at most `BRIDGE_MAX_STATE_VISITS` times. Off: as before the CLR
+    /// changes (`valley_and_peak_exact`, unbounded search).
+    pub high_error: bool,
 }
+
+/// With `CorrectParams::high_error`: visits of one (k-mer, depth) state in a bridge search;
+/// keeps bubbles while bounding the repeat/homopolymer blowup of noisy reads.
+const BRIDGE_MAX_STATE_VISITS: u8 = 2;
 
 /// Depth tiers below the global solid threshold: tier `t` uses `min_count >> t`. Two halvings
 /// reach the organelle stretches a bait finds late (Nipponbare CLR: a fifth of the depth); a
@@ -237,14 +248,39 @@ pub(crate) const HIST_MAX: usize = 1 << 22;
 /// k-mers at ~1,877x, the plastid's far above) piled up there: the solid peak came out as 10,000,
 /// the minimum count about 3,000, and the mitochondrion's own k-mers were all left out (code
 /// audit 11-15; hybrid mitochondrion 66% of the gold, 276 substitutions).
-pub(crate) fn valley_and_peak(counts: &FxHashMap<u64, u32>) -> (u32, u32) {
+pub(crate) fn valley_and_peak(counts: &FxHashMap<u64, u32>, high_error: bool) -> (u32, u32) {
     let top = counts.values().copied().max().unwrap_or(0) as usize;
     let len = top.min(HIST_MAX) + 2;
     let mut hist = vec![0u64; len];
     for &c in counts.values() {
         hist[(c as usize).min(len - 1)] += 1;
     }
-    valley_and_peak_hist(&hist)
+    if high_error {
+        valley_and_peak_hist(&hist)
+    } else {
+        valley_and_peak_exact(&hist)
+    }
+}
+
+/// `valley_and_peak` of every read type but high-error long reads: the first valley and the
+/// count with the most k-mers within +-10% of it.
+fn valley_and_peak_exact(hist: &[u64]) -> (u32, u32) {
+    let len = hist.len();
+    let low = valley(hist);
+    // The peak is the count with the most k-mers within +-10% of it, not the tallest single bucket:
+    // at ~1,877x the single-copy k-mers spread over hundreds of buckets, a few hundred each, while
+    // the error tail of real short reads runs to counts of 4-40 at thousands a bucket, and a wiggle
+    // there could pass for the valley and then for the peak (review by Gemini, 11-15).
+    let mut below = vec![0u64; len + 1];
+    for c in 0..len {
+        below[c + 1] = below[c] + hist[c];
+    }
+    let mass = |c: usize| {
+        let (lo, hi) = (c - c / 10, (c + c / 10).min(len - 2));
+        below[hi + 1] - below[lo]
+    };
+    let solid_peak = (low as usize..len - 1).max_by_key(|&c| (mass(c), hist[c])).unwrap_or(0) as u32;
+    (low, solid_peak)
 }
 
 /// Valley and solid peak directly from a k-mer count histogram (last bucket `hist[len - 1]` is
@@ -373,14 +409,16 @@ fn bridges(
     hi: usize,
     read_gap: &[u8],
     max_steps: usize,
-    visited: &mut FxHashMap<(u64, u16), u8>,
+    mut visited: Option<&mut FxHashMap<(u64, u16), u8>>,
 ) -> Vec<Vec<u8>> {
     let mask = if k == 32 {
         u64::MAX
     } else {
         (1u64 << (2 * k)) - 1
     };
-    visited.clear();
+    if let Some(v) = visited.as_deref_mut() {
+        v.clear();
+    }
     let mut out = Vec::new();
     let mut steps = 0usize;
     // stack of (k-mer, depth, next successor index to try); path holds spelled bases
@@ -410,14 +448,17 @@ fn bridges(
             out.push(path.clone());
             path.pop();
         }
-        // Allow up to 2 visits per (k-mer, depth) state to preserve bubbles while bounding repeat/homopolymer blowup.
+        // A state at depth `hi` is popped unexpanded, so it is not pushed. High-error reads allow
+        // `BRIDGE_MAX_STATE_VISITS` visits per (k-mer, depth) state.
         if depth + 1 < hi {
-            let depth_key = u16::try_from(depth + 1).unwrap_or(u16::MAX);
-            let visits = visited.entry((next, depth_key)).or_insert(0);
-            if *visits >= 2 {
-                continue;
+            if let Some(v) = visited.as_deref_mut() {
+                let depth_key = u16::try_from(depth + 1).unwrap_or(u16::MAX);
+                let visits = v.entry((next, depth_key)).or_insert(0);
+                if *visits >= BRIDGE_MAX_STATE_VISITS {
+                    continue;
+                }
+                *visits += 1;
             }
-            *visits += 1;
             path.push(BASES[c as usize]);
             stack.push((next, depth + 1, 0));
         }
@@ -502,7 +543,9 @@ fn correct_read(
     // first anchor in full
     out.extend_from_slice(&seq[first_pos..km[runs[0].1].0 + k]);
     st.anchored_bases += (km[runs[0].1].0 + k - first_pos) as u64;
-    let mut visited: FxHashMap<(u64, u16), u8> = FxHashMap::default();
+    let mut visited: Option<FxHashMap<(u64, u16), u8>> = p.high_error.then(FxHashMap::default);
+    // first k-mer index anchor A may be pulled back to: high-error reads stop at the k-mer the
+    // previous bridge ended on; otherwise anchor A's own first k-mer, as before
     let mut floor_idx = runs[0].0;
     for w in runs.windows(2) {
         let (a, b) = (w[0], w[1]);
@@ -551,7 +594,7 @@ fn correct_read(
                 dist + slack,
                 gap,
                 p.max_steps,
-                &mut visited,
+                visited.as_mut(),
             );
             if let Some(best) = cands.into_iter().min_by_key(|c| edit_distance(c, gap)) {
                 bridged = Some((ia, ib, best));
@@ -571,8 +614,15 @@ fn correct_read(
                 out.extend_from_slice(&seq[bpos + k..bend + k]);
             }
         }
-        floor_idx = if let Some((_, ib, _)) = bridged { ib } else { b.0 };
-        st.anchored_bases += (bend + k).saturating_sub(bpos.max(apos + k)) as u64;
+        floor_idx = match bridged {
+            Some((_, ib, _)) if p.high_error => ib,
+            _ => b.0,
+        };
+        st.anchored_bases += if p.high_error {
+            (bend + k).saturating_sub(bpos.max(apos + k))
+        } else {
+            bend + k - bpos
+        } as u64;
     }
     if p.keep_ends {
         out.extend_from_slice(&seq[last_end..]);
@@ -659,7 +709,7 @@ fn round(
     let t0 = Instant::now();
     let k = p.k;
     let counts = count_kmers(short.unwrap_or(&reads), k);
-    let (low, solid_peak) = valley_and_peak(&counts);
+    let (low, solid_peak) = valley_and_peak(&counts, p.high_error);
     let min_count = p
         .min_count
         .unwrap_or_else(|| low.max((p.peak_fraction * solid_peak as f64) as u32));
@@ -962,7 +1012,7 @@ mod tests {
                 key += 1;
             }
         }
-        let (low, peak) = valley_and_peak(&counts);
+        let (low, peak) = valley_and_peak(&counts, true);
         assert!(low <= 10, "low={low} should not advance onto a step-jump trap");
         assert!(
             ![29, 30, 39, 40, 69, 70, 89, 90].contains(&peak),
@@ -996,7 +1046,7 @@ mod tests {
                 key += 1;
             }
         }
-        let (low, peak) = valley_and_peak(&counts);
+        let (low, peak) = valley_and_peak(&counts, true);
         assert!(low <= 80, "low={low} slid past true signal onto repeat bump");
         assert!(peak < 150, "peak={peak} locked onto tiny high-copy repeat bump");
     }
@@ -1019,7 +1069,7 @@ mod tests {
                 key += 1;
             }
         }
-        let (low, peak) = valley_and_peak(&counts);
+        let (low, peak) = valley_and_peak(&counts, true);
         assert!(low <= 100, "low={low} slid onto flat tail wiggle");
         assert!(peak <= 100, "peak={peak} locked onto flat tail wiggle");
     }
@@ -1045,9 +1095,14 @@ mod tests {
             counts.insert(key, 235 + (i * 7919) % 51);
             key += 1;
         }
-        let (low, peak) = valley_and_peak(&counts);
+        let (low, peak) = valley_and_peak(&counts, true);
         assert!(low > 60 && low < 235, "low={low} should clear error wiggle");
         assert!((235..=285).contains(&peak), "peak={peak} should hit true CLR peak");
+        // switch off (every read type but high-error long reads): the first valley, at the
+        // wiggle (60), and the +-10% mass peak, as before
+        let (low, peak) = valley_and_peak(&counts, false);
+        assert_eq!(low, 60);
+        assert!((260..=261).contains(&peak), "exact peak={peak}");
     }
 
     #[test]
@@ -1130,6 +1185,7 @@ mod tests {
             relative: 0.0,
             peak_fraction: 0.3,
             local_depth: false,
+            high_error: true,
         };
         let (out, st) = correct_read(&read, &solid_set, &weak_set, 10, &p);
         assert_eq!(out.unwrap(), truth);
@@ -1165,9 +1221,11 @@ mod tests {
             counts.insert(key, 1 + i % 3);
             key += 1;
         }
-        let (low, peak) = valley_and_peak(&counts);
-        assert!(low >= 4 && low < 1_700, "valley {low}");
-        assert!((1_700..=2_050).contains(&peak), "solid peak {peak}");
+        for high_error in [false, true] {
+            let (low, peak) = valley_and_peak(&counts, high_error);
+            assert!(low >= 4 && low < 1_700, "valley {low}");
+            assert!((1_700..=2_050).contains(&peak), "solid peak {peak}");
+        }
         // an error tail of 4-40 at ~3,000 a bucket, with a wiggle (7 above 6): the valley may land
         // in it, the peak must not
         for c in 4..=40u32 {
@@ -1177,8 +1235,10 @@ mod tests {
                 key += 1;
             }
         }
-        let (_, peak) = valley_and_peak(&counts);
-        assert!((1_700..=2_050).contains(&peak), "solid peak with an error tail {peak}");
+        for high_error in [false, true] {
+            let (_, peak) = valley_and_peak(&counts, high_error);
+            assert!((1_700..=2_050).contains(&peak), "solid peak with an error tail {peak}");
+        }
     }
 
     #[test]
@@ -1246,6 +1306,7 @@ mod tests {
             relative: 0.0,
             peak_fraction: 0.3,
             local_depth: false,
+            high_error: false,
         };
         let (out, rep) = round(reads, None, &p).unwrap();
         assert!(rep.stats.gaps_bridged as f64 >= 0.99 * rep.stats.gaps as f64);

@@ -2812,6 +2812,7 @@ pub fn run(cfg: &Config) -> Result<Value> {
         let retry_floor = projection["certain_exact_reference_bases"].as_u64().filter(|&n| n > 0);
         let assembly = pipeline::run_with_experimental_deep_bubble(&pipeline::RunConfig {
             reads: reads.clone(),
+            high_error: false,
             organelle: if o == "mitochondrion" {
                 pipeline::OrganelleChoice::Mitochondrion
             } else {

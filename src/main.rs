@@ -1286,6 +1286,7 @@ fn run(mut args: RunArgs) -> Result<()> {
     let json_out = args.json;
     let report = pipeline::run(&pipeline::RunConfig {
         reads: args.reads,
+        high_error: false,
         organelle: args.organelle,
         out: args.out.clone(),
         read_type: args.read_type,
@@ -1379,6 +1380,10 @@ struct CorrectArgs {
     /// high-error reads such as PacBio CLR, whose low-depth stretches miss the global threshold).
     #[arg(long)]
     local_depth: bool,
+    /// Internal: the reads are high-error long reads (`ovasm run ont` on PacBio CLR); turns on
+    /// the high-error parts of correction (`CorrectParams::high_error`).
+    #[arg(long, hide = true)]
+    high_error: bool,
     /// Accurate short reads (Illumina) whose k-mers define the solid set (hybrid correction);
     /// repeat for several files, e.g. both mates.
     #[arg(long = "short-reads")]
@@ -1448,6 +1453,7 @@ fn correct(args: CorrectArgs) -> Result<()> {
             relative: args.relative,
             peak_fraction: args.peak_fraction,
             local_depth: args.local_depth,
+            high_error: args.high_error,
         },
         chemistry,
         &args.out,
@@ -1518,6 +1524,10 @@ struct AssembleArgs {
     /// unzipping are not implemented.
     #[arg(long, conflicts_with_all = ["multichrom_graph", "auto_k_depth"])]
     rust_hpc: bool,
+    /// Internal: the reads are high-error long reads (`ovasm run ont` on PacBio CLR); see
+    /// `AssembleParams::high_error`.
+    #[arg(long, hide = true)]
+    high_error: bool,
     #[arg(long)]
     threads: Option<usize>,
     /// Output assembly graph (GFA, exact nM overlaps).
@@ -1552,6 +1562,7 @@ fn assemble(args: AssembleArgs) -> Result<()> {
             nuclear_share: args.nuclear_share, depth_reference: args.depth_reference.map(|p| &*Box::leak(p.into_boxed_path())),
             auto_k_depth: args.auto_k_depth.unwrap_or(assemble::AUTO_K_NODE_DEPTH),
             context: args.read_context.as_deref(),
+            high_error: args.high_error,
         },
         &args.out,
         &args.out_json,
@@ -2661,6 +2672,10 @@ struct RecruitArgs {
     /// Minimum fraction of the seed-read depth peak required for a k-mer to join `--seed-reads`.
     #[arg(long)]
     extend_peak_fraction: Option<f64>,
+    /// Internal: the reads are high-error long reads (`ovasm run ont` on PacBio CLR); solid
+    /// k-mers of the bait are counted as `bait::SolidCounting::HighError` (`BaitSet::high_error`).
+    #[arg(long, hide = true)]
+    high_error: bool,
     /// Internal automatic HiFi pipeline policy; never override an explicit support floor.
     #[arg(long, hide = true, conflicts_with = "extend_min_count")]
     auto_shallow_edge_support: bool,
@@ -2900,6 +2915,7 @@ fn recruit_with_gate(
         bail!("--max-read-depth and --max-bases must be positive");
     }
     let mut bait = bait::BaitSet::new(k);
+    bait.high_error = args.high_error;
     if args.seeds.is_empty() && args.seed_reads.is_empty() {
         bail!("give --seed NAME=PATH or --seed-reads NAME=PATH");
     }

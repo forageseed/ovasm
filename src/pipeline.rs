@@ -114,6 +114,10 @@ pub enum Mode {
 
 pub struct RunConfig {
     pub reads: Vec<PathBuf>,
+    /// High-error long reads (PacBio CLR): set only by `ovasm run ont` when it detects them;
+    /// passes `--high-error` to `find recruit` and `assemble graph` (`AssembleParams::high_error`,
+    /// `BaitSet::high_error`). Off for every other read type.
+    pub high_error: bool,
     pub organelle: OrganelleChoice,
     pub out: PathBuf,
     pub read_type: ReadType,
@@ -215,6 +219,16 @@ impl Argv {
 
     pub(crate) fn opt(self, flag: &str, value: impl Into<OsString>) -> Self {
         self.arg(flag).arg(value)
+    }
+
+    /// `args` when `on`.
+    pub(crate) fn args_if(mut self, on: bool, args: &[&str]) -> Self {
+        if on {
+            for a in args {
+                self = self.arg(*a);
+            }
+        }
+        self
     }
 
     pub(crate) fn each(mut self, flag: &str, values: &[PathBuf]) -> Self {
@@ -639,6 +653,8 @@ struct GraphAttempts<'a> {
     /// `assemble graph --depth-reference` (`RunConfig::depth_reference`).
     depth_reference: Option<&'a Path>,
     experimental_deep_bubble_fraction: Option<f64>,
+    /// `assemble graph --high-error` (`RunConfig::high_error`).
+    high_error: bool,
 }
 
 /// The median length of the first reads of `reads` (up to 100,000 of the first file).
@@ -729,6 +745,9 @@ impl Attempts for GraphAttempts<'_> {
         }
         if self.read_type == ReadType::Sr {
             asm = asm.opt("--s", "0");
+        }
+        if self.high_error {
+            asm = asm.arg("--high-error");
         }
         asm.run()?;
         let assembly = read_json(&d.join("assembly.json"))?;
@@ -1209,6 +1228,7 @@ fn recruit_all(
         ));
         let mut argv = Argv::new("find recruit")
             .opt("--out", &recruit_dir)
+            .args_if(cfg.high_error, &["--high-error"])
             .opt(
                 "--preset",
                 match cfg.read_type {
@@ -1617,6 +1637,9 @@ fn run_replicates(
         // say and not by which repeats k spans
         if let Some(k) = k {
             asm = asm.opt("--k", k.to_string());
+        }
+        if cfg.high_error {
+            asm = asm.arg("--high-error");
         }
         asm.run()?;
         let rep_assembly = read_json(&d.join("assembly.json"))?;
@@ -2610,12 +2633,14 @@ fn try_local_k_stepdown_close(
     vet: Option<&MtVetContext<'_>>,
     max_circle_len: usize,
     max_graph_bases: u64,
+    high_error: bool,
 ) -> Result<Vec<(usize, String, Vec<u8>)>> {
     fs::create_dir_all(work_dir)?;
     for &k_try in &[1001usize, 701, 501, 351, 201] {
         let k_dir = work_dir.join(format!("k{k_try}"));
         fs::create_dir_all(&k_dir)?;
         let mut ga = GraphAttempts {
+            high_error,
             reads: comp_reads,
             read_context: None,
             dir: &k_dir,
@@ -2833,6 +2858,7 @@ fn rescue_autonomous_closed_circles(
     fs::create_dir_all(&asm_dir)?;
     let cand_slice = std::slice::from_ref(&cand_fq);
     let mut sub_attempts = GraphAttempts {
+        high_error: cfg.high_error,
         reads: cand_slice,
         read_context: None,
         dir: &asm_dir,
@@ -2928,6 +2954,7 @@ fn rescue_autonomous_closed_circles(
                 Some(vet),
                 500_000,
                 1_500_000,
+                cfg.high_error,
             )?;
             if !closed_here.is_empty() {
                 for &(k_used, ref hdr, ref seq) in &closed_here {
@@ -3461,6 +3488,7 @@ fn close_remaining_open_mt_components(
             vet,
             5_000_000,
             max_graph_bases,
+            cfg.high_error,
         )?;
         if closed_here.len() == 1 {
             let (k_used, _hdr, seq) = &closed_here[0];
@@ -3565,6 +3593,7 @@ fn assemble_organelle(
         ReadType::Sr => None,
     };
     let mut attempts = GraphAttempts {
+        high_error: cfg.high_error,
         reads: &recruited.reads,
         read_context: cfg.read_context.as_deref(),
         dir,
@@ -3626,6 +3655,7 @@ fn assemble_organelle(
                 let mut with = recruited.reads.clone();
                 with.push(rescued.clone());
                 let mut again = GraphAttempts {
+                    high_error: cfg.high_error,
                     reads: &with,
                     dir: &sub,
                     ..attempts
@@ -3758,6 +3788,7 @@ fn assemble_organelle(
             let mut with = reads_used.clone();
             with.push(verified_fq);
             let mut again = GraphAttempts {
+                high_error: cfg.high_error,
                 reads: &with,
                 dir: &merged_dir,
                 ..attempts
@@ -4583,7 +4614,7 @@ mod tests {
         let dir=tmpdir("configuration-family-restore");
         let reads=Vec::new();
         let mut attempts=GraphAttempts {reads:&reads,read_context:None,dir:&dir,
-            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None};
+            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,high_error:false};
         // Restoring a retry must restore its family, including the absence of one.
         let family=dir.join("molecules.configurations.fasta");
         fs::write(&family,"best family").unwrap();
@@ -5034,6 +5065,7 @@ mod tests {
     fn config(reads: PathBuf, organelle: OrganelleChoice, out: PathBuf) -> RunConfig {
         RunConfig {
             reads: vec![reads],
+            high_error: false,
             organelle,
             out,
             read_type: ReadType::Hifi,

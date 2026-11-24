@@ -63,6 +63,11 @@ pub struct AssembleParams {
     /// threshold 37 against the 13-gene mitochondrion at about 35x, and only the element assembled.
     /// Bases coordinates only (homopolymer-run coordinates sample other k-mers).
     pub depth_reference: Option<&'static Path>,
+    /// High-error long reads (PacBio CLR; `ovasm run ont` sets it when `high_error` detects
+    /// them, `assemble graph --high-error`): the shallow-component cut uses
+    /// `shallow_reference_depth` and read self-correction uses `CorrectParams::high_error`.
+    /// Off for every other read type, which keep the behaviour from before the CLR changes.
+    pub high_error: bool,
 }
 
 /// Fewest nodes of the reference sequences the graph must hold for their median to be the node
@@ -1209,29 +1214,11 @@ fn shared_share(a: &[u8], b: &[u8]) -> f64 {
     }
 }
 
-/// One round of graph cleaning on unitigs; returns how many unitigs were removed.
-///
-/// Sequencing errors that recur in a minority of reads leave three shapes: short dead ends
-/// (tips), short detours that rejoin the main path nearby (bubbles, simple or nested) and short
-/// or shallow isolated pieces. Each is removed only when clearly shallower than its surroundings. Real
-/// recombination joins distant parts of the genome and does not rejoin nearby, so it forms none
-/// of these shapes. Near copies of the organelle sequence (NUMTs, minor alleles) leave arms of any
-/// length that spell what the deeper way beside them spells; recombination leads into different
-/// sequence, so the comparison tells them apart.
-///
-/// A NUMT longer than a read also leaves a dead end: reads of the nuclear copy run from sequence
-/// that is the organelle's into the nuclear flank beside it, at the nuclear depth. Given the
-/// nuclear share of the organelle's depth (`numt_depth`, that share of the node depth times
-/// `NUMT_BRANCH_FOLD`), a dead-end branch off a junction where a deeper way goes on, no deeper
-/// than that and no longer than `NUMT_BRANCH_MAX_READS` mean read lengths (`numt_max_len`), goes. The Medicago truncatula A17 mitochondrion (623x, nucleus
-/// 84x: 13.5%) kept a 4,732 bp dead end at 12% of its depth off a junction whose other way had
-/// 166 reads against its 19; its reads run from the mitochondrion into sequence like neither its
-/// reference (NC_029641) nor its plastid, uneven and 2-5 times the mitochondrion's depth along
-/// the whole library, as a nuclear repeat is. A molecule's end where recruitment stopped is no
-/// branch, and stays.
 /// Effective reference depth for `shallow_component`: if `--depth-reference` seed nodes lock
 /// onto a >=2x repeat while >=75% of non-fragmented unitig length above `0.30 * depth` still stands
 /// below `0.60 * depth`, use that 1x unitig length-weighted median instead of purging 1x contigs.
+/// Used only for high-error long reads (`AssembleParams::high_error`, PacBio CLR); every other
+/// read type keeps the plain node depth.
 fn shallow_reference_depth(
     dp: &[f64],
     len: &[usize],
@@ -1273,7 +1260,26 @@ fn shallow_reference_depth(
     if p75 < 0.60 * depth { depth.min(p50) } else { depth }
 }
 
-
+/// One round of graph cleaning on unitigs; returns how many unitigs were removed.
+///
+/// Sequencing errors that recur in a minority of reads leave three shapes: short dead ends
+/// (tips), short detours that rejoin the main path nearby (bubbles, simple or nested) and short
+/// or shallow isolated pieces. Each is removed only when clearly shallower than its surroundings. Real
+/// recombination joins distant parts of the genome and does not rejoin nearby, so it forms none
+/// of these shapes. Near copies of the organelle sequence (NUMTs, minor alleles) leave arms of any
+/// length that spell what the deeper way beside them spells; recombination leads into different
+/// sequence, so the comparison tells them apart.
+///
+/// A NUMT longer than a read also leaves a dead end: reads of the nuclear copy run from sequence
+/// that is the organelle's into the nuclear flank beside it, at the nuclear depth. Given the
+/// nuclear share of the organelle's depth (`numt_depth`, that share of the node depth times
+/// `NUMT_BRANCH_FOLD`), a dead-end branch off a junction where a deeper way goes on, no deeper
+/// than that and no longer than `NUMT_BRANCH_MAX_READS` mean read lengths (`numt_max_len`), goes. The Medicago truncatula A17 mitochondrion (623x, nucleus
+/// 84x: 13.5%) kept a 4,732 bp dead end at 12% of its depth off a junction whose other way had
+/// 166 reads against its 19; its reads run from the mitochondrion into sequence like neither its
+/// reference (NC_029641) nor its plastid, uneven and 2-5 times the mitochondrion's depth along
+/// the whole library, as a nuclear repeat is. A molecule's end where recruitment stopped is no
+/// branch, and stays.
 #[allow(clippy::too_many_arguments)]
 fn clean(
     unitigs: &[Unitig],
@@ -1289,6 +1295,7 @@ fn clean(
     numt_depth: Option<f64>,
     numt_max_len: Option<usize>,
     deep_bubble_fraction: Option<f64>,
+    high_error: bool,
 ) -> usize {
     let n = unitigs.len();
     let len: Vec<usize> = unitigs
@@ -1553,7 +1560,11 @@ fn clean(
     // such components, longest unitig <= 251 bp, none of it mitochondrial; every organelle
     // component of the benchmarks has one of >= 60 kb.)
     let fragmented = (4 * k).min(1000);
-    let shallow_ref_depth = shallow_reference_depth(&dp, &len, &remove, fragmented, depth);
+    let shallow_ref_depth = if high_error {
+        shallow_reference_depth(&dp, &len, &remove, fragmented, depth)
+    } else {
+        depth
+    };
     for u in 0..n {
         let r = root(&mut comp, u);
         if remove[u] || unitigs[u].circular {
@@ -1785,6 +1796,7 @@ pub fn run_auto_k_with_context(
         false,
         None,
         None,
+        false,
     )
 }
 
@@ -1800,6 +1812,7 @@ fn run_auto_k_cleaning(
     cleaning_audit_only: bool,
     nuclear_share: Option<f64>,
     depth_reference: Option<&'static Path>,
+    high_error: bool,
 ) -> Result<AssembleReport> {
     let ladder = |reads: &[PathBuf],
                   tried: &mut Vec<(usize, f64, Option<f64>)>|
@@ -1820,7 +1833,7 @@ fn run_auto_k_cleaning(
                     s,
                     min_count,
                     min_count_fraction,
-                    nuclear_share, depth_reference: depth_reference,
+                    nuclear_share, depth_reference: depth_reference, high_error,
                 },
                 out_gfa,
                 out_json,
@@ -1876,7 +1889,7 @@ fn run_auto_k_cleaning(
                             s,
                             min_count: Some(OPEN_END_MIN_COUNT),
                             min_count_fraction,
-                            nuclear_share, depth_reference: depth_reference,
+                            nuclear_share, depth_reference: depth_reference, high_error,
                         },
                         out_gfa,
                         out_json,
@@ -1912,7 +1925,7 @@ fn run_auto_k_cleaning(
                         s,
                         min_count: mc,
                         min_count_fraction,
-                        nuclear_share, depth_reference: depth_reference,
+                        nuclear_share, depth_reference: depth_reference, high_error,
                     },
                     out_gfa,
                     out_json,
@@ -1945,6 +1958,7 @@ fn run_auto_k_cleaning(
                 relative: 0.0,
                 peak_fraction: 0.3,
                 local_depth: false,
+                high_error,
             },
             &corrected,
             &out_gfa.with_extension("correct.json"),
@@ -2175,6 +2189,8 @@ pub struct EngineParams<'a> {
     pub auto_k_depth: f64,
     pub context: Option<&'a Path>,
     pub experimental_deep_bubble_fraction: Option<f64>,
+    /// `AssembleParams::high_error`.
+    pub high_error: bool,
 }
 
 /// The report of one engine run, in the encoding's existing JSON schema.
@@ -2205,7 +2221,7 @@ pub fn run_engine(
             None => { let (k, median) = dense_k(&inputs)?; eprintln!("[ovasm] dense mode: median read length {median} bp, k {k}"); k }
         };
         let params = AssembleParams { cleaning_audit_only: false, k, s: p.s,
-            min_count: p.min_count, min_count_fraction: p.min_count_fraction, nuclear_share: p.nuclear_share , depth_reference: p.depth_reference,};
+            min_count: p.min_count, min_count_fraction: p.min_count_fraction, nuclear_share: p.nuclear_share , depth_reference: p.depth_reference, high_error: p.high_error,};
         return run_with_context_guard(inputs, params, out_gfa, out_json, p.context, Some(fraction)).map(EngineReport::Bases);
     }
     match p.coordinates {
@@ -2219,7 +2235,7 @@ pub fn run_engine(
                     s: p.s,
                     min_count: p.min_count,
                     min_count_fraction: p.min_count_fraction,
-                    nuclear_share: p.nuclear_share, depth_reference: p.depth_reference,
+                    nuclear_share: p.nuclear_share, depth_reference: p.depth_reference, high_error: p.high_error,
                 },
                 out_gfa,
                 out_json,
@@ -2240,6 +2256,7 @@ pub fn run_engine(
                 p.cleaning_audit_only,
                 p.nuclear_share,
                 p.depth_reference,
+                p.high_error,
             )
             .map(EngineReport::Bases),
             k => {
@@ -2259,7 +2276,7 @@ pub fn run_engine(
                         s: p.s,
                         min_count: p.min_count,
                         min_count_fraction: p.min_count_fraction,
-                        nuclear_share: p.nuclear_share, depth_reference: p.depth_reference,
+                        nuclear_share: p.nuclear_share, depth_reference: p.depth_reference, high_error: p.high_error,
                     },
                     out_gfa,
                     out_json,
@@ -2527,6 +2544,7 @@ fn run_backbone_layout_guard(
                 p.nuclear_share.map(|s| NUMT_BRANCH_FOLD * s * node_depth),
                 (reads > 0).then(|| (NUMT_BRANCH_MAX_READS * bases as f64 / reads as f64) as usize),
                 deep_bubble_fraction,
+                p.high_error,
             );
             cleaning.rounds += 1;
             if let Some(saved) = saved_alive {
@@ -3116,7 +3134,7 @@ mod tests {
             s: 15,
             min_count: Some(3),
             min_count_fraction: None,
-            nuclear_share: None, depth_reference: None,
+            nuclear_share: None, depth_reference: None, high_error: false,
         }
     }
 
@@ -3231,7 +3249,7 @@ mod tests {
                 s: 15,
                 min_count: None,
                 min_count_fraction: None,
-                nuclear_share: None, depth_reference: None,
+                nuclear_share: None, depth_reference: None, high_error: false,
             },
             &dir.join("a.gfa"),
             &dir.join("a.json"),
@@ -3335,7 +3353,7 @@ mod tests {
             s: 15,
             min_count: None,
             min_count_fraction: None,
-            nuclear_share: None, depth_reference: None,
+            nuclear_share: None, depth_reference: None, high_error: false,
         };
         let report = run_backbone(
             vec![input],
@@ -3364,7 +3382,7 @@ mod tests {
     fn experimental_guard_rejects_unsupported_modes_before_reading_inputs() {
         let params = |k, s, fraction| EngineParams {
             cleaning_audit_only: false, coordinates: Coordinates::Bases, k, s,
-            min_count: None, min_count_fraction: None, nuclear_share: None, depth_reference: None,
+            min_count: None, min_count_fraction: None, nuclear_share: None, depth_reference: None, high_error: false,
             auto_k_depth: AUTO_K_NODE_DEPTH, context: None,
             experimental_deep_bubble_fraction: Some(fraction),
         };
@@ -3382,7 +3400,7 @@ mod tests {
         let reads = dir.join("reads.fa");
         fs::write(&reads, format!(">r1\n{}\n>r2\n{}\n", "ACGT".repeat(38), "ACGT".repeat(38))).unwrap();
         let p = EngineParams { cleaning_audit_only: false, coordinates: Coordinates::Bases,
-            k: None, s: 0, min_count: None, min_count_fraction: None, nuclear_share: None, depth_reference: None,
+            k: None, s: 0, min_count: None, min_count_fraction: None, nuclear_share: None, depth_reference: None, high_error: false,
             auto_k_depth: AUTO_K_NODE_DEPTH, context: None, experimental_deep_bubble_fraction: Some(0.15) };
         let result = run_engine(vec![reads], p, &dir.join("graph.gfa"), &dir.join("report.json")).unwrap();
         match result { EngineReport::Bases(report) => { assert_eq!(report.k, 129); assert_eq!(report.experimental_deep_bubble_fraction, Some(0.15)); }, _ => panic!("expected dense graph") }
@@ -3406,7 +3424,7 @@ mod tests {
             let mut stats = CleanStats::default();
             let mut audit = Vec::new();
             clean(&unitigs, &links, &count, 3, 1000.0, &kmers, &mut alive,
-                  &mut stats, &mut audit, false, None, None, threshold);
+                  &mut stats, &mut audit, false, None, None, threshold, false);
             (alive[1], stats.bubbles_popped, stats.experimental_protected_bubble_proposals)
         };
         let baseline = run(None);
@@ -3820,7 +3838,7 @@ mod tests {
                 s: 15,
                 min_count: Some(3),
                 min_count_fraction: None,
-                nuclear_share: None, depth_reference: None,
+                nuclear_share: None, depth_reference: None, high_error: false,
             },
             &dir.join("a.gfa"),
             &dir.join("a.json"),
@@ -3931,6 +3949,7 @@ mod tests {
                     min_count_fraction: None,
                     nuclear_share: None,
                     depth_reference,
+                    high_error: false,
                 },
                 &dir.join(format!("{name}.gfa")),
                 &dir.join(format!("{name}.json")),
@@ -3966,7 +3985,7 @@ mod tests {
                     s: 15,
                     min_count: None,
                     min_count_fraction: fraction,
-                    nuclear_share: None, depth_reference: None,
+                    nuclear_share: None, depth_reference: None, high_error: false,
                 },
                 &dir.join(format!("{name}.gfa")),
                 &dir.join(format!("{name}.json")),
@@ -3996,7 +4015,7 @@ mod tests {
                 s: 15,
                 min_count: Some(4),
                 min_count_fraction: Some(0.5),
-                nuclear_share: None, depth_reference: None,
+                nuclear_share: None, depth_reference: None, high_error: false,
             },
             &dir.join("explicit.gfa"),
             &dir.join("explicit.json"),
@@ -4044,7 +4063,7 @@ mod tests {
         let (u0, _) = mk_unitig(100, 220);
         let (u1, _) = mk_unitig(100, 210);
         let (u2, _) = mk_unitig(100, 215);
-        let (u3, _) = mk_unitig(40, 205);
+        let (u3, r3) = mk_unitig(40, 205);
         let (u4, _) = mk_unitig(40, 450); // 2x repeat
         let (u5, r5) = mk_unitig(40, 150); // genuine 1x edge at 150x (< 0.3*535=160.5)
         let (u6, r6) = mk_unitig(40, 30); // shallow 2-unitig NUMT component at 30x (< 0.3*215=64.5)
@@ -4053,27 +4072,39 @@ mod tests {
         let links = [(((6, true), (7, true)), 10)];
         let kmer = vec![b'A'; 101];
         let kmers: Vec<&[u8]> = vec![kmer.as_slice(); count.len()];
-        let mut alive = vec![true; count.len()];
-        let mut stats = CleanStats::default();
-        let mut audit = Vec::new();
-        clean(
-            &unitigs,
-            &links,
-            &count,
-            101,
-            535.0,
-            &kmers,
-            &mut alive,
-            &mut stats,
-            &mut audit,
-            false,
-            None,
-            None,
-            None,
-        );
+        let run = |high_error: bool| {
+            let mut alive = vec![true; count.len()];
+            let mut stats = CleanStats::default();
+            let mut audit = Vec::new();
+            clean(
+                &unitigs,
+                &links,
+                &count,
+                101,
+                535.0,
+                &kmers,
+                &mut alive,
+                &mut stats,
+                &mut audit,
+                false,
+                None,
+                None,
+                None,
+                high_error,
+            );
+            (alive, stats)
+        };
+        // high-error reads (CLR): the repeat-inflated depth is replaced by the 1x median
+        let (alive, stats) = run(true);
         assert!(alive[r5.start], "150x genuine 1x component must survive 2x-inflated depth 535");
         assert!(!alive[r6.start] && !alive[r7.start], "30x shallow NUMT component must still be removed");
         assert_eq!(stats.shallow_component_removed, 2);
+        // every other read type keeps the old cut at 0.3 x the given depth (160.5)
+        let (alive, stats) = run(false);
+        assert!(!alive[r5.start], "switch off: 150x component is under 0.3 x 535 and goes, as before");
+        assert!(!alive[r6.start] && !alive[r7.start]);
+        assert!(alive[r3.start], "205x component stays above 0.3 x 535");
+        assert_eq!(stats.shallow_component_removed, 3);
 
         // Case B: normal depth=100 graph with 60% shallow 25x component (< 0.3*100) must ignore the <30x
         // tail when computing shallow_reference_depth and remove the 25x shallow component.

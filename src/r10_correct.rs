@@ -304,7 +304,7 @@ pub fn detect_chemistry(reads: &[Rec], mode: OntChemistry) -> ChemistryProfile {
                 }
             }
         }
-        let (low, peak) = valley_and_peak(&counts);
+        let (low, peak) = valley_and_peak(&counts, false);
         let min_solid = low.max(((0.25 * peak as f64) as u32).max(3));
         let (tot_occ, solid_occ) = reads
             .par_iter()

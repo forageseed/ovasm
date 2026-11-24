@@ -2685,7 +2685,13 @@ fn has_bracketed_mt_flanks(
 }
 
 /// Insert all canonical k-mers from `reads` appearing in at least `min_count` reads into `out`.
-fn insert_solid_kmers(k: usize, reads: Vec<&[u8]>, min_count: u32, out: &mut FxHashSet<u64>) {
+fn insert_solid_kmers(
+    k: usize,
+    reads: Vec<&[u8]>,
+    min_count: u32,
+    counting: crate::bait::SolidCounting,
+    out: &mut FxHashSet<u64>,
+) {
     if reads.len() < min_count as usize {
         return;
     }
@@ -2696,7 +2702,7 @@ fn insert_solid_kmers(k: usize, reads: Vec<&[u8]>, min_count: u32, out: &mut FxH
             }
         }
     } else {
-        out.extend(crate::bait::solid_kmers(k, reads, min_count, 0.1));
+        out.extend(crate::bait::solid_kmers_with(k, reads, min_count, 0.1, counting));
     }
 }
 
@@ -2730,7 +2736,7 @@ fn filter_pt_owned_kmers(
             .copied()
             .filter(|s| has_bracketed_mt_flanks(s, bait, t, pt_mask, p.block_gap, BRACKETED_MT_FLANK_MIN))
             .collect();
-        insert_solid_kmers(bait.k, bracketed, bracket_min, &mut allowed_pt);
+        insert_solid_kmers(bait.k, bracketed, bracket_min, bait.solid_counting(false), &mut allowed_pt);
     }
     if let Some(min_count) = min_bridge_count {
         let verified: Vec<&[u8]> = reads
@@ -2738,7 +2744,7 @@ fn filter_pt_owned_kmers(
             .copied()
             .filter(|s| target_hits(s, bait, p.block_gap).exclusive_longest[t] >= min_excl)
             .collect();
-        insert_solid_kmers(bait.k, verified, min_count, &mut allowed_pt);
+        insert_solid_kmers(bait.k, verified, min_count, bait.solid_counting(false), &mut allowed_pt);
     }
     if allowed_pt.is_empty() {
         kmers.retain(|&km| bait.get(km) & pt_mask == 0);

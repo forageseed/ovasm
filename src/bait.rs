@@ -27,6 +27,10 @@ pub struct BaitSet {
     pub targets: Vec<Target>,
     lookup: Option<LookupIndex>,
     changes: Option<FxHashSet<u64>>,
+    /// The reads are high-error long reads (PacBio CLR; `find recruit --high-error`, set only by
+    /// `ovasm run ont` when it detects them): solid k-mers from reads are counted with
+    /// `SolidCounting::HighError`. Off: `SolidCounting::Exact`, as before the CLR changes.
+    pub high_error: bool,
 }
 
 /// Read-only index of the bait used during one scan: a blocked Bloom filter (three bits in one
@@ -168,6 +172,17 @@ impl BaitSet {
             targets: Vec::new(),
             lookup: None,
             changes: None,
+            high_error: false,
+        }
+    }
+
+    /// How this bait counts solid k-mers from reads (`high_error`); `smooth_hist` applies to
+    /// high-error reads only.
+    pub(crate) fn solid_counting(&self, smooth_hist: bool) -> SolidCounting {
+        if self.high_error {
+            SolidCounting::HighError { smooth_hist }
+        } else {
+            SolidCounting::Exact
         }
     }
 
@@ -214,9 +229,9 @@ impl BaitSet {
         self.add_seed_reads_with_peak_fraction(target, path, min_count, SEED_PEAK_FRACTION)
     }
 
-    /// Seed a target from reads using a caller-supplied `peak_fraction` and 5-bin smoothed depth
-    /// peak selection (suppressing noisy CLR error-tail wiggles without biasing toward high-copy
-    /// regions).
+    /// Seed a target from reads using a caller-supplied `peak_fraction`; high-error reads
+    /// (`high_error`) take the 5-bin smoothed depth peak (suppressing noisy CLR error-tail
+    /// wiggles without biasing toward high-copy regions).
     pub fn add_seed_reads_with_peak_fraction(
         &mut self,
         target: usize,
@@ -238,7 +253,7 @@ impl BaitSet {
             reads.iter().map(Vec::as_slice),
             min_count,
             peak_fraction,
-            true,
+            self.solid_counting(true),
         );
         let bit = 1u8 << target;
         for &kmer in &solid {
@@ -291,7 +306,7 @@ impl BaitSet {
         self.lookup = None;
         let bit = 1u8 << target;
         let mut added = 0;
-        for kmer in solid_kmers(self.k, reads, min_count, 0.1) {
+        for kmer in solid_kmers_with(self.k, reads, min_count, 0.1, self.solid_counting(false)) {
             let entry = self.map.entry(kmer).or_insert(0);
             if *entry & bit == 0 {
                 if let Some(changes) = self.changes.as_mut() {
@@ -310,7 +325,7 @@ impl BaitSet {
         I: IntoIterator<Item = &'a [u8]>,
     {
         let bit = 1u8 << target;
-        solid_kmers(self.k, reads, min_count, 0.1)
+        solid_kmers_with(self.k, reads, min_count, 0.1, self.solid_counting(false))
             .into_iter()
             .filter(|kmer| self.map.get(kmer).map_or(true, |&m| m & bit == 0))
             .collect()
@@ -483,6 +498,42 @@ impl BaitSet {
     }
 }
 
+/// `SolidCounting::Exact`: the counting of every read type but high-error long reads.
+fn solid_kmers_exact<'a, I>(k: usize, reads: I, min_count: u32, peak_fraction: f64) -> Vec<u64>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
+    for seq in reads {
+        let mut seen: FxHashSet<u64> = FxHashSet::default();
+        for (_, kmer) in CanonicalKmers::new(seq, k) {
+            if seen.insert(kmer) {
+                *counts.entry(kmer).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut hist = vec![0u64; 4098];
+    for &n in counts.values() {
+        hist[(n as usize).min(4097)] += 1;
+    }
+    let valley = (3..4097)
+        .find(|&c| hist[c] <= hist[c - 1] && hist[c] < hist[c + 1])
+        .unwrap_or(3);
+    // The last bin holds every k-mer seen in more than 4,096 reads, and it is the peak of a
+    // target deeper than that: left out, the peak fell in the error tail and recurrent errors
+    // joined the bait (Medicago polymorpha plastid at ~10,000x: 1.15 M k-mers added to a
+    // 125 kb genome in one pass).
+    let peak = (valley..=4097).max_by_key(|&c| hist[c]).unwrap_or(valley);
+    let threshold = min_count.max((peak_fraction * peak as f64) as u32);
+    let mut out: Vec<u64> = counts
+        .into_iter()
+        .filter(|&(_, n)| n >= threshold)
+        .map(|(kmer, _)| kmer)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
 /// Seed reads keep k-mers from a quarter of the depth peak. Long reads recruited for an
 /// organelle include NUMT-bearing nuclear reads (Nipponbare ONT: 67-205 kb reads), whose flanks
 /// reach a tenth of the peak; as bait those flanks recruited 16,079 nuclear short reads that
@@ -499,26 +550,49 @@ pub const SEED_PEAK_FRACTION: f64 = 0.25;
 /// and random short k-mers also occur in the nuclear genome, so a fixed small count lets extension
 /// run away into nuclear reads. Keep k-mers from a tenth of the depth peak (the peak past the error
 /// spike).
+#[allow(dead_code)] // the crate calls `solid_kmers_with` with the bait's `SolidCounting`
 pub fn solid_kmers<'a, I>(k: usize, reads: I, min_count: u32, peak_fraction: f64) -> Vec<u64>
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
-    solid_kmers_with(k, reads, min_count, peak_fraction, false)
+    solid_kmers_with(k, reads, min_count, peak_fraction, SolidCounting::Exact)
 }
 
-fn solid_kmers_with<'a, I>(
+/// How `solid_kmers_with` counts k-mers and finds the depth peak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolidCounting {
+    /// Exact per-read counts and a 4,098-bin histogram whose last bin holds every count above
+    /// 4,096: accurate reads (HiFi, ONT, short reads), unchanged by the CLR work.
+    Exact,
+    /// High-error long reads (PacBio CLR): k-mers enter the count table on their second read
+    /// past a Bloom filter of 2^`HIGH_ERROR_BLOOM_LOG2_BITS` bits (single-read error k-mers stay
+    /// out; a false positive counts one read more), the histogram runs to the largest count
+    /// (`correct::HIST_MAX`), and with `smooth_hist` the valley and peak are read from a 5-bin
+    /// moving average.
+    HighError { smooth_hist: bool },
+}
+
+/// Bloom filter size (log2 bits, 128 MB) of `SolidCounting::HighError`.
+const HIGH_ERROR_BLOOM_LOG2_BITS: u32 = 30;
+
+/// `solid_kmers` counted as `counting` says (`SolidCounting`).
+pub(crate) fn solid_kmers_with<'a, I>(
     k: usize,
     reads: I,
     min_count: u32,
     peak_fraction: f64,
-    smooth_hist: bool,
+    counting: SolidCounting,
 ) -> Vec<u64>
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
+    let smooth_hist = match counting {
+        SolidCounting::Exact => return solid_kmers_exact(k, reads, min_count, peak_fraction),
+        SolidCounting::HighError { smooth_hist } => smooth_hist,
+    };
     let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
     if min_count >= 2 {
-        let mut bloom = crate::correct::Bloom::new(30);
+        let mut bloom = crate::correct::Bloom::new(HIGH_ERROR_BLOOM_LOG2_BITS);
         for seq in reads {
             let mut seen: FxHashSet<u64> = FxHashSet::default();
             for (_, kmer) in CanonicalKmers::new(seq, k) {
@@ -549,10 +623,10 @@ where
     for &n in counts.values() {
         hist[(n as usize).min(len - 1)] += 1;
     }
-    // Seed-from-reads (`smooth_hist = true`) smooths the count histogram with an unweighted 5-bin
+    // High-error seed-from-reads (`smooth_hist = true`) smooths the count histogram with an unweighted 5-bin
     // moving average (`c-2..=c+2`) so 1-bin wiggles on a noisy CLR error tail cannot impersonate
     // a peak without adding high-copy `c` weighting that would erase low-depth organelle regions.
-    // Dynamic `len` up to `HIST_MAX` prevents the fixed 4,096-bin overflow in all modes.
+    // Dynamic `len` up to `HIST_MAX` prevents the fixed 4,096-bin overflow of high-error reads.
     let peak = if smooth_hist && len >= 6 {
         let mut prefix = vec![0u64; len + 1];
         for c in 0..len {
@@ -815,7 +889,9 @@ mod tests {
             err2.as_slice(),
             err2.as_slice(),
         ];
-        let got = solid_kmers(21, reads.iter().copied(), 3, 0.1);
+        let high_error = SolidCounting::HighError { smooth_hist: false };
+        let got = solid_kmers_with(21, reads.iter().copied(), 3, 0.1, high_error);
+        assert_eq!(got, solid_kmers(21, reads.iter().copied(), 3, 0.1));
         let mut expected: Vec<u64> = CanonicalKmers::new(&seq_a, 21)
             .chain(CanonicalKmers::new(&seq_b, 21))
             .map(|(_, km)| km)
@@ -861,7 +937,13 @@ mod tests {
             }
         }
         let solid: FxHashSet<u64> =
-            solid_kmers_with(21, reads.iter().map(Vec::as_slice), 3, 0.25, true)
+            solid_kmers_with(
+                21,
+                reads.iter().map(Vec::as_slice),
+                3,
+                0.25,
+                SolidCounting::HighError { smooth_hist: true },
+            )
                 .into_iter()
                 .collect();
         assert!(
@@ -884,9 +966,38 @@ mod tests {
         variant[100] = if variant[100] == b'A' { b'C' } else { b'A' };
         let mut reads: Vec<&[u8]> = vec![g.as_slice(); 6_000];
         reads.extend(std::iter::repeat(variant.as_slice()).take(1_200));
-        let solid: FxHashSet<u64> = solid_kmers(21, reads, 3, 0.25).into_iter().collect();
+        let high_error = SolidCounting::HighError { smooth_hist: false };
+        let solid: FxHashSet<u64> =
+            solid_kmers_with(21, reads.iter().copied(), 3, 0.25, high_error).into_iter().collect();
         let var_kmers: Vec<u64> = CanonicalKmers::new(&variant[80..121], 21).map(|(_, k)| k).collect();
         assert!(var_kmers.iter().all(|k| !solid.contains(k)), "1200-copy variant must stay out");
         assert!(CanonicalKmers::new(&g, 21).all(|(_, k)| solid.contains(&k)));
+        // switch off (every read type but high-error long reads): the 4,097-bin cap of before,
+        // peak 4,097 and threshold 1,024, so the variant is kept exactly as it was
+        let exact: FxHashSet<u64> = solid_kmers(21, reads.iter().copied(), 3, 0.25).into_iter().collect();
+        assert!(var_kmers.iter().all(|k| exact.contains(k)), "exact counting keeps the old cap");
+        assert!(CanonicalKmers::new(&g, 21).all(|(_, k)| exact.contains(&k)));
+    }
+
+    #[test]
+    fn bait_counts_exactly_unless_high_error() {
+        // every k-mer in exactly two reads: exact counting puts the peak in the 4,097 bin (all
+        // empty past the valley) and keeps nothing at a tenth of it, as before; high-error
+        // counting peaks at the largest count and keeps them
+        let a = genome(300, 901);
+        let reads: Vec<&[u8]> = vec![a.as_slice(), a.as_slice()];
+        let mut bait = BaitSet::new(21);
+        assert!(!bait.high_error);
+        assert_eq!(bait.solid_counting(true), SolidCounting::Exact);
+        let t = bait.target("t").unwrap();
+        assert!(bait.new_from_reads(t, reads.iter().copied(), 2).is_empty());
+        assert_eq!(
+            bait.new_from_reads(t, reads.iter().copied(), 2),
+            solid_kmers_exact(21, reads.iter().copied(), 2, 0.1)
+        );
+        bait.high_error = true;
+        assert_eq!(bait.solid_counting(true), SolidCounting::HighError { smooth_hist: true });
+        assert_eq!(bait.solid_counting(false), SolidCounting::HighError { smooth_hist: false });
+        assert!(!bait.new_from_reads(t, reads.iter().copied(), 2).is_empty());
     }
 }
