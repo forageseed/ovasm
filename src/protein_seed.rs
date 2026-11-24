@@ -881,8 +881,29 @@ fn repeat_of_spread_mitochondrion(depth: f64, spread: bool, spread_depths: &[f64
     (!spread && depth > MITOCHONDRION_REPEAT_FOLD * anchor).then_some(anchor)
 }
 
+/// Pure seed calls that can veto the corresponding class in a mixed cluster.
+fn pure_seed_evidence<'a>(
+    clusters: impl Iterator<Item = (&'a [&'static str], usize, Option<f64>)>,
+) -> (Vec<&'static str>, Option<usize>) {
+    let mut alone = Vec::new();
+    let mut strongest_mt: Option<usize> = None;
+    for (calls, mt_genes, repeat_anchor) in clusters {
+        let &[organelle] = calls else { continue };
+        if organelle == "mitochondrion" {
+            if repeat_anchor.is_some() {
+                continue;
+            }
+            strongest_mt = Some(strongest_mt.map_or(mt_genes, |n| n.max(mt_genes)));
+        }
+        alone.push(organelle);
+    }
+    (alone, strongest_mt)
+}
+
 /// Drops from a cluster's `calls`, where both classes count in it, each class some other cluster
-/// seeds alone (`alone`), and returns them. A cluster at the mitochondrion's depth holds plastid
+/// seeds alone (`alone`), except the mitochondrial call in a reciprocal veto if the mixed
+/// cluster has strictly more mitochondrial gene families than every pure mitochondrial seed
+/// cluster. Returns the dropped classes. A cluster at the mitochondrion's depth holds plastid
 /// genes in its plastid insertions (MTPTs); where the plastid has a cluster of its own, those are
 /// insertions, and a seed cropped around them (`crop`, the genes and `flank` bases each side) is
 /// mitochondrial sequence the plastid's bait then holds: the reads of the mitochondrion around the
@@ -890,12 +911,19 @@ fn repeat_of_spread_mitochondrion(depth: f64, spread: bool, spread_depths: &[f64
 /// cluster seeded both, beside plastid clusters at 10,624x and 5,312x; 274 of the 337 reads
 /// entering the mitochondrion's 6.6 kb gap around a 664 bp insertion from one side went to the
 /// plastid, 29 to both. Bellardia viscosa likewise (558x, plastid at 16,384x; a 7.9 kb gap).
-fn insertion_calls(calls: &mut Vec<&'static str>, alone: &[&'static str]) -> Vec<&'static str> {
+fn insertion_calls(
+    calls: &mut Vec<&'static str>,
+    alone: &[&'static str],
+    mt_genes: usize,
+    strongest_pure_mt: Option<usize>,
+) -> Vec<&'static str> {
     if calls.len() < 2 {
         return Vec::new();
     }
-    let dropped: Vec<&'static str> = calls.iter().copied().filter(|o| alone.contains(o)).collect();
-    calls.retain(|o| !alone.contains(o));
+    let keep_mt = alone.contains(&"plastid") && strongest_pure_mt.is_some_and(|n| mt_genes > n);
+    let drop_call = |o: &&str| alone.contains(o) && !(*o == "mitochondrion" && keep_mt);
+    let dropped = calls.iter().copied().filter(drop_call).collect();
+    calls.retain(|o| !drop_call(o));
     dropped
 }
 
@@ -1579,8 +1607,7 @@ pub fn run_with_gate(
     let (mut seed_reads, mut seed_bases) = (FxHashMap::default(), FxHashMap::default());
     let mut already_seeded_mt_ids: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
     let mut clusters = Vec::new();
-    // Each cluster's calls first: a class seeded by a cluster of its own elsewhere is not seeded
-    // from a cluster both classes count in (`insertion_calls`).
+    // Judge each cluster before comparing mixed clusters with pure seed evidence.
     let judged: Vec<_> = peaks.iter().enumerate().map(|(c, &peak)| {
         let mine: Vec<&Scanned> = scanned.iter().filter(|s| s.cluster == c).collect();
         let n = mine.len() as u64;
@@ -1636,23 +1663,27 @@ pub fn run_with_gate(
         (mine, classes, gene_evidence, gene_set_evidence, mitochondrion, plastid, md, pd, call,
          cm, cp, ccall, span, n, legacy_calls, spread)
     }).collect();
-    let alone: Vec<&'static str> = judged.iter()
-        .filter(|j| j.14.len() == 1)
-        .map(|j| j.14[0])
-        .collect();
     let spread_depths: Vec<f64> = peaks.iter().zip(&judged)
         .filter(|(_, j)| j.15)
         .map(|(&peak, _)| 2f64.powf(peak))
         .collect();
+    // Resolve repeat status once, before comparing clusters, and reuse it at emission.
+    let repeat_anchors: Vec<_> = peaks.iter().zip(&judged)
+        .map(|(&peak, j)| repeat_of_spread_mitochondrion(2f64.powf(peak), j.15, &spread_depths))
+        .collect();
+    let (alone, strongest_pure_mt) = pure_seed_evidence(judged.iter().zip(&repeat_anchors)
+        .map(|(j, &anchor)| (j.14.as_slice(), j.4.genes, anchor)));
     let mut pending_clusters = Vec::with_capacity(peaks.len());
     for (c, (&peak, j)) in peaks.iter().zip(judged).enumerate() {
         let (mine, classes, gene_evidence, gene_set_evidence, mitochondrion, plastid, md, pd, call,
-             cm, cp, ccall, span, n, mut legacy_calls, spread) = j;
-        let dropped = insertion_calls(&mut legacy_calls, &alone);
+             cm, cp, ccall, span, n, mut legacy_calls, _) = j;
+        let dropped = insertion_calls(
+            &mut legacy_calls, &alone, mitochondrion.genes, strongest_pure_mt,
+        );
         if !dropped.is_empty() {
             eprintln!("[ovasm] protein seeds: cluster {} ({:.0}x) holds {:?} genes beside its other class, and a cluster of their own seeds them: insertions, not seeds", c + 1, 2f64.powf(peak), dropped);
         }
-        if let Some(anchor) = repeat_of_spread_mitochondrion(2f64.powf(peak), spread, &spread_depths).filter(|_| legacy_calls.contains(&"mitochondrion")) {
+        if let Some(anchor) = repeat_anchors[c].filter(|_| legacy_calls.contains(&"mitochondrion")) {
             legacy_calls.retain(|&o| o != "mitochondrion");
             eprintln!("[ovasm] protein seeds: cluster {} ({:.0}x) counts mitochondrial genes but is over {MITOCHONDRION_REPEAT_FOLD} times as deep as the mitochondrion its genes' spread seeds ({anchor:.0}x): a repeat, not a seed", c + 1, 2f64.powf(peak));
         }
@@ -2806,16 +2837,50 @@ mod tests {
         // Convolvulus arvensis: plastid clusters of their own, the 470x mitochondrial cluster
         // counting plastid insertions too
         let mut mixed = vec!["mitochondrion", "plastid"];
-        assert_eq!(insertion_calls(&mut mixed, &["plastid"]), vec!["plastid"]);
+        assert_eq!(insertion_calls(&mut mixed, &["plastid"], 38, None), vec!["plastid"]);
         assert_eq!(mixed, vec!["mitochondrion"]);
         // no cluster of its own: both stay
         let mut mixed = vec!["mitochondrion", "plastid"];
-        assert!(insertion_calls(&mut mixed, &[]).is_empty());
+        assert!(insertion_calls(&mut mixed, &[], 38, None).is_empty());
         assert_eq!(mixed.len(), 2);
         // a cluster of one class keeps it
         let mut own = vec!["plastid"];
-        assert!(insertion_calls(&mut own, &["plastid"]).is_empty());
+        assert!(insertion_calls(&mut own, &["plastid"], 0, None).is_empty());
         assert_eq!(own, vec!["plastid"]);
+    }
+
+    #[test]
+    fn stronger_mitochondrial_gene_evidence_survives_a_reciprocal_insertion_call() {
+        // Misopates: mixed cluster 5 has 38 mt and 9 pt genes; pure cluster 6 has 17 mt genes.
+        let both = ["mitochondrion", "plastid"];
+        for (pure, strongest_mt, expected) in [
+            (&both[..], 17, &both[1..]),
+            (&both[..], 38, &both[..]),
+            (&both[..], 41, &both[..]),
+            (&both[..1], 17, &both[..1]),
+        ] {
+            let mut mixed = both.to_vec();
+            assert_eq!(insertion_calls(&mut mixed, pure, 38, Some(strongest_mt)), expected);
+            assert_eq!(mixed, both.into_iter().filter(|o| !expected.contains(o)).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn rejected_repeat_cannot_veto_mixed_mitochondrial_seeds() {
+        let mt = "mitochondrion";
+        let pt = "plastid";
+        let rows = [(&[pt][..], 0, 400.0, false), (&[mt], 17, 100.0, true),
+                    (&[mt, pt], 25, 200.0, false), (&[mt], 30, 2000.0, false)];
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0]] {
+            let (alone, ceiling) = pure_seed_evidence(order.into_iter().map(|i| {
+                let (calls, genes, depth, spread) = rows[i];
+                (calls, genes, repeat_of_spread_mitochondrion(depth, spread, &[100.0]))
+            }));
+            let mut mixed = rows[2].0.to_vec();
+            insertion_calls(&mut mixed, &alone, rows[2].1, ceiling);
+            assert_eq!(mixed, [mt]);
+            assert_eq!(ceiling, Some(17));
+        }
     }
 
     #[test]
