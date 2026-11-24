@@ -1229,6 +1229,51 @@ fn shared_share(a: &[u8], b: &[u8]) -> f64 {
 /// reference (NC_029641) nor its plastid, uneven and 2-5 times the mitochondrion's depth along
 /// the whole library, as a nuclear repeat is. A molecule's end where recruitment stopped is no
 /// branch, and stays.
+/// Effective reference depth for `shallow_component`: if `--depth-reference` seed nodes lock
+/// onto a >=2x repeat while >=75% of non-fragmented unitig length above `0.30 * depth` still stands
+/// below `0.60 * depth`, use that 1x unitig length-weighted median instead of purging 1x contigs.
+fn shallow_reference_depth(
+    dp: &[f64],
+    len: &[usize],
+    remove: &[bool],
+    fragmented: usize,
+    depth: f64,
+) -> f64 {
+    let mut long_units: Vec<(f64, usize)> = dp
+        .iter()
+        .zip(len.iter())
+        .zip(remove.iter())
+        .filter(|((_, &l), &rem)| !rem && l >= fragmented)
+        .map(|((&d, &l), _)| (d, l))
+        .filter(|&(d, _)| d >= 0.30 * depth)
+        .collect();
+    if long_units.is_empty() {
+        return depth;
+    }
+    long_units.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let total_bp: usize = long_units.iter().map(|&(_, l)| l).sum();
+    if total_bp == 0 {
+        return depth;
+    }
+    let mut acc = 0usize;
+    let mut p50 = depth;
+    let mut p75 = depth;
+    let mut got50 = false;
+    for &(d, l) in &long_units {
+        acc += l;
+        if !got50 && acc * 2 >= total_bp {
+            p50 = d;
+            got50 = true;
+        }
+        if acc * 4 >= total_bp * 3 {
+            p75 = d;
+            break;
+        }
+    }
+    if p75 < 0.60 * depth { depth.min(p50) } else { depth }
+}
+
+
 #[allow(clippy::too_many_arguments)]
 fn clean(
     unitigs: &[Unitig],
@@ -1508,12 +1553,13 @@ fn clean(
     // such components, longest unitig <= 251 bp, none of it mitochondrial; every organelle
     // component of the benchmarks has one of >= 60 kb.)
     let fragmented = (4 * k).min(1000);
+    let shallow_ref_depth = shallow_reference_depth(&dp, &len, &remove, fragmented, depth);
     for u in 0..n {
         let r = root(&mut comp, u);
         if remove[u] || unitigs[u].circular {
             continue;
         }
-        if deepest[&r] < 0.3 * depth {
+        if deepest[&r] < 0.3 * shallow_ref_depth {
             remove[u] = true;
             why[u] = "shallow_component";
             stats.shallow_component_removed += 1;
@@ -1898,6 +1944,7 @@ fn run_auto_k_cleaning(
                 keep_ends: false,
                 relative: 0.0,
                 peak_fraction: 0.3,
+                local_depth: false,
             },
             &corrected,
             &out_gfa.with_extension("correct.json"),
@@ -3977,6 +4024,62 @@ mod tests {
         let last = AssembleReport { k: 151, unitigs: 3, node_depth: 22.0, ..Default::default() };
         let scored = vec![sc(1, 4, 15_000, 201), sc(0, 3, 15_667, 151)];
         assert_eq!(ladder_choice(&scored, &last, 22.0), None);
+    }
+
+    #[test]
+    fn shallow_component_guards_repeat_inflated_depth_without_keeping_true_shallow() {
+        let mut count = Vec::new();
+        let mut mk_unitig = |steps: usize, depth_c: u32| {
+            let start = count.len();
+            let mut nodes = vec![((start, true), 0)];
+            count.push(depth_c);
+            for i in 1..=steps {
+                nodes.push(((start + i, true), 50));
+                count.push(depth_c);
+            }
+            (Unitig { nodes, circular: false, close: 0 }, start..count.len())
+        };
+        // Case A: 1x organelle (205-220x across 4 unitigs) + 2x repeat (450x) + genuine 1x edge (150x)
+        // + shallow nuclear NUMT (30x), with `--depth-reference` inflated to 535x.
+        let (u0, _) = mk_unitig(100, 220);
+        let (u1, _) = mk_unitig(100, 210);
+        let (u2, _) = mk_unitig(100, 215);
+        let (u3, _) = mk_unitig(40, 205);
+        let (u4, _) = mk_unitig(40, 450); // 2x repeat
+        let (u5, r5) = mk_unitig(40, 150); // genuine 1x edge at 150x (< 0.3*535=160.5)
+        let (u6, r6) = mk_unitig(40, 30); // shallow 2-unitig NUMT component at 30x (< 0.3*215=64.5)
+        let (u7, r7) = mk_unitig(40, 30);
+        let unitigs = vec![u0, u1, u2, u3, u4, u5, u6, u7];
+        let links = [(((6, true), (7, true)), 10)];
+        let kmer = vec![b'A'; 101];
+        let kmers: Vec<&[u8]> = vec![kmer.as_slice(); count.len()];
+        let mut alive = vec![true; count.len()];
+        let mut stats = CleanStats::default();
+        let mut audit = Vec::new();
+        clean(
+            &unitigs,
+            &links,
+            &count,
+            101,
+            535.0,
+            &kmers,
+            &mut alive,
+            &mut stats,
+            &mut audit,
+            false,
+            None,
+            None,
+        );
+        assert!(alive[r5.start], "150x genuine 1x component must survive 2x-inflated depth 535");
+        assert!(!alive[r6.start] && !alive[r7.start], "30x shallow NUMT component must still be removed");
+        assert_eq!(stats.shallow_component_removed, 2);
+
+        // Case B: normal depth=100 graph with 60% shallow 25x component (< 0.3*100) must ignore the <30x
+        // tail when computing shallow_reference_depth and remove the 25x shallow component.
+        let dp_b = vec![100.0, 25.0, 25.0];
+        let len_b = vec![2_000, 3_000, 3_000];
+        let rem_b = vec![false; 3];
+        assert_eq!(shallow_reference_depth(&dp_b, &len_b, &rem_b, 404, 100.0), 100.0);
     }
 
 }
