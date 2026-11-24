@@ -4069,6 +4069,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         );
         assert!(alive[r5.start], "150x genuine 1x component must survive 2x-inflated depth 535");
         assert!(!alive[r6.start] && !alive[r7.start], "30x shallow NUMT component must still be removed");
