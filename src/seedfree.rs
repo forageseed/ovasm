@@ -523,9 +523,17 @@ const MIN_SINGLE_COPY_PEAK: u32 = 10;
 /// of neighboring copy numbers as integer ratios.
 const COPY_RATIO_TOLERANCE: f64 = 1.0 / 3.0;
 
+/// Copy multiples a low peak may stand for. About two is the two-copy spectrum that
+/// `extension_nuclear` already handles (Lespedeza; also Musa_hybrid 46/24, Linaria_vulgaris
+/// 30/15, Potentilla_sterilis 43/25, Rosa_spinosissima 35/19 and 71/38, ERR18024806 34/18), so a
+/// polyploid low peak needs three to eight (alfalfa SRR31693282: 48/13 = 3.69 fits four).
+const MIN_LOW_PEAK_COPIES: u32 = 3;
+const MAX_LOW_PEAK_COPIES: u32 = 8;
+
 fn copy_multiple(ratio: f64) -> Option<u32> {
     let nearest = ratio.round();
-    ((2.0..=8.0).contains(&nearest) && (ratio - nearest).abs() <= COPY_RATIO_TOLERANCE)
+    let copies = f64::from(MIN_LOW_PEAK_COPIES)..=f64::from(MAX_LOW_PEAK_COPIES);
+    (copies.contains(&nearest) && (ratio - nearest).abs() <= COPY_RATIO_TOLERANCE)
         .then_some(nearest as u32)
 }
 const PEAK_SHOULDER_SIGMA: f64 = 2.0;
@@ -545,6 +553,8 @@ fn candidate_single_copy_peak(
     if mode < MIN_SINGLE_COPY_PEAK || f64::from(read_depth) <= ratio_min * f64::from(mode) {
         return None;
     }
+    // Only a resolved multiple of three to eight copies; ~2x is the two-copy rule's case.
+    copy_multiple(f64::from(read_depth) / f64::from(mode))?;
     let count = |depth| kmers.get(&depth).copied().unwrap_or(0);
     // Roughly one count standard deviation on either side; compare disjoint shoulders.
     let radius = f64::from(mode).sqrt() as u32;
@@ -1572,14 +1582,32 @@ mod tests {
     }
 
     #[test]
-    fn copy_ratios_fit_diploids_through_octoploids() {
-        for copies in 2..=8 {
+    fn copy_ratios_fit_triploids_through_octoploids() {
+        for copies in 3..=8 {
             assert_eq!(copy_multiple(f64::from(copies)), Some(copies));
         }
         assert_eq!(copy_multiple(48.0 / 13.0), Some(4));
-        for ratio in [1.0, 2.5, 3.5, 8.5, 9.0] {
+        for ratio in [1.0, 2.0, 2.5, 3.5, 8.5, 9.0] {
             assert_eq!(copy_multiple(ratio), None);
         }
+        // Two-copy spectra stay with `extension_nuclear`.
+        for (read, low) in [(46, 24), (30, 15), (43, 25), (35, 19), (71, 38), (34, 18)] {
+            assert_eq!(copy_multiple(f64::from(read) / f64::from(low)), None, "{read}/{low}");
+        }
+    }
+
+    #[test]
+    fn two_copy_ratio_is_not_a_low_peak() {
+        // A resolved mode at 24x with high-band mass: 46/24 (Musa_hybrid) is two copies.
+        let mut hist: FxHashMap<u32, u64> = (3..=40)
+            .map(|d| (d, if (17..=31).contains(&d) { 500 } else { 100 }))
+            .collect();
+        hist.insert(46, 1000);
+        hist.insert(72, 1000);
+        let estimate = |reads| candidate_single_copy_peak(&hist, 24, reads, 64, 100_000);
+        assert_eq!(estimate(46), None);
+        // The same spectrum is a low peak at three copies.
+        assert_eq!(estimate(72), Some(24));
     }
 
     #[test]
@@ -1591,8 +1619,11 @@ mod tests {
         assert_eq!(estimate(&hist, 13), None);
         assert_eq!(estimate(&hist, 26), None); // No high-band mass around 26x yet.
         hist.insert(26, 400);
-        assert_eq!(estimate(&hist, 26), Some(13));
+        // Two copies (26/13) are not a polyploid low peak even with high-band mass.
+        assert_eq!(estimate(&hist, 26), None);
         hist.remove(&26);
+        // Three copies with high-band mass (48 lies in 39x's band).
+        assert_eq!(estimate(&hist, 39), Some(13));
         assert_eq!(candidate_single_copy_peak(&hist, 13, 48, 64, 1_000_000), None);
         hist.insert(5, 350);
         assert_eq!(estimate(&hist, 48), None);

@@ -488,6 +488,9 @@ struct ScanResult {
     /// copy ratios.
     tandem_judged: Vec<TargetCounts>,
     tandem_ratios: Vec<Vec<f32>>,
+    /// Distinct original target-exclusive seed k-mers over every recruited read, when the pass
+    /// collected them (`Writes::anchors`). The depth sample alone undercounts breadth.
+    anchor_kmers: Option<Vec<FxHashSet<u64>>>,
 }
 
 /// Reads per depth estimate. A median of 2,000 read depths is within a few percent, and the
@@ -858,6 +861,9 @@ struct Writes<'a> {
     pt_guarded_targets: u8,
     /// Bitmask of `plastid` targets.
     pt_targets_mask: u8,
+    /// Original seed bait whose target-exclusive k-mers are counted over every recruited read
+    /// (`ScanResult::anchor_kmers`); only while the recruit growth guard is active.
+    anchors: Option<&'a BaitSet>,
 }
 
 /// Most mates of a target's reads a pass keeps for its extension (`MateReach`), a uniform
@@ -1018,6 +1024,7 @@ fn scan(
         tandem: 0,
         tandem_judged: vec![TargetCounts::default(); n_targets],
         tandem_ratios: vec![Vec::new(); n_targets],
+        anchor_kmers: w.anchors.map(|_| vec![FxHashSet::default(); n_targets]),
     };
     let (mut t_wait, mut t_par, mut t_serial, mut t_check, mut n_batches) = (0f64, 0f64, 0f64, 0f64, 0u64);
     let scan_start = Instant::now();
@@ -1300,6 +1307,11 @@ fn scan(
                         out.recruited[t].reads += 1;
                         out.recruited[t].bases += len;
                         out.all_sample[t].offer(key, &rec.seq);
+                        if let (Some(a), Some(seen)) = (w.anchors, out.anchor_kmers.as_mut()) {
+                            let bit = 1u8 << t;
+                            seen[t].extend(CanonicalKmers::new(&rec.seq, a.k)
+                                .map(|(_, km)| km).filter(|&km| a.get(km) == bit));
+                        }
                         if fresh {
                             out.fresh[t].reads += 1;
                             out.fresh[t].bases += len;
@@ -2879,6 +2891,25 @@ pub(crate) fn anchor_breadth(anchors: &BaitSet, target: usize, sample: &[&[u8]])
     }).reduce(FxHashSet::default, |mut a, b| { a.extend(b); a }).len()
 }
 
+/// Original-anchor breadth of a pass's recruited reads: exact over all of them when the pass
+/// collected it, or from the depth sample when that sample holds every read. A capped sample
+/// (`DEPTH_SAMPLE`) undercounts breadth, so it is no evidence against growth (`None`).
+fn observed_anchor_breadth(res: &ScanResult, anchors: &BaitSet, t: usize) -> Option<usize> {
+    if let Some(seen) = &res.anchor_kmers {
+        return Some(seen[t].len());
+    }
+    (res.recruited[t].reads <= DEPTH_SAMPLE as u64)
+        .then(|| anchor_breadth(anchors, t, &res.all_sample[t].reads()))
+}
+
+/// The recruit growth guard and its rollback are part of the polyploid depth policy: they apply
+/// only when the depth gate resolved a low single-copy peak (`single_copy_peak_depth`). Without
+/// one, recruitment is unchanged, since ordinary first-round expansions often exceed fourfold
+/// (Euphaedusa cox1 seed, short reads: 0.28 -> 2.56 Mb with the seed already covered).
+pub(crate) fn growth_guard_active(gate: Option<&DepthGate>) -> bool {
+    gate.is_some_and(|g| g.report.single_copy_peak_depth.is_some())
+}
+
 struct AcceptedBait {
     bait: BaitSet,
     tandem_core: Vec<Option<f64>>,
@@ -3124,6 +3155,7 @@ pub(crate) fn run_with_options_and_gate(
                 mates: mates.as_ref(),
                 pt_guarded_targets,
                 pt_targets_mask,
+                anchors: anchors.as_ref().filter(|_| growth_guard_active(gate.as_ref())),
             },
             replay.as_mut(),
             delta.as_ref(),
@@ -3137,14 +3169,20 @@ pub(crate) fn run_with_options_and_gate(
 
         // Inspect the trial before letting it change depth, seed the frontier, or
         // bootstrap another round. An enlarged bait is not independent evidence.
-        if let (Some(prior), Some(anchors)) = (&result, &anchors) {
+        let guarded = accepted_bait.is_some() && growth_guard_active(gate.as_ref());
+        if let (Some(prior), Some(anchors), true) = (&result, &anchors, guarded) {
             let rejected: Vec<_> = (0..n_targets).filter_map(|t| {
                 let (old, new) = (prior.recruited[t].bases, res.recruited[t].bases);
                 if !excessive_recruit_growth(old, new) {
                     return None;
                 }
-                let a = anchor_breadth(anchors, t, &prior.all_sample[t].reads());
-                let b = anchor_breadth(anchors, t, &res.all_sample[t].reads());
+                let (Some(a), Some(b)) = (
+                    observed_anchor_breadth(prior, anchors, t),
+                    observed_anchor_breadth(&res, anchors, t),
+                ) else {
+                    eprintln!("[ovasm] {}: pass {} recruited bases {old} -> {new}; original anchor breadth not observed on every read, growth not judged", bait.targets[t].name, it + 1);
+                    return None;
+                };
                 eprintln!("[ovasm] {}: pass {} recruited bases {old} -> {new}, original anchor breadth {a} -> {b}", bait.targets[t].name, it + 1);
                 (!anchor_growth_supports(old, new, a, b)).then(|| format!(
                     "{}: rejected pass {}: recruited bases {old} -> {new} exceed the {}x growth limit without matching original-anchor coverage ({a} -> {b}); retained the preceding pass",
@@ -3169,6 +3207,7 @@ pub(crate) fn run_with_options_and_gate(
                     &Writes {
                         out_dir: &cfg.out_dir, numt_path: &numt_path, used: &used,
                         keep: None, mates: None, pt_guarded_targets: 0, pt_targets_mask,
+                        anchors: None,
                     },
                     None, None, false, None, None, restored_tandem.as_ref(),
                     ScanPolicies { admission: admission.as_mut(), exclusions: exclusions.as_mut(), pass: None },
@@ -3187,15 +3226,14 @@ pub(crate) fn run_with_options_and_gate(
             eprintln!("[ovasm] profile iteration {} pre-scan+scan {:.1}s", it + 1, t0.elapsed().as_secs_f64());
         }
         let last = it + 1 == cfg.iterations.max(1);
-        if !last {
-            accepted_bait = Some(AcceptedBait {
-                bait: bait.snapshot(), tandem_core: tandem_core.clone(), tandem_admit: tandem_admit.clone(),
-                core_depth: Vec::new(),
-            });
-        }
         if gate.is_none() && wants_gate && (!last || cfg.max_read_depth.is_some()) {
             gate = Some(build_gate(&mut cfg, replay.as_ref(), gate_sketch.take(), &mut warnings)?);
         }
+        // The rollback point exists only where the growth guard can use it.
+        accepted_bait = (!last && anchors.is_some() && growth_guard_active(gate.as_ref())).then(|| AcceptedBait {
+            bait: bait.snapshot(), tandem_core: tandem_core.clone(), tandem_admit: tandem_admit.clone(),
+            core_depth: Vec::new(),
+        });
         let mut depths = pass_depths(gate.as_ref(), &res);
         // bait k-mers each target's frontier walk added (`kmer_frontier`)
         let mut walked = vec![0usize; n_targets];
@@ -4187,6 +4225,7 @@ pub(crate) fn run_with_options_and_gate(
                 mates: None,
                 pt_guarded_targets: 0,
                 pt_targets_mask: plastid_targets_mask(&bait),
+                anchors: None,
             },
             replay.as_mut(),
             None,
@@ -4323,7 +4362,9 @@ pub(crate) fn run_with_options_and_gate(
             name: target.name.clone(),
             recruited_reads: counts.reads + added.reads,
             recruited_bases: counts.bases + added.bases,
-            seed_anchor_kmers: report_anchors.map(|a| anchor_breadth(a, t, &res.all_sample[t].reads())),
+            // Exact only when the depth sample holds every recruited read; otherwise unreported.
+            seed_anchor_kmers: report_anchors.filter(|_| res.recruited[t].reads <= DEPTH_SAMPLE as u64)
+                .map(|a| anchor_breadth(a, t, &res.all_sample[t].reads())),
             seed_length: target.seed_length,
             estimated_depth: if target.seed_length > 0 {
                 (counts.bases + added.bases) as f64 / target.seed_length as f64
@@ -6151,12 +6192,37 @@ mod tests {
         let t = bait.target("mitochondrion").unwrap();
         bait.add_sequence(t, &seed);
         bait.targets[t].seed_length = seed.len() as u64;
+        // A gate with or without a resolved low single-copy peak (48/13, the alfalfa spectrum).
+        let gate = |low_peak: bool| {
+            let mut g = DepthGate::long_reads(std::slice::from_ref(&fa)).unwrap();
+            g.set_nuclear_depth(48, "reads");
+            g.report.single_copy_peak_depth = low_peak.then_some(13);
+            g
+        };
         for replay in [false, true] {
-            let mut cfg = test_config(&fa, dir.join(format!("out{replay}")), 3, false);
-            if replay {
-                cfg.replay_dir = Some(dir.join("cache"));
+            let config = |label: &str, low_peak: Option<bool>| {
+                let mut cfg = test_config(&fa, dir.join(format!("{label}{replay}")), 3, false);
+                if replay {
+                    cfg.replay_dir = Some(dir.join(format!("cache-{label}")));
+                }
+                if let Some(low_peak) = low_peak {
+                    // Final downsampling only; a bound this high keeps every read.
+                    cfg.max_read_depth = Some(1e9);
+                    cfg.precomputed_gate = Some(gate(low_peak));
+                }
+                cfg
+            };
+            // No low peak, with no gate or an ordinary one: the jump is recruited as before.
+            for (label, low_peak) in [("plain", None), ("ordinary", Some(false))] {
+                let report = run(bait.clone(), config(label, low_peak)).unwrap();
+                assert!(!report.warnings.iter().any(|s| s.contains("rejected pass")), "{label}");
+                assert_ne!(report.outputs[t].stop_reason, "recruit_growth_guard", "{label}");
+                assert!(report.iterations_run > 1, "{label}");
+                assert!(report.outputs[t].recruited_reads > 3, "{label}");
+                assert!(count_reads(&report.outputs[t].output, b'n') > 0, "{label}");
             }
-            let report = run(bait.clone(), cfg).unwrap();
+            // A low peak: the jump without broader original-anchor coverage rolls back.
+            let report = run(bait.clone(), config("low", Some(true))).unwrap();
             assert!(report.warnings.iter().any(|s| s.contains("rejected pass 2")));
             assert_eq!(report.iterations_run, 1);
             assert_eq!(report.outputs[t].recruited_reads, 3);
@@ -6164,6 +6230,21 @@ mod tests {
             assert_eq!(count_reads(&report.outputs[t].output, b'o'), 3);
             assert_eq!(count_reads(&report.outputs[t].output, b'n'), 0);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn growth_guard_needs_a_low_single_copy_peak() {
+        let dir = std::env::temp_dir().join(format!("ovasm-guard-scope-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let fa = dir.join("reads.fa");
+        std::fs::write(&fa, format!(">r\n{}\n", std::str::from_utf8(&pseudo_random(2_000, 5)).unwrap())).unwrap();
+        let mut g = DepthGate::long_reads(&[fa]).unwrap();
+        assert!(!growth_guard_active(None));
+        g.set_nuclear_depth(48, "reads");
+        assert!(!growth_guard_active(Some(&g)));
+        g.report.single_copy_peak_depth = Some(13);
+        assert!(growth_guard_active(Some(&g)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -7497,6 +7578,7 @@ mod tests {
             mates: None,
             pt_guarded_targets: 0,
             pt_targets_mask: plastid_targets_mask(&bait),
+            anchors: None,
         };
         let res = scan(&[fa], &bait, &p, &w, None, None, false, None, None, None, ScanPolicies { admission: None, exclusions: None, pass: None }).unwrap();
         assert_eq!(res.recruited[mt].reads, 1);
