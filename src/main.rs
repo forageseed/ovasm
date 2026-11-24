@@ -13,6 +13,7 @@ mod exact_placements;
 mod frontier;
 mod gpu;
 mod genotype;
+mod graph_end_addback;
 mod hp_polish;
 mod span_fill;
 mod tile_polish;
@@ -2105,6 +2106,9 @@ struct LinearizeArgs {
     /// multi-circle cover that pass the isoform rule to `<out-fasta stem>.isoforms.fasta`.
     #[arg(long)]
     master_circle: bool,
+    /// Internal policy for a graph-end add-back retry.
+    #[arg(long, hide = true)]
+    rescued_repeat_copies: bool,
 }
 
 fn linearize(args: LinearizeArgs) -> Result<()> {
@@ -2125,6 +2129,7 @@ fn linearize(args: LinearizeArgs) -> Result<()> {
         &args.out_json,
         args.phases.as_deref(),
         args.out_candidate_fasta.as_deref(),
+        args.rescued_repeat_copies,
     )?;
     eprintln!(
         "[ovasm] {} anchors, {} bridges, {} components, {} candidates; {} molecules{}",
@@ -2909,7 +2914,8 @@ impl Preset {
 pub(crate) fn run_recruit_with_gate(
     argv: &[std::ffi::OsString],
     precomputed_gate: Option<crate::seedfree::DepthGate>,
-) -> Result<Option<crate::seedfree::DepthGate>> {
+    retain_assembly_pools: bool,
+) -> Result<recruit::RecruitmentEvidence> {
     let name = argv[1..3]
         .iter()
         .map(|a| a.to_string_lossy())
@@ -2918,22 +2924,23 @@ pub(crate) fn run_recruit_with_gate(
     let cli = Cli::try_parse_from(argv)
         .map_err(|e| anyhow::anyhow!("internal: bad arguments for `ovasm {name}`: {e}"))?;
     match cli.command {
-        Command::Find(FindCommand::Recruit(args)) => recruit_with_gate(args, precomputed_gate)
+        Command::Find(FindCommand::Recruit(args)) => recruit_with_gate(args, precomputed_gate, retain_assembly_pools)
             .with_context(|| format!("`ovasm {name}` failed")),
         other => dispatch(other)
             .with_context(|| format!("`ovasm {name}` failed"))
-            .map(|()| None),
+            .map(|()| recruit::RecruitmentEvidence::default()),
     }
 }
 
 fn recruit(args: RecruitArgs) -> Result<()> {
-    recruit_with_gate(args, None).map(|_| ())
+    recruit_with_gate(args, None, false).map(|_| ())
 }
 
 fn recruit_with_gate(
     args: RecruitArgs,
     precomputed_gate: Option<crate::seedfree::DepthGate>,
-) -> Result<Option<crate::seedfree::DepthGate>> {
+    retain_assembly_pools: bool,
+) -> Result<recruit::RecruitmentEvidence> {
     if let Some(m) = args.max_read_methylation {
         anyhow::ensure!((0.0..=1.0).contains(&m), "--max-read-methylation must be in [0, 1]");
     }
@@ -3010,7 +3017,7 @@ fn recruit_with_gate(
         bait.k,
         bait.targets.iter().map(|t| &t.name).collect::<Vec<_>>()
     );
-    let (report, built_gate) = recruit::run_with_options_and_gate(
+    let (report, evidence) = recruit::run_with_options_and_gate(
         bait,
         recruit::RecruitConfig {
             bait_growth_guard: false,
@@ -3052,6 +3059,7 @@ fn recruit_with_gate(
         args.frontier_audit,
         args.read_admission_manifest.as_deref(),
         args.read_source_exclusions.as_deref(),
+        retain_assembly_pools,
     )?;
     for o in &report.outputs {
         let depth = match (o.read_depth, o.implied_size) {
@@ -3076,7 +3084,7 @@ fn recruit_with_gate(
     if filt_r > 0 {
         eprintln!("[ovasm] recruit: filtered {filt_r} hypermethylated BAM reads ({filt_b} bp)");
     }
-    Ok(built_gate)
+    Ok(evidence)
 }
 
 /// Run one subcommand; `pipeline` runs its stages through this too.

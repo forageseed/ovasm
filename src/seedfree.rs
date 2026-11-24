@@ -875,6 +875,71 @@ impl DepthGate {
             .map(|km| self.sketch.counts.get(km).copied().unwrap_or(0))
             .collect()
     }
+
+    /// True if `seq`'s supported sampled k-mers (`d >= 2`) have at least `min_supported` entries
+    /// and lie uniformly within `[lo, hi]` (`median in [lo, hi]` and `q90 <= hi`).
+    pub fn slice_in_depth_band(
+        &self,
+        seq: &[u8],
+        lo: f64,
+        hi: f64,
+        min_supported: usize,
+    ) -> bool {
+        let mut depths: Vec<u32> = sampled(seq, self.params.k, self.threshold)
+            .filter_map(|km| self.sketch.counts.get(&km).copied().filter(|&d| d >= 2))
+            .collect();
+        Self::depths_in_band(&mut depths, lo, hi, min_supported)
+    }
+
+    fn depths_in_band(depths: &mut [u32], lo: f64, hi: f64, min_supported: usize) -> bool {
+        if depths.len() < min_supported.max(1) {
+            return false;
+        }
+        depths.sort_unstable();
+        let median = depths[((depths.len() - 1) as f64 * 0.50).round() as usize] as f64;
+        let q90 = depths[((depths.len() - 1) as f64 * 0.90).round() as usize] as f64;
+        median >= lo && median <= hi && q90 <= hi
+    }
+
+    /// True if `seq`'s supported sampled k-mers (`d >= 2`) are uniformly within `[lo, hi]`
+    /// (`median in [lo, hi]` and `q90 <= hi`) AND its sampled k-mers hitting `is_pt` (`d >= 2`)
+    /// stay at mitochondrial depth (`p90 <= hi`). Rejects mixed `mt + pt` reads whose median
+    /// sits at mitochondrial depth while carrying a `d_pt` plastid tail.
+    pub fn pt_kmers_at_mt_depth(
+        &self,
+        seq: &[u8],
+        lo: f64,
+        hi: f64,
+        is_pt: impl Fn(u64) -> bool,
+    ) -> bool {
+        let mut all_d: Vec<u32> = Vec::new();
+        let mut pt_seq: Vec<u32> = Vec::new();
+        for km in sampled(seq, self.params.k, self.threshold) {
+            let d = self.sketch.counts.get(&km).copied().unwrap_or(0);
+            if d >= 2 {
+                all_d.push(d);
+                if is_pt(km) {
+                    pt_seq.push(d);
+                }
+            }
+        }
+        if !Self::depths_in_band(&mut all_d, lo, hi, 1) {
+            return false;
+        }
+        // Require positive depth evidence on the plastid-marked interval itself (an unmeasured
+        // tail must never be accepted merely because the mitochondrial body passed).
+        if pt_seq.len() < 3 {
+            return false;
+        }
+        // Reject any localized contiguous high-depth plastid segment even when it is a minority of
+        // the sampled plastid positions (reverse-complement invariant via `windows(3)`).
+        if pt_seq.windows(3).any(|w| w.iter().all(|&d| d as f64 > hi)) {
+            return false;
+        }
+        pt_seq.sort_unstable();
+        let pt_q90 = pt_seq[((pt_seq.len() - 1) as f64 * 0.90).round() as usize] as f64;
+        pt_q90 <= hi
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1525,5 +1590,65 @@ mod tests {
         assert_eq!(peaks.len(), 2, "{peaks:?}");
         assert!((2f64.powf(peaks[0]) - 40.0).abs() < 10.0);
         assert!((2f64.powf(peaks[1]) - 240.0).abs() < 60.0);
+    }
+
+    #[test]
+    fn pt_kmers_at_mt_depth_requires_pt_samples_and_rejects_local_high_depth_tail() {
+        let dir = std::env::temp_dir().join(format!("ovasm-pt-depth-c3b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seq_gen = |len: usize, mut s: u64| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    b"ACGT"[((s >> 60) & 3) as usize]
+                })
+                .collect()
+        };
+        let body = seq_gen(8_000, 301);
+        let tail_low = seq_gen(4_000, 302);
+        let tail_high = seq_gen(1_500, 303);
+        let tail_unmeasured = seq_gen(1_500, 304);
+        let fa = dir.join("reads.fa");
+        let mut text = String::new();
+        for i in 0..20 {
+            text.push_str(&format!(">b{i}\n{}\n", std::str::from_utf8(&body).unwrap()));
+        }
+        for i in 0..20 {
+            text.push_str(&format!(">tl{i}\n{}\n", std::str::from_utf8(&tail_low).unwrap()));
+        }
+        for i in 0..120 {
+            text.push_str(&format!(">th{i}\n{}\n", std::str::from_utf8(&tail_high).unwrap()));
+        }
+        std::fs::write(&fa, text).unwrap();
+        let gate = DepthGate::long_reads(&[fa]).unwrap();
+
+        let body_kmers: rustc_hash::FxHashSet<u64> = sampled(&body, gate.params.k, gate.threshold).collect();
+        // No plastid samples in sketch -> must return false (C3b #3)
+        let r_unmeasured: Vec<u8> = [body.as_slice(), tail_unmeasured.as_slice()].concat();
+        assert!(
+            !gate.pt_kmers_at_mt_depth(&r_unmeasured, 10.0, 40.0, |km| !body_kmers.contains(&km)),
+            "unmeasured plastid tail must not pass pt_kmers_at_mt_depth"
+        );
+
+        // Uniform mt-depth plastid interval -> must pass
+        let r_low: Vec<u8> = [body.as_slice(), tail_low.as_slice()].concat();
+        assert!(
+            gate.pt_kmers_at_mt_depth(&r_low, 10.0, 40.0, |km| !body_kmers.contains(&km)),
+            "well-sampled mt-depth plastid interval must pass"
+        );
+
+        // Minority localized 120x plastid tail at end of 20x plastid interval -> must fail on both strands (C3b #4)
+        let r_mixed: Vec<u8> = [body.as_slice(), tail_low.as_slice(), tail_high.as_slice()].concat();
+        assert!(
+            !gate.pt_kmers_at_mt_depth(&r_mixed, 10.0, 40.0, |km| !body_kmers.contains(&km)),
+            "localized high-depth plastid tail must fail even below global q90"
+        );
+        let r_mixed_rc: Vec<u8> = crate::evidence::revcomp(&r_mixed);
+        assert!(
+            !gate.pt_kmers_at_mt_depth(&r_mixed_rc, 10.0, 40.0, |km| !body_kmers.contains(&km)),
+            "reverse complement must match rejection"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
