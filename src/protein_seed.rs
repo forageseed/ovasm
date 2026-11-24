@@ -327,14 +327,21 @@ pub struct WholeReadScan {
     pub bases: u64,
     /// Seed reads per organelle (cropped to their genes and flanks, as cluster seeds).
     pub seed_reads: FxHashMap<&'static str, usize>,
-    /// Of those, the reads the depth gate calls organelle-like (sketch depth above its threshold).
+    /// Eligible gene-supported crops before depth rejection or the output cap, when the
+    /// conservative two-population policy applies. Otherwise use the legacy seed counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gene_supported_crops: Option<FxHashMap<&'static str, usize>>,
+    /// A lower-depth cohort corroborated by the protein scan, not by nuclear peaks alone.
+    #[serde(skip_serializing_if = "FxHashMap::is_empty")]
+    recovered_cohorts: FxHashMap<&'static str, CropRecoveryReport>,
+    /// Of the evaluated crops, those called organelle-like (sketch depth above the gate).
     /// The scan runs when no depth cluster was seeded, which happens for two reasons: the organelle
     /// is no deeper than the nucleus, or it is deep but its clusters' sampled reads called no class
     /// (Acanthosoma haemorrhoidale: mitochondrion at 312x over a 4x nucleus, clusters called none).
     /// Only the first is shallow.
     pub seed_reads_above_gate: FxHashMap<&'static str, usize>,
-    /// Of those, the reads whose median sketch depth reaches the gate's organelle threshold
-    /// (`seed_at_gate_depth`), uniformly deep or not.
+    /// Of the evaluated crops, those whose median sketch depth reaches the organelle threshold
+    /// (`whole_read_seed_depth`), uniformly deep or not.
     pub seed_reads_at_gate_depth: FxHashMap<&'static str, usize>,
     /// The depth gate's nuclear peak stands for less sequence than a nuclear genome
     /// (`seedfree::MIN_NUCLEAR_GENOME`): the nucleus does not show in the sketch, and the gate's
@@ -351,15 +358,38 @@ struct WholeReadGeneEvidence {
     gene_set_evidence: Vec<GeneSetEvidence>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct CropRecoveryReport {
+    floor: f64,
+    sub_global_crops: usize,
+    recovered: bool,
+}
+
+/// A second seed threshold can be considered only for copy-compatible spectra.
+const COLLAPSED_SEED_MARGIN: f64 = 1.1;
+const MIN_RECOVERY_CROPS: usize = 20;
+
+fn recovery_floor(gate: &DepthGate) -> Option<f64> {
+    gate.copy_ratio()?.1?;
+    let single = f64::from(gate.report.single_copy_peak_depth?);
+    let floor = (gate.report.depth_fold * single)
+        .max(COLLAPSED_SEED_MARGIN * f64::from(gate.nuclear_peak_depth));
+    (floor < gate.organelle_min_depth).then_some(floor)
+}
+
+fn supported_recovery(sub_global: usize, eligible: usize) -> bool {
+    sub_global >= MIN_RECOVERY_CROPS && sub_global > eligible / 2
+}
+
 impl WholeReadScan {
-    /// Some organelle has seeds, and at most half of them pass the depth gate or the gate has no
+    /// Some organelle has gene-supported crops, and at most half pass the depth gate or it has no
     /// nucleus to judge them against. Gliophorus irrigatus (organelle ~10x; nuclear peak 2x
     /// standing for 0.8 Mb): 13 of 21 cropped seeds passed a 6x threshold, recruitment was
     /// gated over the usual passes and took in nuclear repeats above it (59 molecules, 927 kb,
     /// none of the 46.5 kb mitochondrion); judged shallow, 27 kb of it at 99.7% identity.
     ///
     /// Nor is an organelle shallow whose seeds mostly stand at the gate's threshold by their median
-    /// depth, though not nine tenths of their k-mers (`seed_at_gate_depth`): a seed read is the
+    /// depth, though not nine tenths of their k-mers (`whole_read_seed_depth`): a seed read is the
     /// organelle by its genes, so its depth is the organelle's. Ceratobasidium cereale (PMAT2
     /// benchmark, 0.33 Gb: mitochondrion of 153 kb at 12-38x, nuclear peak 8x over 26 Mb,
     /// threshold 24x): none of 84 seeds was uniformly above 24x; called shallow and recruited in
@@ -367,7 +397,8 @@ impl WholeReadScan {
     /// take 231 reads, 223 of the 249 mitochondrial ones. Orcinus orca and Acipenser ruthenus
     /// (mitochondrion 3x and 7x, as deep as the nucleus) have their seeds below the threshold.
     fn shallow(&self) -> bool {
-        self.seed_reads.iter().any(|(o, &n)| {
+        let eligible = self.gene_supported_crops.as_ref().unwrap_or(&self.seed_reads);
+        eligible.iter().any(|(o, &n)| {
             let above = |m: &FxHashMap<&'static str, usize>| m.get(o).copied().unwrap_or(0);
             n > 0
                 && (self.gate_without_nucleus
@@ -375,21 +406,40 @@ impl WholeReadScan {
                         && 2 * above(&self.seed_reads_at_gate_depth) <= n))
         })
     }
+
+    /// Count evidence independently of export. Keep the legacy capped scan for
+    /// ordinary spectra; with depth rejection, assess every eligible crop.
+    fn consider_seed(&mut self, gate: &DepthGate, class: &'static str, crop: &[u8]) -> (bool, Option<f64>) {
+        let written = self.seed_reads.entry(class).or_default();
+        if let Some(eligible) = &mut self.gene_supported_crops {
+            *eligible.entry(class).or_default() += 1;
+        } else if *written >= WHOLE_READ_MAX_SEEDS {
+            return (false, None);
+        }
+        let (admitted, above, at_depth, median) = whole_read_seed_depth(gate, crop);
+        if above {
+            *self.seed_reads_above_gate.entry(class).or_default() += 1;
+        }
+        if at_depth {
+            *self.seed_reads_at_gate_depth.entry(class).or_default() += 1;
+        }
+        if admitted && *written < WHOLE_READ_MAX_SEEDS {
+            *written += 1;
+            (true, median)
+        } else {
+            (false, median)
+        }
+    }
 }
 
-/// Whether a whole-read seed, the span `lo..hi` of `seq` (`crop`), is organelle-like by the depth
-/// gate: judged on the seed itself, since a read that is partly nuclear is not organelle-like
-/// along its whole length however deep its organelle part (Gliophorus irrigatus: 6 of 21 whole
-/// reads above the gate, the organelle 10x over a 2x nucleus; called shallow, recruited ungated
-/// in one pass, 7 reads from the cropped seeds).
-fn seed_above_gate(gate: &DepthGate, seq: &[u8], lo: usize, hi: usize) -> bool {
-    gate.profile(&seq[lo..hi]).is_some_and(|d| d.organelle_like)
-}
-
-/// Whether a whole-read seed, the span `lo..hi` of `seq`, stands at the gate's organelle threshold
-/// by its median depth (`WholeReadScan::shallow`).
-fn seed_at_gate_depth(gate: &DepthGate, seq: &[u8], lo: usize, hi: usize) -> bool {
-    gate.profile(&seq[lo..hi]).is_some_and(|d| d.median >= gate.organelle_min_depth)
+/// Admission and depth counters use the same conservative gate as the primary screen.
+/// Ordinary spectra can still seed a shallow organelle on gene evidence alone.
+fn whole_read_seed_depth(gate: &DepthGate, crop: &[u8]) -> (bool, bool, bool, Option<f64>) {
+    let profile = gate.profile(crop);
+    let at_depth = profile.as_ref().is_some_and(|d| d.median >= gate.organelle_min_depth);
+    let admitted = gate.report.single_copy_peak_depth.is_none() || at_depth;
+    let above = admitted && profile.as_ref().is_some_and(|d| d.organelle_like);
+    (admitted, above, at_depth, profile.map(|d| d.median))
 }
 
 /// Distinct genes of its class a read needs in the whole-read scan. Without the depth gate a
@@ -410,6 +460,13 @@ impl ProteinSeedReport {
     /// the depth gate (the gate's own test, applied to the organelle's own reads).
     pub fn shallow(&self) -> bool {
         self.whole_read_scan.as_ref().is_some_and(WholeReadScan::shallow)
+    }
+
+    /// A shallow diagnosis must not undo conservative admission for ambiguous spectra.
+    pub(crate) fn allows_ungated_recruitment(&self) -> bool {
+        self.whole_read_scan.as_ref().is_some_and(|scan| {
+            scan.gene_supported_crops.is_none() && scan.shallow()
+        })
     }
 
     /// One line for the terminal.
@@ -2094,6 +2151,22 @@ fn write_whole_read_crop(
     Ok(())
 }
 
+fn write_seed_crop(
+    writers: &mut FxHashMap<&'static str, std::io::BufWriter<std::fs::File>>,
+    class: &'static str,
+    path_for: &impl Fn(&'static str) -> PathBuf,
+    read: &crate::recruit::Rec,
+    lo: usize,
+    hi: usize,
+) -> Result<()> {
+    use std::collections::hash_map::Entry;
+    let writer = match writers.entry(class) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(std::io::BufWriter::new(std::fs::File::create(path_for(class))?)),
+    };
+    write_whole_read_crop(writer, read, "whole_read_scan", lo, hi)
+}
+
 /// Whole reads as seeds for roles without a called depth cluster.
 fn whole_read_seeds(
     inputs: &[PathBuf],
@@ -2104,32 +2177,46 @@ fn whole_read_seeds(
     gate: &DepthGate,
     audit_gene_sets: bool,
 ) -> Result<(WholeReadScan, FxHashMap<&'static str, u64>)> {
-    let mut above: FxHashMap<&'static str, usize> = FxHashMap::default();
-    let mut at_depth: FxHashMap<&'static str, usize> = FxHashMap::default();
     let t0 = Instant::now();
+    let mut scan = WholeReadScan {
+        organelles: organelles.to_vec(),
+        reads: 0,
+        bases: 0,
+        seed_reads: organelles.iter().map(|&o| (o, 0)).collect(),
+        gene_supported_crops: gate.report.single_copy_peak_depth.map(|_| FxHashMap::default()),
+        recovered_cohorts: FxHashMap::default(),
+        seed_reads_above_gate: FxHashMap::default(),
+        seed_reads_at_gate_depth: FxHashMap::default(),
+        gate_without_nucleus: gate.report.peak_window_bases < crate::seedfree::MIN_NUCLEAR_GENOME,
+        seconds: 0.0,
+        paired_gene_evidence: None,
+    };
     let mut writers: FxHashMap<&'static str, std::io::BufWriter<std::fs::File>> = FxHashMap::default();
-    let (mut n, mut b): (FxHashMap<&'static str, usize>, FxHashMap<&'static str, u64>) =
-        Default::default();
+    let mut seed_bases: FxHashMap<&'static str, u64> = FxHashMap::default();
+    let floor = recovery_floor(gate);
+    let mut cohort_writers = FxHashMap::default();
+    let mut cohort_counts = FxHashMap::<_, (usize, u64)>::default();
+    let mut sub_global = FxHashMap::<_, usize>::default();
+    let path_for = |class| out_dir.join(format!("protein_seeds.{class}.fasta"));
+    let draft_for = |class| out_dir.join(format!(".protein_seeds.{class}.cohort.tmp"));
     let (reads, bases, paired_gene_evidence) = scan_whole_read_hits(
         inputs, panel, p, organelles, audit_gene_sets,
         |read, WholeReadHit { class, lo, hi }| {
-            let count = n.entry(class).or_insert(0);
-            if *count >= WHOLE_READ_MAX_SEEDS {
-                return Ok(());
+            let (admitted, median) = scan.consider_seed(gate, class, &read.seq[lo..hi]);
+            if let Some(d) = median.filter(|&d| floor.is_some_and(|f| d >= f)) {
+                if d < gate.organelle_min_depth {
+                    *sub_global.entry(class).or_default() += 1;
+                }
+                let (n, b) = cohort_counts.entry(class).or_default();
+                if *n < WHOLE_READ_MAX_SEEDS {
+                    write_seed_crop(&mut cohort_writers, class, &draft_for, read, lo, hi)?;
+                    *n += 1;
+                    *b += (hi - lo) as u64;
+                }
             }
-            if !writers.contains_key(class) {
-                let path = out_dir.join(format!("protein_seeds.{class}.fasta"));
-                writers.insert(class, std::io::BufWriter::new(std::fs::File::create(path)?));
-            }
-            let writer = writers.get_mut(class).expect("seed writer is present");
-            write_whole_read_crop(writer, read, "whole_read_scan", lo, hi)?;
-            *count += 1;
-            *b.entry(class).or_insert(0) += (hi - lo) as u64;
-            if seed_above_gate(gate, &read.seq, lo, hi) {
-                *above.entry(class).or_insert(0) += 1;
-            }
-            if seed_at_gate_depth(gate, &read.seq, lo, hi) {
-                *at_depth.entry(class).or_insert(0) += 1;
+            if admitted {
+                write_seed_crop(&mut writers, class, &path_for, read, lo, hi)?;
+                *seed_bases.entry(class).or_default() += (hi - lo) as u64;
             }
             Ok(())
         },
@@ -2137,23 +2224,31 @@ fn whole_read_seeds(
     for (_, mut writer) in writers {
         writer.flush()?;
     }
-    for &organelle in organelles {
-        n.entry(organelle).or_insert(0);
+    if let Some(floor) = floor {
+        for (class, mut writer) in cohort_writers {
+            writer.flush()?;
+            drop(writer);
+            let n = sub_global.get(class).copied().unwrap_or(0);
+            let eligible = scan.gene_supported_crops.as_ref().map_or(0, |m| m[class]);
+            let recovered = supported_recovery(n, eligible);
+            let draft = draft_for(class);
+            if recovered {
+                std::fs::rename(draft, path_for(class))?;
+                let (reads, bases) = cohort_counts[class];
+                scan.seed_reads.insert(class, reads);
+                seed_bases.insert(class, bases);
+            } else {
+                std::fs::remove_file(draft)?;
+            }
+            eprintln!("[ovasm] protein fallback {class}: cohort floor {floor:.1}x; {n}/{eligible} eligible crops between it and the global gate ({:.1}x); recovered={recovered}", gate.organelle_min_depth);
+            scan.recovered_cohorts.insert(class, CropRecoveryReport { floor, sub_global_crops: n, recovered });
+        }
     }
-    Ok((
-        WholeReadScan {
-            organelles: organelles.to_vec(),
-            reads,
-            bases,
-            seed_reads: n,
-            seed_reads_above_gate: above,
-            seed_reads_at_gate_depth: at_depth,
-            gate_without_nucleus: gate.report.peak_window_bases < crate::seedfree::MIN_NUCLEAR_GENOME,
-            seconds: t0.elapsed().as_secs_f64(),
-            paired_gene_evidence,
-        },
-        b,
-    ))
+    scan.reads = reads;
+    scan.bases = bases;
+    scan.seconds = t0.elapsed().as_secs_f64();
+    scan.paired_gene_evidence = paired_gene_evidence;
+    Ok((scan, seed_bases))
 }
 
 const WHOLE_READ_CANDIDATE_FILE: &str = "protein_whole_read_candidates";
@@ -2930,6 +3025,8 @@ mod tests {
             reads: 1000,
             bases: 10_000_000,
             seed_reads: seeds.iter().map(|&(o, n, _)| (o, n)).collect(),
+            gene_supported_crops: None,
+            recovered_cohorts: FxHashMap::default(),
             seed_reads_above_gate: seeds.iter().map(|&(o, _, a)| (o, a)).collect(),
             seed_reads_at_gate_depth: seeds.iter().map(|&(o, _, a)| (o, a)).collect(),
             gate_without_nucleus: false,
@@ -3012,11 +3109,70 @@ mod tests {
             !gate.profile(&read).is_some_and(|d| d.organelle_like),
             "the whole read is half nuclear"
         );
-        assert!(seed_above_gate(&gate, &read, 0, 3000), "its seed is organelle-deep");
-        assert!(!seed_above_gate(&gate, &read, 3000, 6000), "a nuclear span is not");
-        assert!(seed_at_gate_depth(&gate, &read, 0, 3000), "and at its depth by median");
-        assert!(!seed_at_gate_depth(&gate, &read, 3000, 6000));
+        let labels = |crop: &[u8]| {
+            let (admitted, above, at_depth, _) = whole_read_seed_depth(&gate, crop);
+            (admitted, above, at_depth)
+        };
+        assert_eq!(labels(&read[..3000]), (true, true, true));
+        assert_eq!(labels(&read[3000..6000]), (true, false, false));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn c25_fallback_crops_use_conservative_depth() {
+        let dir = std::env::temp_dir().join(format!("ovasm-poly-protein-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("reads.fa");
+        let seqs = [31, 41, 51].map(|seed| pseudo_random(7_000, seed));
+        let mut reads = String::new();
+        for (i, (seq, copies)) in seqs.iter().zip([45, 66, 150]).enumerate() {
+            for copy in 0..copies {
+                reads.push_str(&format!(">{i}-{copy}
+{}
+", std::str::from_utf8(seq).unwrap()));
+            }
+        }
+        std::fs::write(&path, reads).unwrap();
+        let mut gate = DepthGate::long_reads(&[path]).unwrap();
+        gate.set_nuclear_depth(48, "reads");
+        gate.report.single_copy_peak_depth = Some(13);
+        let [nuclear, ambiguous, deep] = &seqs;
+        assert_eq!(gate.organelle_min_depth, 144.0);
+        assert_eq!(gate.median_depth(nuclear), Some(45.0));
+        assert_eq!(gate.median_depth(ambiguous), Some(66.0));
+        assert_eq!(whole_read_seed_depth(&gate, ambiguous), (false, false, false, Some(66.0)));
+        assert_eq!(whole_read_seed_depth(&gate, deep), (true, true, true, Some(150.0)));
+
+        let mt = "mitochondrion";
+        let mut evidence = scan(&[]);
+        evidence.gene_supported_crops = Some(FxHashMap::default());
+        for crop in (0..100).map(|i| if i < 90 { nuclear } else { ambiguous }) {
+            assert!(!evidence.consider_seed(&gate, mt, crop).0);
+        }
+        assert!((recovery_floor(&gate).unwrap() - 52.8).abs() < 1e-9);
+        assert!(!supported_recovery(10, 100));
+        assert!(!supported_recovery(50, 100));
+        assert!(!supported_recovery(19, 20));
+        assert!(supported_recovery(444, 607));
+        assert_eq!(evidence.gene_supported_crops.as_ref().unwrap()[mt], 100);
+        assert_eq!(evidence.seed_reads[mt], 0);
+        assert!(evidence.seed_reads_at_gate_depth.is_empty());
+        assert!(evidence.shallow());
+
+        // Even if ten candidates really exceed the conservative threshold, 10/100 is shallow.
+        let mut mixed = scan(&[]);
+        mixed.gene_supported_crops = Some(FxHashMap::default());
+        for _ in 0..90 {
+            assert!(!mixed.consider_seed(&gate, mt, nuclear).0);
+        }
+        for _ in 0..10 {
+            assert!(mixed.consider_seed(&gate, mt, deep).0);
+        }
+        assert_eq!(mixed.gene_supported_crops.as_ref().unwrap()[mt], 100);
+        assert_eq!(mixed.seed_reads[mt], 10);
+        assert_eq!(mixed.seed_reads_at_gate_depth[mt], 10);
+        assert!(mixed.shallow());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

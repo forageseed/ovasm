@@ -879,6 +879,26 @@ fn target_output<'a>(report: &'a Value, organelle: &str) -> Result<&'a Value> {
     Ok(&report["outputs"][index])
 }
 
+/// Compare full recruited bases, not the cap-limited pool passed to correction. Like the
+/// in-recruit guard, this applies only when the round's depth gate resolved a low single-copy
+/// peak (`low_peak`), and only on exact anchor breadth from both rounds: a missing
+/// `seed_anchor_kmers` (more reads than the depth sample) is no evidence against growth.
+fn round_exceeds_anchor_support(previous: Option<&Value>, current: &Value, low_peak: bool) -> bool {
+    if !low_peak {
+        return false;
+    }
+    let Some(previous) = previous else { return false };
+    let Some(old) = previous["recruited_bases"].as_u64() else { return false };
+    let Some(new) = current["recruited_bases"].as_u64() else { return false };
+    if !crate::recruit::excessive_recruit_growth(old, new) {
+        return false;
+    }
+    let (Some(a), Some(b)) = (previous["seed_anchor_kmers"].as_u64(), current["seed_anchor_kmers"].as_u64()) else {
+        return false;
+    };
+    !crate::recruit::anchor_growth_supports(old, new, a as usize, b as usize)
+}
+
 /// Whether a recruitment round is worth using after one that recruited `previous` bases.
 pub fn round_grew(previous: Option<u64>, now: u64) -> bool {
     match previous {
@@ -1072,6 +1092,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     .opt("--preset", "ont")
                     .opt("--k", o.recruit_k.to_string())
                     .opt("--iterations", "1")
+                    .arg("--report-seed-coverage")
                     .opt("--salt", o.salt.to_string())
                     .each("--reads", long);
                 if o.recruit_max_bases > 0 {
@@ -1115,11 +1136,23 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     let out = target_output(&report, organelle)?;
                     let n = |key: &str| out[key].as_u64().unwrap_or(0);
                     let before = reads.get(organelle).and_then(|r| r.as_ref().ok());
-                    let previous = before
-                        .and_then(|r| r.rounds.iter().rev().find(|x| x["used"] == true))
-                        .and_then(|r| r["recruited_bases"].as_u64());
+                    let previous = before.and_then(|r| r.rounds.iter().rev().find(|x| x["used"] == true));
                     let was_capped = before.is_some_and(|r| r.capped);
-                    let grew = !was_capped && round_grew(previous, n("recruited_bases"));
+                    let growth_stopped = before.is_some_and(|r| r.rounds.iter().any(|x| x["growth_guard"] == true));
+                    let low_peak = report["depth_gate"]["single_copy_peak_depth"].is_u64();
+                    let rejected = !was_capped && !growth_stopped
+                        && round_exceeds_anchor_support(previous, out, low_peak);
+                    if rejected {
+                        log(&format!(
+                            "{organelle} round {round} rejected: recruited bases {} -> {} exceed the {}x growth limit without matching original-seed coverage ({} -> {}); retaining the last accepted round",
+                            previous.and_then(|r| r["recruited_bases"].as_u64()).unwrap_or(0),
+                            n("recruited_bases"), crate::recruit::MAX_RECRUIT_BASE_GROWTH,
+                            previous.and_then(|r| r["seed_anchor_kmers"].as_u64()).unwrap_or(0),
+                            n("seed_anchor_kmers"),
+                        ));
+                    }
+                    let grew = !was_capped && !growth_stopped && !rejected
+                        && round_grew(previous.and_then(|r| r["recruited_bases"].as_u64()), n("recruited_bases"));
                     let at_cap = grew && out["sampled_by"] == "max_bases";
                     let entry = json!({
                         "round": round,
@@ -1130,6 +1163,8 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                         },
                         "recruited_reads": n("recruited_reads"),
                         "recruited_bases": n("recruited_bases"),
+                        "seed_anchor_kmers": out["seed_anchor_kmers"].clone(),
+                        "growth_guard": rejected || growth_stopped,
                         "kept_reads": n("kept_reads"),
                         "kept_bases": n("kept_bases"),
                         "sampled_by": out["sampled_by"],
@@ -2014,6 +2049,25 @@ mod tests {
         assert_eq!(m["long_read"]["rounds"][1]["used"], json!(true));
         assert_genome(&out.join("mitochondrion"), &s.mito, "mitochondrion beside a capped plastid");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn round_growth_uses_untouched_seed_coverage_and_uncapped_bases() {
+        let pass = |bases: u64, anchors: u64| json!({
+            "recruited_bases": bases, "seed_anchor_kmers": anchors, "kept_bases": 725_190_000,
+        });
+        let before = pass(725_190_000, 1000);
+        let jump = pass(3_756_220_000, 1000);
+        assert!(!round_exceeds_anchor_support(None, &jump, true));
+        assert!(round_exceeds_anchor_support(Some(&before), &jump, true));
+        assert!(round_exceeds_anchor_support(Some(&before), &pass(3_756_220_000, 1100), true));
+        assert!(!round_exceeds_anchor_support(Some(&before), &pass(3_756_220_000, 1500), true));
+        assert!(!round_exceeds_anchor_support(Some(&pass(0, 0)), &pass(1, 1), true));
+        // Without a low single-copy peak the outer loop is unguarded, as before the policy.
+        assert!(!round_exceeds_anchor_support(Some(&before), &jump, false));
+        // A capped round reports no breadth: not evidence against growth.
+        let unmeasured = json!({ "recruited_bases": 3_756_220_000u64, "seed_anchor_kmers": null });
+        assert!(!round_exceeds_anchor_support(Some(&before), &unmeasured, true));
     }
 
     #[test]
