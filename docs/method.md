@@ -780,8 +780,10 @@ $\hat p$, take the 2.5% and 97.5% quantiles). Every read is also recorded as a s
 - Master circle (`--master-circle`, plant mitochondria; `promote_master_circle`): the best-ranked cover that is one circle through every anchor, with a read on every junction, goes
   first; junctions with fewer than `MASTER_MIN_JUNCTION_READS` = 3 reads (or weak) stay on it as `unresolved`. The sub-circles of the best cover of two or more circles are its isoforms when each
   junction has 3 reads and their lowest share is at least `MASTER_MIN_ISOFORM_SHARE` = 0.2. The reads can veto it: where, at a junction they decide, under `MASTER_MIN_JUNCTION_SHARE` = 0.5 of the
-  reads at either end go its way, it is demoted to an isoform (`minority_junctions`), and the best cover of two or more circles goes first, or, without one, its anchors laid out the reads'
-  majority ways (`majority_split`: circles where they close, linear molecules listed `unresolved` where they do not). **Ranking uses the geometric mean of a bridge's shares at its two ends
+  reads at either end go its way, it is demoted to an isoform (`minority_junctions`), and the best cover of two or more circles goes first wherever it ranked, or, without one, its anchors laid out the reads'
+  majority ways (`majority_split`: each walk from the anchor end the reads leave, checked against the phase constraints as in the search, then spelled and scored by the
+  read model like any cover; circles where they close, linear molecules listed `unresolved` where they do not; a layout that cannot be spelled or scored is
+  `split_error`, and the next cover goes first, or, with none, the master circle stays the output, not demoted). **Ranking uses the geometric mean of a bridge's shares at its two ends
   (`exit_fractions`); the master-circle veto uses the lower end's share (`lower_end_shares`).** 4 of 10 reads at one end and 4 of 4 at the other rank as 0.632 and vote as 0.4.
 - Tails: a best path whose end leads back into its own interior is cut into a circle and a tail, only if the closing bridge is fully read-supported and the tail is at most `TAIL_MAX_FRACTION` =
   0.1 of the circle's anchor sequence (Nipponbare's 376 kb path would fall into 190 + 186 kb from ONT reads and 226 + 150 kb from short reads, so it stays whole).
