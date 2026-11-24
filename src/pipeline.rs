@@ -630,14 +630,17 @@ impl ComponentFilter {
 
     /// `graph` without the components that are not the target organelle, written to `kept`;
     /// the full report to `json`.
-    fn keep_target(&self, graph: &Path, kept: &Path, json: &Path) -> Result<ComponentsReport> {
-        let report = components::run(
+    fn keep_target(
+        &self, graph: &Path, kept: &Path, json: &Path, other: Option<&crate::graph_end_addback::Words>,
+    ) -> Result<ComponentsReport> {
+        let report = components::run_with_other(
             graph,
             &self.organelle,
             &self.panel,
             &self.params,
             kept,
             json,
+            other,
         )?;
         if report.removed_components > 0 {
             log(&format!(
@@ -839,7 +842,7 @@ impl Attempts for GraphAttempts<'_> {
         // reads found by depth: the stages go on with the target's components only
         let (graph, total_length, unitigs) = match self.filter {
             Some(f) => {
-                let kept = f.keep_target(&graph, &filtered, &components_json)?;
+                let kept = f.keep_target(&graph, &filtered, &components_json, self.finished_plastid_words)?;
                 (filtered, kept.kept_length as u64, kept.kept_segments)
             }
             None => (
@@ -1804,7 +1807,7 @@ fn run_replicates(
         let graph = match filter {
             Some(f) => {
                 let kept = d.join("assembly.filtered.gfa");
-                f.keep_target(&assembled, &kept, &d.join("components.json"))?;
+                f.keep_target(&assembled, &kept, &d.join("components.json"), None)?;
                 kept
             }
             None => assembled,
@@ -4280,7 +4283,10 @@ fn add_back_graph_end_round(
         let walks = addback_walks(attempts.dir, &graph)?;
         let lost = crate::graph_end_addback::lost_junctions(&graph, &walks, &after);
         kept = !extended.is_empty() && lost.is_empty()
-            && crate::graph_end_addback::preserves_mitochondrion(&before, &after, &blocked);
+            && crate::graph_end_addback::preserves_mitochondrion_with(
+                &before, &after, &blocked,
+                report.mtpt_supported_ends > 0 && outcome.open_ends < initial.open_ends,
+            );
         audit["extended_ends"] = json!(extended);
         audit["lost_junctions"] = json!(lost);
         audit["endpoints_after"] = after_ends.len().into();

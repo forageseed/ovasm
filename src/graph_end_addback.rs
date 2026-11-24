@@ -700,11 +700,26 @@ pub(crate) fn unplaced_segments(
 pub(crate) fn preserves_mitochondrion(
     before: &[(String, Vec<u8>)], after: &[(String, Vec<u8>)], plastid: &Words,
 ) -> bool {
+    preserves_mitochondrion_with(before, after, plastid, false)
+}
+
+/// `preserves_mitochondrion`; with `mtpt_pieces`, a pt-like molecule without a 1 kb
+/// mt-specific anchor is still allowed when the assembled sequence carries the spaced
+/// mitochondrial variants of an MTPT (`diagnostic_markers`). The caller passes it only for an
+/// MTPT round whose retry closes graph dead ends, so the piece lies between mitochondrial
+/// segments: Carex laevigata's 8.7 kb MTPT interior (93% plastid 21-mers) closed both facing
+/// ends, but sat between two short ambiguous bubbles and came out as its own 7,833 bp molecule.
+pub(crate) fn preserves_mitochondrion_with(
+    before: &[(String, Vec<u8>)], after: &[(String, Vec<u8>)], plastid: &Words, mtpt_pieces: bool,
+) -> bool {
     let mt: Words = before.iter().flat_map(|(_, seq)| CanonicalKmers::new(seq, K))
         .map(|(_, k)| k).filter(|k| !plastid.contains(k)).collect();
     let after_words: Words = after.iter().flat_map(|(_, seq)| CanonicalKmers::new(seq, K)).map(|(_, k)| k).collect();
     !mt.is_empty() && (mt.intersection(&after_words).count() as f64) >= MIN_RETAINED_MT_SHARE * mt.len() as f64
-        && after.iter().all(|(_, seq)| !has_anchor(seq, |k| plastid.contains(&k)) || has_anchor(seq, |k| mt.contains(&k)))
+        && after.iter().all(|(_, seq)| {
+            !has_anchor(seq, |k| plastid.contains(&k)) || has_anchor(seq, |k| mt.contains(&k))
+                || (mtpt_pieces && diagnostic_markers(seq, plastid))
+        })
 }
 
 #[cfg(test)]
@@ -1028,6 +1043,13 @@ mod tests {
         let before = [record(mt.clone())];
         let pt = plastid_words(&[record(donor.clone())]);
         assert!(preserves_mitochondrion(&before, &[record([&mt[..], &donor[..]].concat())], &pt));
-        assert!(!preserves_mitochondrion(&before, &[record(mt), record(donor)], &pt));
+        assert!(!preserves_mitochondrion(&before, &[record(mt.clone()), record(donor.clone())], &pt));
+        // an MTPT piece needs its own mitochondrial variants, not only the round's permission
+        assert!(!preserves_mitochondrion_with(&before, &[record(mt.clone()), record(donor.clone())], &pt, true));
+        let mut piece = donor.clone();
+        for i in [100, 400, 700] { piece[i] = if piece[i] == b'A' { b'C' } else { b'A' }; }
+        assert!(diagnostic_markers(&piece, &pt));
+        assert!(!preserves_mitochondrion(&before, &[record(mt.clone()), record(piece.clone())], &pt));
+        assert!(preserves_mitochondrion_with(&before, &[record(mt), record(piece)], &pt, true));
     }
 }
