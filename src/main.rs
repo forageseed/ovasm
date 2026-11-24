@@ -21,6 +21,7 @@ mod junctions;
 mod kmer;
 mod label;
 mod linearize;
+mod low_copy;
 mod longread;
 mod methylation;
 mod pan;
@@ -420,6 +421,11 @@ struct ChromosomesArgs {
     /// `WITHHOLD_READS` read lengths.
     #[arg(long = "withhold-under")]
     withhold_under: Option<usize>,
+    /// Do not deliver apart a circle that shares its component with a longer molecule and is
+    /// shorter than this many bp or has fewer than 3 reads across its closing junction
+    /// (`chromosomes::withhold_subcircles`); runs pass one median read length.
+    #[arg(long = "min-subcircle")]
+    min_subcircle: Option<usize>,
     #[arg(long = "out-json")]
     out_json: PathBuf,
 }
@@ -457,6 +463,9 @@ fn chromosomes(args: ChromosomesArgs) -> Result<()> {
     )?;
     if let Some(bp) = args.withhold_under {
         chromosomes::withhold(&mut report, bp);
+    }
+    if let Some(bp) = args.min_subcircle {
+        chromosomes::withhold_subcircles(&mut report, &args.gfa, &read(&args.evidence)?, &read(&args.linearization)?, bp)?;
     }
     if let Some(p) = args.molecules.as_ref().filter(|p| p.exists()) {
         chromosomes::annotate_fasta(p, &report)?;
@@ -1738,6 +1747,11 @@ struct ComponentsArgs {
     /// `run` does for animal and fungal protein seeds).
     #[arg(long)]
     reject_beside_closed_reference: bool,
+    /// The safety net `run` applies where no other filter does: a component without target
+    /// genes stays ("gene_free") unless it is a copy of the other organelle, holds nuclear-type
+    /// rRNA or its depth is outside --depth-factor; a component with target genes always stays.
+    #[arg(long)]
+    gene_free_safety_net: bool,
     /// Protein panel FASTA (headers `class|gene|species`); default: the built-in panel.
     #[arg(long)]
     panel: Option<PathBuf>,
@@ -1784,6 +1798,7 @@ fn components(args: ComponentsArgs) -> Result<()> {
             min_other_genes: args.min_other_genes,
             reject_other_only: args.reject_other_only,
             reject_beside_closed_reference: args.reject_beside_closed_reference,
+            gene_free_safety_net: args.gene_free_safety_net,
             judge_depth: true,
             reject_other_without_reference: false,
             k: args.k,

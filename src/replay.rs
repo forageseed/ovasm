@@ -149,7 +149,12 @@ impl Replay {
     }
 
     pub fn new(dir: &Path) -> Result<Self> {
-        // No persistent-cache reuse: this directory belongs to one invocation.
+        // No persistent-cache reuse: this directory belongs to one invocation. Its parent may
+        // not be made yet (`--recruit-cache out/recruit/cache` on a new --out).
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("making the parent of the recruit cache {}", dir.display()))?;
+        }
         std::fs::create_dir(dir)
             .with_context(|| format!("recruit cache must be a new directory: {}", dir.display()))?;
         let create = |name| -> Result<BufWriter<File>> {

@@ -717,6 +717,45 @@ The constants 0.5, 0.25, 0.3, $2k$ and $4k$ have stated purposes but no stated v
   between long-read dead ends (within one read's span). None of these numbers has stated evidence.
 - Then boundaries are normalised and links blunted.
 
+### 4.9 Lower-gate retry for one organelle from HiFi reads (`pipeline.rs::shallow_gate_retry`)
+
+Applies when one organelle is assembled from HiFi whole-genome reads with gated recruitment by seeds and no `--extend-gate-fold`.
+
+When the first assembly leaves a linear molecule, recruitment and assembly run once more with the gate at 1.5× the nuclear peak instead of 3×. The second attempt is kept only if all of these hold (`prefer_retry`):
+
+- it did not fail;
+- its molecules add up to at least as many bases as the first's;
+- it leaves fewer linear molecules.
+
+**Separate folders.** Each attempt, recruitment included, runs in a folder the run creates itself: `<out>/.ovasm_run_<pid>/default_gate` and `<out>/.ovasm_run_<pid>/lower_gate`. Only the attempt kept is published into `--out`:
+
+- Paths of its folder in its `*.json` reports become those of `--out`.
+- Its files move to the same relative paths.
+- A file of the same path is replaced.
+- The earlier results that an attempt deletes in place are deleted when the kept attempt has none of them. The list is `STALE_RESULTS`, applied by the same `clear_stale_results`: `molecules.fasta`, `.configurations.fasta`, `.partial.fasta`, `assembly.filtered.gfa`, `assembly.backbone.gfa` and `components.json`.
+- An earlier `replicates/<entry>` is replaced only where the kept attempt has an entry of that name.
+- Nothing else in `--out` is moved or deleted.
+
+`summary.json` records the outcome under `shallow_gate_retry`:
+
+- `kept`: whether the second attempt was kept;
+- when the second attempt failed, `second_attempt_failed` holds the error and `disk_full` is true if it ran out of disk.
+
+**Disk.** Both attempts' recruited reads stay on disk until one is chosen. A second attempt that ran out of room leaves the first in place for that reason alone. It does not show that the lower gate did no better.
+
+**When the run fails.** If the first attempt fails, the assembly products in `--out` are left as they were, and the failed attempt stays in its folder for inspection. Two things still change, as in any run:
+
+- The command line prepares the seeds before recruitment and writes them in place: `seeds/` (the built-in library's `manifest.json`) and `protein-seeds/`.
+- `result.json` records this run's status, `failed` included.
+
+**Known limitations.** These are not handled:
+
+- Two processes publishing into the same `--out` at once can interleave file by file.
+- A folder under `--out` mounted on another filesystem (for example `out/recruit`) makes the move fail with EXDEV.
+- A `--sample` label or other report string that contains the attempt folder's path is rewritten with the paths.
+- On Windows, a report path spelled with `/` where the run spells it with `\` is not rewritten.
+- Publishing is not atomic. Folders are made before anything is deleted, but a move that fails part-way leaves some files published.
+
 ## 5. Component filter (`components.rs`, `pipeline.rs::ComponentFilter`)
 
 Applied when reads came partly from depth clusters (`--recruit discover|both`) and, in gene-free mode, to the mitochondrion when protein-seed passes exceeded one.

@@ -36,6 +36,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::evidence::{flip, parse_gfa, Graph, Oriented};
+use crate::kmer::CanonicalKmers;
 
 #[cfg(test)]
 #[path = "multichrom_diagnostics.rs"]
@@ -51,6 +52,86 @@ struct Bridge {
     /// Taken at an anchor end no bridge of `min_reads` leaves: every pairing the graph allows
     /// there (see `bridges`); a molecule through it is not decisive.
     weak: bool,
+}
+
+/// Dead-end anchors outread by a closed structure: an anchor with links at one end only (a tip of
+/// the graph), in a bridge component whose other anchors close without tips (both ends of each
+/// bridged to an anchor that is no tip: a circle, or circles), and whose bridges reach anchor ends
+/// where another bridge, not through the tip, has more reads than the tip's there. Such a tip is
+/// optional (`optional_below`'s treatment, whatever its depth): the reads mostly close the circle
+/// at that end, so the tip is a minor configuration and must not turn the representative into a
+/// linear molecule ending in it; molecules still take it where the cover needs it, and it stays in
+/// the configurations. A branch towards another open path is no such case: there the tip may be
+/// the end of a linear molecule as well as the other way. Ulmus glabra (HiFi, a725d5b, the nuclear rDNA component beside the plastid):
+/// the 10,363 bp unit closes on itself through 144 reads at its right end, where a 1,221 bp tail
+/// at 0.53 of its depth (above `optional_below`) comes in with 54; the representative was the
+/// 11,584 bp linear tail-and-unit. An end of a linear chromosome is a tip too, but no bridge with
+/// more reads leaves the anchor end it hangs from.
+fn dead_end_tips_outread(g: &Graph, anchors: &[usize], br: &[Bridge]) -> Vec<usize> {
+    // linked[s][end]: end 0 the left one, 1 the right one
+    let mut linked = vec![[false; 2]; g.names.len()];
+    for &((a, fa), (b, fb)) in &g.links {
+        linked[a][usize::from(fa)] = true;
+        linked[b][usize::from(!fb)] = true;
+    }
+    // the two anchor ends a bridge joins: (anchor, right end?)
+    let ends = |b: &Bridge| -> [(usize, bool); 2] {
+        let ((a, fa), (z, fz)) = (b.walk[0], b.walk[b.walk.len() - 1]);
+        [(a, fa), (z, !fz)]
+    };
+    let mut is_anchor = vec![false; g.names.len()];
+    anchors.iter().for_each(|&a| is_anchor[a] = true);
+    let tip: Vec<bool> = (0..g.names.len()).map(|s| is_anchor[s] && linked[s][0] != linked[s][1]).collect();
+    // anchor ends bridged to an anchor that is no tip
+    let mut closing: FxHashSet<(usize, bool)> = FxHashSet::default();
+    for b in br {
+        let [e0, e1] = ends(b);
+        if !tip[e1.0] {
+            closing.insert(e0);
+        }
+        if !tip[e0.0] {
+            closing.insert(e1);
+        }
+    }
+    let mut closed = vec![false; g.names.len()];
+    for comp in components(g.names.len(), br) {
+        let inner: Vec<usize> = comp.iter().copied().filter(|&a| is_anchor[a] && !tip[a]).collect();
+        let shut = !inner.is_empty() && inner.iter().all(|&a| closing.contains(&(a, false)) && closing.contains(&(a, true)));
+        comp.iter().for_each(|&a| closed[a] = shut);
+    }
+    let mut out = Vec::new();
+    for &t in anchors {
+        if !tip[t] || !closed[t] {
+            continue;
+        }
+        // reads of the tip's bridges at each anchor end they reach
+        let mut at: Vec<((usize, bool), u64)> = Vec::new();
+        for b in br {
+            let [e0, e1] = ends(b);
+            let other = if e0.0 == t && e1.0 != t {
+                e1
+            } else if e1.0 == t && e0.0 != t {
+                e0
+            } else {
+                continue;
+            };
+            match at.iter_mut().find(|x| x.0 == other) {
+                Some(x) => x.1 += b.reads,
+                None => at.push((other, b.reads)),
+            }
+        }
+        let outread = !at.is_empty()
+            && at.iter().all(|&(end, tip_reads)| {
+                br.iter().any(|b| {
+                    let e = ends(b);
+                    e.contains(&end) && e[0].0 != t && e[1].0 != t && b.reads > tip_reads
+                })
+            });
+        if outread {
+            out.push(t);
+        }
+    }
+    out
 }
 
 /// Reads a topological bridge counts as: all pairings through an uncrossed repeat alike.
@@ -582,6 +663,10 @@ fn bridges(
     Ok((out, self_loops))
 }
 
+/// Least share of the best walk's fitting spans another walk between the same anchor ends needs
+/// to stay (see `spanned_walks`).
+const SPAN_MAJORITY_SHARE: f64 = 0.75;
+
 /// Most walks `spanned_walks` tries from one anchor end.
 const SPANNED_MAX_STEPS: usize = 100_000;
 
@@ -596,6 +681,58 @@ const SPANNED_MAX_STEPS: usize = 100_000;
 /// two segments at 178-212x against 49.7x, depth said 4 copies of each where the 49 reads
 /// across the array, 3,489-3,544 bp between its flanks, say 5, and the circle came out
 /// 20,787 bp of 21,241.
+///
+/// An anchor whose 21-mers lie at least this share in the repeat segments is a copy of a repeat,
+/// not a unique place a read can be pinned to (`repeat_like_anchors`).
+const REPEAT_LIKE_SHARE: f64 = 0.8;
+const REPEAT_LIKE_K: usize = 21;
+
+/// Anchors (segments outside `repeat`) that are copies of a repeat: most of their k-mers are in
+/// the repeat segments. Depth makes them anchors (an array's last copy, read less often than the
+/// copies inside), but a read that stops anywhere in the array finds one of its copies there, so
+/// the spans the evidence measures to such an anchor are where the reads stopped, not where the
+/// array ends. Athalia rosae (PMAT2 panel, v3 draw): u4, 414 bp at 13x, is the last copy of the
+/// control region's 603 bp unit (u1-u5 agree at 98-100%); of the 16 spans from u0 to u4, 13 were
+/// 590-1,816 bp and one 6,056, the majority laid one copy (17,741 bp), and the two reads that hold
+/// both ends of u0 carry 7,541 and 7,561 bp, 12.5 units, where depth lays 12 (24,374 bp).
+fn repeat_like_anchors(g: &Graph, repeat: &[bool]) -> Vec<bool> {
+    let mut rep: FxHashSet<u64> = FxHashSet::default();
+    for (i, s) in g.seqs.iter().enumerate() {
+        if repeat[i] {
+            rep.extend(CanonicalKmers::new(s, REPEAT_LIKE_K).map(|(_, k)| k));
+        }
+    }
+    g.seqs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            if repeat[i] || rep.is_empty() {
+                return false;
+            }
+            let mine: FxHashSet<u64> = CanonicalKmers::new(s, REPEAT_LIKE_K).map(|(_, k)| k).collect();
+            // a low-complexity anchor (fewer distinct k-mers than half its length) shares k-mers with
+            // anything of the same composition: no evidence that it copies the repeat
+            if mine.is_empty() || mine.len() * 2 < s.len().saturating_sub(REPEAT_LIKE_K - 1) {
+                return false;
+            }
+            let hit = mine.iter().filter(|k| rep.contains(k)).count();
+            hit as f64 >= REPEAT_LIKE_SHARE * mine.len() as f64
+        })
+        .collect()
+}
+
+/// Of the walks between one pair of anchor ends, only those that at least `SPAN_MAJORITY_SHARE`
+/// as many spans fit as the best are kept: the reads' majority length is the molecule's, and the
+/// fewer reads that fit another walk are a minority molecule's (an array's copy number varies
+/// between molecules), a read that left the array early, or one spanning a neighbouring loop
+/// count within the tolerance. Where two lengths are about as common, the reads cannot choose
+/// and both stay for the cover to weigh (Sarcophaga caerulescens, v3 draw: 22 spans at
+/// 2,420-2,480 bp and 21 at 2,880-2,890, one 455 bp unit apart; depth takes the longer, the
+/// 21,241 bp of the reference and PMAT2).
+/// PMAT2 panel, v3 random draws: Pheosia gnoma's 255 bp unit, 8 of 18 spans at 1,560-1,580 bp
+/// and 2 at 2,070, laid at 2,071 (17,468 bp against 16,962 for the reference, PMAT2, HiMT and
+/// oatk); Platycnemis pennipes' 179 bp unit, 5 of 14 at 1,610-1,630 and 3 at 1,250-1,260, laid
+/// at 1,255 (17,362 bp; HiMT 17,717, oatk 17,720).
 fn spanned_walks(
     g: &Graph,
     report: &Value,
@@ -606,6 +743,7 @@ fn spanned_walks(
         return Ok(Vec::new());
     };
     let tol = report["params"]["spacing_tol"].as_f64().unwrap_or(0.05);
+    let copies = repeat_like_anchors(g, repeat);
     let index: FxHashMap<&str, usize> = g
         .names
         .iter()
@@ -634,11 +772,12 @@ fn spanned_walks(
             .iter()
             .filter_map(Value::as_i64)
             .collect();
-        if (spans.len() as u64) < min_reads || repeat[x.0] || repeat[y.0] {
+        if (spans.len() as u64) < min_reads || repeat[x.0] || repeat[y.0] || copies[x.0] || copies[y.0] {
             continue;
         }
         let longest = *spans.iter().max().expect("non-empty");
         let bound = longest + (tol * longest as f64).max(50.0) as i64;
+        let from_row = out.len();
         // (walk so far, bases after x's end up to the end of its last segment)
         let mut stack: Vec<(Vec<Oriented>, i64)> = vec![(vec![x], 0)];
         let mut steps = 0;
@@ -671,14 +810,21 @@ fn spanned_walks(
                 }
             }
         }
+        // the majority length between these two anchor ends, and any about as common
+        let most = out[from_row..].iter().map(|(_, n)| *n).max().unwrap_or(0);
+        let mut row_walks = out.split_off(from_row);
+        row_walks.retain(|(_, n)| *n as f64 >= SPAN_MAJORITY_SHARE * most as f64);
+        out.extend(row_walks);
     }
     out.sort();
     Ok(out)
 }
 
 /// Bridges with `spanned_walks` in: each spanned walk (both directions) becomes a read-measured
-/// bridge, and a topological or weak bridge between the same two anchor ends through repeats
-/// that no span fits leaves; returns the canonical spanned walks.
+/// bridge, and any other bridge between the same two anchor ends through repeats leaves, read
+/// walks included (crossings say which segment follows which, not how often a loop is passed:
+/// Pheosia gnoma's read walks went round its unit 1 to 8 times); returns the canonical spanned
+/// walks.
 fn merge_spanned(br: &mut Vec<Bridge>, spanned: &[(Vec<Oriented>, u64)]) -> Vec<Vec<Oriented>> {
     if spanned.is_empty() {
         return Vec::new();
@@ -696,8 +842,7 @@ fn merge_spanned(br: &mut Vec<Bridge>, spanned: &[(Vec<Oriented>, u64)]) -> Vec<
         }
     }
     br.retain(|b| {
-        let unmeasured = b.topological || b.weak;
-        !(unmeasured && b.walk.len() >= 3 && ends.contains(&(b.walk[0], b.walk[b.walk.len() - 1])))
+        !(b.walk.len() >= 3 && ends.contains(&(b.walk[0], b.walk[b.walk.len() - 1])))
             || walks.contains_key(&b.walk)
     });
     for b in br.iter_mut() {
@@ -2091,6 +2236,23 @@ fn link_key(a: Oriented, b: Oriented) -> (Oriented, Oriented) {
 /// tandem array's unit junction n times holds n copies of the unit, so its molecule does too,
 /// whatever the depth says; `min_reads` keeps one chimeric or misjoined read from setting it.
 /// With it, the median read distance between consecutive crossings (the unit's length).
+///
+/// Of the reads that cross n - 1 times, those long enough and placed to cross once more do
+/// when the molecule has n (about half of them for reads much longer than the array, fewer for
+/// shorter ones): a count fewer than `READ_COPIES_SHARE` of them reach is a minority molecule's
+/// (an array's copy number varies between molecules) or a misjoin's, not the molecule's.
+/// Haliclona indistincta (ERR12666651, PMAT2 panel): 31 reads cross its unit's self-loop twice
+/// or more, 18 three times or more and 2 four times (one read holds a unit more than the
+/// reference); four crossings laid the unit five times, a 26,050 bp circle (identity 0.956
+/// against the 24,895 bp OZ024793.1), three laid it four times, 25,064 bp (identity 0.993).
+///
+/// A self-loop counts only where `min_reads` reads come into its segment from another and then
+/// cross the self-loop (evidence `traversals`, y x x): a tandem array's reads run from its flank
+/// into the copies (Haliclona: u0+ u1+ u1+, 25 reads), while a single-copy segment that also
+/// closes on itself as a subcircle is passed once by the molecule that holds it, and reads
+/// longer than the subcircle cross its self-loop going round it alone. Its depth cannot tell the
+/// two apart: a read counts a k-mer once however many copies it holds, so Haliclona's
+/// four-copy unit stands at 1.43x the median, below the repeat fold.
 fn read_copies(
     g: &Graph,
     report: &Value,
@@ -2103,10 +2265,27 @@ fn read_copies(
     let Some(rows) = report["link_copies_in_reads"].as_array() else {
         return Ok(out);
     };
+    // reads coming into a segment from another and crossing its self-loop next (y x x)
+    let mut entered: FxHashMap<usize, u64> = FxHashMap::default();
+    for t in report["traversals"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let (Some(path), Some(reads)) = (t["path"].as_str(), t["reads"].as_u64()) else {
+            continue;
+        };
+        let walk: Vec<Oriented> =
+            path.split_whitespace().filter_map(|l| parse_label(&index, l).ok()).collect();
+        for w in walk.windows(3) {
+            if w[0].0 != w[1].0 && w[1] == w[2] {
+                *entered.entry(w[1].0).or_default() += reads;
+            }
+        }
+    }
     for row in rows {
         let spacing = row["median_spacing"].as_i64().unwrap_or(0).max(0) as usize;
         let a = parse_label(&index, row["from"].as_str().context("link copies without from")?)?;
         let b = parse_label(&index, row["to"].as_str().context("link copies without to")?)?;
+        if a == b && entered.get(&a.0).copied().unwrap_or(0) < min_reads.max(1) {
+            continue;
+        }
         let mut by: Vec<(u64, u64)> = row["reads_by_crossings"]
             .as_array()
             .context("link copies without reads_by_crossings")?
@@ -2114,17 +2293,32 @@ fn read_copies(
             .filter_map(|x| Some((x[0].as_u64()?, x[1].as_u64()?)))
             .collect();
         by.sort_unstable_by(|x, y| y.cmp(x));
-        let mut at_least = 0;
+        // reads crossing at least as often as each count, most crossings first
+        let mut at_least: Vec<(u64, u64)> = Vec::with_capacity(by.len());
+        let mut sum = 0;
         for (n, reads) in by {
-            at_least += reads;
-            if at_least >= min_reads.max(1) {
-                out.insert(link_key(a, b), (n as usize, spacing));
-                break;
+            sum += reads;
+            at_least.push((n, sum));
+        }
+        for (i, &(n, reads)) in at_least.iter().enumerate() {
+            if reads < min_reads.max(1) {
+                continue;
             }
+            // reads crossing one time fewer (or more, the next count down there is)
+            let fewer = at_least.get(i + 1).filter(|&&(m, _)| m + 1 == n).map(|&(_, r)| r);
+            if fewer.is_some_and(|f| (reads as f64) < READ_COPIES_SHARE * f as f64) {
+                continue;
+            }
+            out.insert(link_key(a, b), (n as usize, spacing));
+            break;
         }
     }
     Ok(out)
 }
+
+/// Least share of the reads crossing a link n - 1 times that must cross it n times for the
+/// molecule to (see `read_copies`).
+const READ_COPIES_SHARE: f64 = 0.25;
 
 /// Upper bound on the unit copies `lay_read_copies` adds to one molecule.
 const MAX_READ_COPIES_ADDED: usize = 1_000;
@@ -2300,6 +2494,45 @@ pub(crate) fn lay_read_copies(
             match added.iter_mut().find(|(u, _)| *u == unit) {
                 Some((_, c)) => *c += 1,
                 None => added.push((unit, 1)),
+            }
+            total += 1;
+            continue 'grow;
+        }
+        // A self-loop the walk passes too seldom, never at all included: its segment is the
+        // unit, laid again where the walk holds it (the reads' crossings outrank the depth that
+        // laid it once). Haliclona indistincta (ERR12666651, PMAT2 panel) once its array's
+        // tandem reads were recruited: one 1,017 bp segment (986 bp and its 31 bp self-overlap)
+        // for the array's four copies of the unit, single reads crossing its self-loop three
+        // times (16 reads) 986 bp apart, and the walk u0+ u1+, which passes the self-loop no
+        // time: a 22,106 bp circle against the 24,895 bp reference.
+        // Only where the walk holds the array between two other segments: at the end of a linear
+        // walk the reads' crossings give the copies the reads saw, not how far the array goes on
+        // (Ulmus glabra, plastid: an unresolved u3+ u4- fragment, 53 reads crossing the 10,363 bp
+        // u4's self-loop twice, laid u4 twice more, 11,584 -> 32,310 bp).
+        for t in 0..n {
+            let x = w[t];
+            let key = link_key(x, x);
+            let Some(&(want, spacing)) = need.get(&key) else {
+                continue;
+            };
+            if passes.get(&key).copied().unwrap_or(0) >= want || (circular && n == 1) {
+                continue;
+            }
+            if !circular {
+                let first = (0..=t).rev().take_while(|&i| w[i] == x).last().unwrap_or(t);
+                let last = (t..n).take_while(|&i| w[i] == x).last().unwrap_or(t);
+                if first == 0 || last + 1 == n {
+                    continue;
+                }
+            }
+            let adds = g.seqs[x.0].len().saturating_sub(overlaps.get(&(x, x)).copied().unwrap_or(0));
+            if (adds as f64 - spacing as f64).abs() > (UNIT_SPACING_TOL * spacing as f64).max(50.0) {
+                continue;
+            }
+            w.insert(t + 1, x);
+            match added.iter_mut().find(|(u, _)| *u == [x]) {
+                Some((_, c)) => *c += 1,
+                None => added.push((vec![x], 1)),
             }
             total += 1;
             continue 'grow;
@@ -2854,6 +3087,9 @@ fn run_inner(
             }
         }
     }
+    for t in dead_end_tips_outread(&g, &anchors, &br) {
+        optional[t] = true;
+    }
     if anchors.iter().all(|&a| optional[a]) {
         optional.iter_mut().for_each(|o| *o = false);
     }
@@ -2893,7 +3129,16 @@ fn run_inner(
     for (s, n) in by_span {
         expected[s] = Some(n);
     }
-    let read_copies = read_copies(&g, &report, p.min_reads)?;
+    let mut read_copies = read_copies(&g, &report, p.min_reads)?;
+    // Where reads span an array from flank to flank, the spanned walk lays its copies and the
+    // crossings add none: a segment can hold several of the unit's copies itself, and then reads
+    // cross its junction more often than the walk passes the link (Bombylius major, PMAT2 panel:
+    // a 1,051 bp segment over a 230 bp unit, 32 of 41 spans at 1,280 bp, the walk passing the
+    // self-loop once and single reads crossing it 4 times laid three units more, 18,494 bp
+    // against 17,804 for the reference and PMAT2, HiMT and oatk).
+    let spanned_inside: FxHashSet<usize> =
+        spanned.iter().flat_map(|w| w[1..w.len() - 1].iter().map(|o| o.0)).collect();
+    read_copies.retain(|&(a, b), _| !(spanned_inside.contains(&a.0) && spanned_inside.contains(&b.0)));
     let mut graph_next: FxHashMap<Oriented, Vec<Oriented>> = FxHashMap::default();
     for &(x, y) in &g.links {
         graph_next.entry(x).or_default().push(y);
@@ -3747,6 +3992,32 @@ mod tests {
         (g, next, ov)
     }
 
+    /// Copies from the reads' crossings: the most crossings min_reads reads show, unless few of
+    /// the reads crossing once fewer do (Haliclona: 31, 18 and 2 reads crossing u1's self-loop
+    /// at least two, three and four times).
+    #[test]
+    fn read_copies_pass_over_a_count_few_reads_reach() {
+        let (g, _, _) = blunt(&[21_089, 986], &[((0, true), (1, true)), ((1, true), (1, true))]);
+        let report = |by: &[(u64, u64)]| {
+            json!({"link_copies_in_reads": [{"from": "u1-", "to": "u1-", "median_spacing": 986,
+                "reads_by_crossings": by.iter().map(|&(n, r)| json!([n, r])).collect::<Vec<_>>()}],
+                "traversals": [{"path": "u0+ u1+ u1+", "reads": 25}]})
+        };
+        let key = link_key((1, true), (1, true));
+        let copies = |by: &[(u64, u64)], min: u64| read_copies(&g, &report(by), min).unwrap().get(&key).copied();
+        assert_eq!(copies(&[(2, 13), (3, 16), (4, 2)], 2), Some((3, 986)));
+        // the one fewer has only to be reached by a quarter of the reads before it
+        assert_eq!(copies(&[(2, 13), (3, 10), (4, 6)], 2), Some((4, 986)));
+        // and min_reads still holds the top count back
+        assert_eq!(copies(&[(2, 13), (3, 16), (4, 2)], 3), Some((3, 986)));
+        assert_eq!(copies(&[(2, 1)], 2), None);
+        // a subcircle: reads cross the self-loop going round the segment alone, none comes into
+        // it from u0 and goes on round it
+        let mut sub = report(&[(2, 4)]);
+        sub["traversals"] = json!([{"path": "u0+ u1+ u0+", "reads": 9}, {"path": "u1+ u1+ u1+", "reads": 4}]);
+        assert_eq!(read_copies(&g, &sub, 2).unwrap().get(&key), None);
+    }
+
     /// The Haliclona shape: unique u0, tandem unit u1-u2. The circle u0+ u1- u2+ u1- laid the
     /// unit once; reads crossing u1- -> u2+ four times, 500 bp apart, need it four times.
     #[test]
@@ -3852,9 +4123,21 @@ mod tests {
         let (laid, added, _) = lay_read_copies(&g, &[a, r, r, b], true, &need, &next, &ov, &[true; 8]).unwrap();
         assert_eq!(laid, vec![a, r, r, r, r, b]);
         assert_eq!(added, vec![(vec![r], 2)]);
-        // a link the walk does not pass is not laid
+        // a self-loop the walk does not pass is laid all the same (Haliclona: the walk u0+ u1+)
+        let (laid, added, _) = lay_read_copies(&g, &[a, r, b], true, &need, &next, &ov, &[true; 8]).unwrap();
+        assert_eq!(laid, vec![a, r, r, r, r, b]);
+        assert_eq!(added, vec![(vec![r], 3)]);
+        // unless the reads' crossings lie another length apart than the unit
+        need.insert(link_key(r, r), (3, 300));
         assert!(lay_read_copies(&g, &[a, r, b], true, &need, &next, &ov, &[true; 8]).is_none());
+        need.insert(link_key(r, r), (3, 100));
         assert!(lay_read_copies(&g, &[r], true, &need, &next, &ov, &[true; 8]).is_none());
+        // a linear walk lays it between two other segments, never at its ends (Ulmus' plastid
+        // fragment u3+ u4-)
+        let (laid, _, _) = lay_read_copies(&g, &[a, r, b], false, &need, &next, &ov, &[true; 8]).unwrap();
+        assert_eq!(laid, vec![a, r, r, r, r, b]);
+        assert!(lay_read_copies(&g, &[a, r], false, &need, &next, &ov, &[true; 8]).is_none());
+        assert!(lay_read_copies(&g, &[r, b], false, &need, &next, &ov, &[true; 8]).is_none());
     }
 
     /// Anchors A, B, C, D around one repeat R: A->R, C->R, R->B, R->D, plus B->C and D->C.
@@ -5127,6 +5410,35 @@ mod tests {
     }
 
     #[test]
+    fn a_tail_the_reads_mostly_bypass_does_not_open_a_circle() {
+        let s = |n, seed| String::from_utf8(seq(n, seed)).unwrap();
+        let params = LinearizeParams { min_reads: 2, max_steps: 1_000_000, adaptive_steps: false, max_molecules: 4, max_alternatives: 10, optional_below: 0.5 };
+        let solve = |tail_reads: u64, loop_reads: u64, name: &str| {
+            // Ulmus glabra's rDNA component: u4 closes on itself, the tail u3 (0.53 of its depth)
+            // hangs from the end the circle closes at
+            let gfa = format!("H\tVN:Z:1.0\nS\tu3\t{}\nS\tu4\t{}\nL\tu3\t+\tu4\t-\t0M\nL\tu4\t-\tu4\t-\t0M\n", s(1221, 31), s(10363, 32));
+            let ev = json!({"repeat_segments": [], "segment_depths": {"u3": 56.8, "u4": 106.2}, "median_depth": 106.2, "phased_paths": [],
+                "links": [{"from": "u3+", "to": "u4-", "reads": tail_reads}, {"from": "u4-", "to": "u4-", "reads": loop_reads}]});
+            let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("g.gfa"), gfa).unwrap();
+            std::fs::write(dir.join("e.json"), ev.to_string()).unwrap();
+            let prior = BridgePrior { probability: FxHashMap::default() };
+            let r = run_with_prior(&dir.join("g.gfa"), &dir.join("e.json"), params, &dir.join("m.fa"), None, &dir.join("l.json"), &prior).unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+            r
+        };
+        let r = solve(54, 144, "ovasm-tip-outread");
+        assert_eq!(r.optional_anchors, vec!["u3".to_string()]);
+        let best = r.best.as_ref().unwrap();
+        assert_eq!((best.circular, best.length), (true, 10363), "{}", best.path);
+        // the tail with more reads than the closing: the reads go on into it, it stays required
+        let r = solve(150, 144, "ovasm-tip-not-outread");
+        assert!(r.optional_anchors.is_empty(), "{:?}", r.optional_anchors);
+        assert!(!r.best.as_ref().unwrap().circular);
+    }
+
+    #[test]
     fn a_prior_cover_leaves_a_shallow_anchor_out_and_ends_where_the_graph_stops() {
         let s = |n, seed| String::from_utf8(seq(n, seed)).unwrap();
         let params = LinearizeParams { min_reads: 2, max_steps: 1_000_000, adaptive_steps: false, max_molecules: 4, max_alternatives: 10, optional_below: 0.5 };
@@ -5197,6 +5509,51 @@ mod tests {
     }
 
     #[test]
+    fn spans_to_an_anchor_that_copies_the_repeat_unit_do_not_choose_the_array() {
+        // A linear molecule A, then a 300 bp unit R that loops on itself, then E: E is the
+        // array's last copy (R's sequence) at a lower depth, so an anchor. Reads that stop
+        // inside the array are placed at E: eight spans fit one copy and two fit ten. They must
+        // not lay one copy; the graph's answer (depth) stands, as without spans.
+        // pseudo-random sequences: seq() repeats every 12 bases, so all its segments share k-mers
+        let s = |n: usize, seed: u64| {
+            let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    b"ACGT"[(x >> 33) as usize % 4] as char
+                })
+                .collect::<String>()
+        };
+        let unit = s(300, 7);
+        let gfa = format!(
+            "H\tVN:Z:1.0\nS\tA\t{}\nS\tR\t{}\nS\tE\t{}\nL\tA\t+\tR\t+\t0M\nL\tR\t+\tR\t+\t0M\nL\tR\t+\tE\t+\t0M\n",
+            s(1000, 1),
+            unit,
+            unit
+        );
+        let ev = |spans: Option<Vec<i64>>| {
+            let mut v = json!({
+                "repeat_segments": ["R"],
+                "segment_depths": {"A": 50.0, "R": 150.0, "E": 30.0},
+                "median_depth": 50.0,
+                "phased_paths": [],
+                "links": link_reads(&[("A+", "R+", 20), ("R+", "R+", 20), ("R+", "E+", 20)]),
+                "params": {"spacing_tol": 0.05},
+            });
+            if let Some(s) = spans {
+                v["anchor_spans"] = json!([{"from": "A+", "to": "E+", "spans": s}]);
+            }
+            v
+        };
+        let length = |r: &LinearizeReport| r.components[0].best.as_ref().unwrap().molecules[0].length;
+        let by_depth = length(&run_graph(&gfa, ev(None), "ovasm-copy-anchor-depth"));
+        let spans: Vec<i64> = (0..8).map(|i| 298 + i).chain([2995, 3002]).collect();
+        let with_spans = length(&run_graph(&gfa, ev(Some(spans)), "ovasm-copy-anchor-spans"));
+        assert_eq!(with_spans, by_depth);
+        assert_ne!(with_spans, 1000 + 300 + 300, "one copy, the reads' stops");
+    }
+
+    #[test]
     fn reads_across_a_tandem_array_say_how_often_its_loop_is_laid_down() {
         // A circle of one 1,000 bp anchor and a 300 bp repeat that loops on itself. Depth says
         // two copies (100x against 50x); twelve reads hold 2,990-3,012 bp between the anchor's
@@ -5228,6 +5585,14 @@ mod tests {
         // too few reads (min_reads 2) leave the graph's answer
         let one = run_graph(&gfa, ev(Some(vec![3000])), "ovasm-array-one");
         assert_eq!(length(&one), length(&by_depth));
+        // a minority length (5 reads at eight copies against 8 at ten) is not laid
+        let mixed: Vec<i64> = (0..8).map(|i| 2990 + 2 * i).chain((0..5).map(|i| 2390 + 2 * i)).collect();
+        let majority = run_graph(&gfa, ev(Some(mixed)), "ovasm-array-majority");
+        assert_eq!(length(&majority), 1000 + 10 * 300);
+        // two about as common (6 and 6) both stay, and the cover takes one of them
+        let even: Vec<i64> = (0..6).map(|i| 2990 + 2 * i).chain((0..6).map(|i| 2390 + 2 * i)).collect();
+        let tied = length(&run_graph(&gfa, ev(Some(even)), "ovasm-array-tied"));
+        assert!(tied == 1000 + 10 * 300 || tied == 1000 + 8 * 300, "{tied}");
     }
 
     #[test]

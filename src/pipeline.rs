@@ -112,6 +112,7 @@ pub enum Mode {
     Standard,
 }
 
+#[derive(Clone)]
 pub struct RunConfig {
     pub reads: Vec<PathBuf>,
     pub organelle: OrganelleChoice,
@@ -602,6 +603,22 @@ impl ComponentFilter {
         })
     }
 
+    /// The filter of every other run (`ComponentParams::gene_free_safety_net`): components
+    /// without target genes are judged, those with target genes always stay.
+    fn safety_net(organelle: &str, lineage: &str, judge_depth: bool) -> Result<Self> {
+        let k = ComponentParams::default().k;
+        Ok(Self {
+            organelle: organelle.to_string(),
+            panel: Panel::for_lineage(lineage, k, &[])?,
+            params: ComponentParams {
+                gene_free_safety_net: true,
+                judge_depth,
+                min_hits: Panel::lineage_min_hits(lineage),
+                ..ComponentParams::default()
+            },
+        })
+    }
+
     /// `graph` without the components that are not the target organelle, written to `kept`;
     /// the full report to `json`.
     fn keep_target(&self, graph: &Path, kept: &Path, json: &Path) -> Result<ComponentsReport> {
@@ -642,16 +659,33 @@ struct GraphAttempts<'a> {
 }
 
 /// The median length of the first reads of `reads` (up to 100,000 of the first file).
+/// Median length of every read in `reads`, streamed into a histogram of lengths: the same
+/// whatever order the files come in and whatever order the reads stand in within a file (it was
+/// the first 100,000 reads of the first file, then the first 50,000 of each, so a run's subcircle
+/// and fragment bounds followed the order of `--reads` or of the records). The upper median, as
+/// before; a file that cannot be read adds nothing; `None` when no file gives a read.
 fn median_read_length(reads: &[PathBuf]) -> Option<usize> {
-    let mut lens = Vec::new();
-    crate::recruit::for_each_rec(reads.first()?, |r| {
-        if lens.len() < 100_000 {
-            lens.push(r.seq.len());
+    let mut hist: BTreeMap<usize, u64> = BTreeMap::new();
+    for p in reads {
+        let _ = crate::recruit::for_each_rec(p, |r| *hist.entry(r.seq.len()).or_default() += 1);
+    }
+    median_of_histogram(&hist)
+}
+
+/// The upper median (the value at index n / 2 of the sorted lengths) of a length histogram.
+fn median_of_histogram(hist: &BTreeMap<usize, u64>) -> Option<usize> {
+    let n: u64 = hist.values().sum();
+    if n == 0 {
+        return None;
+    }
+    let mut seen = 0u64;
+    for (&len, &c) in hist {
+        seen += c;
+        if seen > n / 2 {
+            return Some(len);
         }
-    })
-    .ok()?;
-    lens.sort_unstable();
-    lens.get(lens.len() / 2).copied()
+    }
+    None
 }
 
 fn molecules_of(linearization: &Value) -> Vec<&Value> {
@@ -693,17 +727,9 @@ impl Attempts for GraphAttempts<'_> {
         let (graph, fasta) = (d.join("assembly.gfa"), d.join("molecules.fasta"));
         let (filtered, components_json) =
             (d.join("assembly.filtered.gfa"), d.join("components.json"));
-        let configurations = d.join("molecules.configurations.fasta");
-        if configurations.exists() {
-            fs::remove_file(&configurations)?;
-        }
         // `linearize` writes the FASTA only when it has a molecule: one left by an earlier run
         // into this directory must not pass for this run's (nor a filter report of one)
-        for stale in [&fasta, &filtered, &components_json] {
-            if stale.exists() {
-                fs::remove_file(stale)?;
-            }
-        }
+        clear_stale_results(d, |_| false)?;
         log(&match k {
             Some(k) => format!("assembling the read graph at k={k}"),
             None => "assembling the read graph".into(),
@@ -3531,6 +3557,383 @@ fn close_remaining_open_mt_components(
     Ok(None)
 }
 
+/// Fewest reads of a homopolymer run for the shallow uncorrected HiFi polish to judge it (the
+/// noisy-read default, `hp_polish::MIN_OBSERVATIONS`, is 10: more than such a run's reads).
+const SHALLOW_POLISH_MIN_OBS: u32 = 3;
+
+/// The depth gate's organelle threshold for `shallow_gate_retry`, in multiples of the nuclear
+/// peak: half the default 3, still above the nucleus.
+const SHALLOW_GATE_FOLD: f64 = 1.5;
+/// Where a staged run (`staged_run`) makes its attempts: `<out>/.ovasm_run_<pid>[-n]/`, a folder
+/// the run creates itself (never one that was there before it) and removes when it is done.
+const RUN_DIR_PREFIX: &str = ".ovasm_run_";
+/// Results of an organelle folder that one left there by an earlier run (or an earlier k) must
+/// not pass for this run's: `GraphAttempts::attempt` deletes them before it assembles (the
+/// partial FASTA and the backbone graph too, which `linearize` and `assemble` would otherwise
+/// leave when they write none), and `publish_attempt` deletes those the attempt kept has none of,
+/// through the same `clear_stale_results`.
+const STALE_RESULTS: [&str; 6] = [
+    "molecules.fasta",
+    "molecules.configurations.fasta",
+    "molecules.partial.fasta",
+    "assembly.filtered.gfa",
+    "assembly.backbone.gfa",
+    "components.json",
+];
+/// Delete the `STALE_RESULTS` of `dir` that `keep` does not name, where `Path::exists` finds them
+/// (a dangling link is left, in place and when published alike).
+fn clear_stale_results(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<()> {
+    for n in STALE_RESULTS {
+        let p = dir.join(n);
+        if !keep(n) && p.exists() {
+            fs::remove_file(&p)?;
+        }
+    }
+    Ok(())
+}
+/// Folders whose entries a run replaces whole when it writes them (`replicates/<letter>`): an
+/// earlier entry of the same name in `--out` goes when the attempt kept has its own; any other
+/// entry there (a file someone put in, an earlier run's other replicate) stays.
+const REPLACED_DIRS: [&str; 1] = ["replicates"];
+
+/// Make the run's own folder under `out` (`RUN_DIR_PREFIX`). `create_dir` fails on an existing
+/// one (a crashed run of the same process number), which is then left alone and the next name tried.
+fn make_run_dir(out: &Path) -> Result<PathBuf> {
+    let pid = std::process::id();
+    let mut n = 0u32;
+    loop {
+        let name = if n == 0 { format!("{RUN_DIR_PREFIX}{pid}") } else { format!("{RUN_DIR_PREFIX}{pid}-{n}") };
+        let d = out.join(name);
+        match fs::create_dir(&d) {
+            Ok(()) => return Ok(d),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", d.display())),
+        }
+    }
+}
+
+/// Every file (or symlink) and every folder under `dir`, by relative path.
+fn entries_under(dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    fn walk(root: &Path, rel: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) -> Result<()> {
+        for e in fs::read_dir(root.join(rel))? {
+            let e = e?;
+            let r = rel.join(e.file_name());
+            if e.file_type()?.is_dir() {
+                dirs.push(r.clone());
+                walk(root, &r, files, dirs)?;
+            } else {
+                files.push(r);
+            }
+        }
+        Ok(())
+    }
+    let (mut files, mut dirs) = (Vec::new(), Vec::new());
+    walk(dir, Path::new(""), &mut files, &mut dirs)?;
+    Ok((files, dirs))
+}
+
+/// The attempt folder and `--out` as reports name them: as given (no trailing `/`), and resolved
+/// when that differs; the longer first.
+fn path_names(from: &Path, to: &Path) -> Vec<(String, String)> {
+    let name = |p: &Path| p.to_string_lossy().trim_end_matches('/').to_string();
+    let mut v = vec![(name(from), name(to))];
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(from), fs::canonicalize(to)) {
+        let resolved = (name(&a), name(&b));
+        if resolved != v[0] {
+            v.insert(0, resolved);
+        }
+    }
+    v
+}
+
+fn repoint_value(v: &mut Value, names: &[(String, String)]) {
+    match v {
+        Value::String(s) => {
+            for (a, b) in names {
+                if s.contains(a.as_str()) {
+                    *s = s.replace(a.as_str(), b);
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| repoint_value(x, names)),
+        Value::Object(m) => m.values_mut().for_each(|x| repoint_value(x, names)),
+        _ => {}
+    }
+}
+
+/// Point the reports of an attempt made in `from` at `to`, where it will be published: in every
+/// `*.json` file under `from` and in the returned report, the paths of `from` become those of
+/// `to`; nothing else in them changes, so they read as a run made in `to` would have written them.
+fn repoint_reports(from: &Path, to: &Path, report: &mut Value) -> Result<()> {
+    let names = path_names(from, to);
+    let esc = |s: &str| {
+        let q = serde_json::to_string(s).expect("a string serializes");
+        q[1..q.len() - 1].to_string()
+    };
+    let escaped: Vec<(String, String)> = names.iter().map(|(a, b)| (esc(a), esc(b))).collect();
+    for f in entries_under(from)?.0 {
+        let p = from.join(&f);
+        if !p.extension().is_some_and(|x| x == "json") || fs::symlink_metadata(&p)?.file_type().is_symlink() {
+            continue;
+        }
+        let text = fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
+        let mut new = text.clone();
+        for (a, b) in &escaped {
+            new = new.replace(a.as_str(), b);
+        }
+        if new != text {
+            fs::write(&p, new)?;
+        }
+    }
+    repoint_value(report, &names);
+    Ok(())
+}
+
+/// Move the files of the attempt made in `from` into `out` at the same relative paths, leaving
+/// `out` as a run made in place would: a file of the same path is replaced, an earlier
+/// `STALE_RESULTS` file the attempt has none of is deleted (`clear_stale_results`, as the
+/// attempt deletes it in place), an earlier entry of a `REPLACED_DIRS` folder is replaced whole
+/// when the attempt has an entry of that name. Nothing else in `out` (a file another process put
+/// there, an earlier result of another name, the other attempt) is moved or deleted. The folders
+/// are made before anything is deleted, so a path that cannot take them (a file where a folder
+/// goes) stops the publishing with `out` as it was. `from`, left with empty folders only, is
+/// removed.
+fn publish_attempt(from: &Path, out: &Path) -> Result<()> {
+    let (files, dirs) = entries_under(from)?;
+    for d in &dirs {
+        fs::create_dir_all(out.join(d)).with_context(|| format!("publishing {}: making {}", from.display(), out.join(d).display()))?;
+    }
+    clear_stale_results(out, |n| fs::symlink_metadata(from.join(n)).is_ok())?;
+    for d in REPLACED_DIRS {
+        let Ok(entries) = fs::read_dir(from.join(d)) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let earlier = out.join(d).join(e.file_name());
+            let ours_is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+            match fs::symlink_metadata(&earlier) {
+                Ok(m) if m.is_dir() && ours_is_dir => {
+                    // the folder was made (or found) above: empty it of what an earlier run left;
+                    // the run's own subfolders are made again below
+                    for x in fs::read_dir(&earlier)?.flatten() {
+                        let p = x.path();
+                        if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+                            fs::remove_dir_all(&p)?;
+                        } else {
+                            fs::remove_file(&p)?;
+                        }
+                    }
+                }
+                Ok(m) if m.is_dir() => fs::remove_dir_all(&earlier)?,
+                Ok(_) if !ours_is_dir => fs::remove_file(&earlier)?,
+                _ => {}
+            }
+        }
+    }
+    for d in &dirs {
+        fs::create_dir_all(out.join(d))?;
+    }
+    for f in &files {
+        let dst = out.join(f);
+        fs::rename(from.join(f), &dst).with_context(|| format!("moving {} to {}", from.join(f).display(), dst.display()))?;
+    }
+    fs::remove_dir_all(from)?;
+    Ok(())
+}
+
+/// A run made in its own attempt folders and published into `out` only when it is done
+/// (`shallow_gate_retry`). The first attempt is made in `<run dir>/default_gate`; when `second`
+/// asks for another (given the first's report and `<run dir>/lower_gate`), `keep_second` tells
+/// which stays. The kept attempt's reports are pointed at `out` (`repoint_reports`) and its files
+/// moved there (`publish_attempt`); the other attempt's folder and the run folder, both made by
+/// this run, are deleted. Until then `out` is not written: when the first attempt fails, `out` is
+/// as it was before the run and the failed attempt's files stay in its folder for a look. Both
+/// folders exist before their attempt starts (the disk under them is asked for room for the read
+/// cache). The report kept, and what came of the second attempt.
+fn staged_run(
+    out: &Path,
+    first: impl FnOnce(&Path) -> Result<Value>,
+    second: impl FnOnce(&Value, &Path) -> Option<Result<Value>>,
+    keep_second: impl Fn(&Value, &Value) -> bool,
+) -> Result<(Value, Retry)> {
+    let run_dir = make_run_dir(out)?;
+    let (d1, d2) = (run_dir.join("default_gate"), run_dir.join("lower_gate"));
+    fs::create_dir(&d1)?;
+    fs::create_dir(&d2)?;
+    let a = match first(&d1) {
+        Ok(v) => v,
+        Err(e) => {
+            log(&format!(
+                "{} is as it was before this run; the failed attempt's files are kept in {}",
+                out.display(),
+                d1.display()
+            ));
+            return Err(e);
+        }
+    };
+    let (mut report, winner, loser, retry) = match second(&a, &d2) {
+        Some(Ok(b)) if keep_second(&a, &b) => (b, &d2, &d1, Retry::KeptSecond),
+        Some(Ok(_)) => (a, &d1, &d2, Retry::KeptFirst),
+        Some(Err(e)) => (a, &d1, &d2, Retry::Failed { disk_full: disk_full(&e), error: format!("{e:#}") }),
+        None => (a, &d1, &d2, Retry::NotRun),
+    };
+    repoint_reports(winner, out, &mut report)?;
+    publish_attempt(winner, out)?;
+    // the result is published: a folder of this run's that cannot be removed is named, not an error
+    if let Err(e) = fs::remove_dir_all(loser) {
+        log(&format!("{} not removed: {e}", loser.display()));
+    }
+    if fs::remove_dir(&run_dir).is_err() {
+        log(&format!("{} kept: it holds files this run did not write", run_dir.display()));
+    }
+    Ok((report, retry))
+}
+
+/// What came of the second attempt of a `staged_run`.
+#[derive(Debug, Clone, PartialEq)]
+enum Retry {
+    /// Not asked for (the first attempt left no linear molecule).
+    NotRun,
+    KeptFirst,
+    KeptSecond,
+    /// The second attempt failed and the first stays; `disk_full` when it ran out of disk (the
+    /// two attempts' recruited reads stand on the disk together until one is chosen), which says
+    /// nothing of what the lower gate would have done.
+    Failed { disk_full: bool, error: String },
+}
+
+/// Whether an error is a full disk (ENOSPC), in the error itself or in the message of a step.
+fn disk_full(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|io| io.raw_os_error() == Some(28)))
+        || format!("{e:#}").contains("No space left on device")
+}
+
+/// Whether the lower-gate attempt `second` replaces `first` (`shallow_gate_retry`): not when it
+/// failed (`status` failed_*), not when its molecules add up to fewer bases than the first's (a
+/// small circle closed at the lower gate does not replace a longer linear molecule), and then
+/// only when it leaves fewer linear molecules.
+fn prefer_retry(first: &Value, second: &Value) -> bool {
+    let failed = |v: &Value| v["status"].as_str().is_some_and(|s| s.starts_with("failed"));
+    let bases = |v: &Value| -> u64 { v["lengths"].as_array().into_iter().flatten().filter_map(Value::as_u64).sum() };
+    let (Some(open), Some(left)) = (linear_molecules(first), linear_molecules(second)) else {
+        return false;
+    };
+    !failed(second) && bases(second) >= bases(first) && left < open
+}
+
+fn linear_molecules(report: &Value) -> Option<usize> {
+    let c = report["circular"].as_array()?;
+    if c.is_empty() {
+        return None;
+    }
+    Some(c.iter().filter(|v| v.as_bool() == Some(false)).count())
+}
+
+/// Whether a run of one organelle goes through `shallow_gate_retry`: HiFi reads, gated
+/// whole-genome recruitment by seeds at the default fold (no `--extend-gate-fold`).
+fn shallow_retry_applies(cfg: &RunConfig) -> bool {
+    cfg.read_type == ReadType::Hifi
+        && cfg.gated_recruit
+        && cfg.recruit_gate_fold.is_none()
+        && cfg.read_set == ReadSet::WholeGenome
+        && cfg.recruit != RecruitBy::Discover
+}
+
+/// One organelle, HiFi reads, gated recruitment at the default fold (`shallow_retry_applies`):
+/// when the assembly leaves a molecule linear, recruit and assemble once more with the gate at
+/// `SHALLOW_GATE_FOLD` times the nuclear peak, and keep that only if it leaves fewer linear
+/// molecules (`prefer_retry`). The gate is a single depth for the whole organelle, but an
+/// organelle's depth along its length is not one depth: Ceratobasidium cereale (PMAT2 panel, v3
+/// draw, fungus; NCBI MT887630.1, 153,061 bp): the reads stand 30-40x over most of it and
+/// 15-19x over 77-99 kb, the nucleus 8x, the gate 24x; recruitment stopped at both edges of the
+/// shallow stretch and the molecule came out linear, 134,194 bp. At 12x the shallow stretch's
+/// reads joined and it closed, 156,349 bp circular. Nothing changes when the first assembly
+/// closes (no retry runs), when a fold was given (`--extend-gate-fold`), or for both organelles
+/// at once (the plastid's reads stand in the nucleus' depth range only as its insertions there,
+/// and a run of both keeps the default gate). Each attempt, recruitment included, is made in a
+/// folder of its own and only the one kept is published into `--out` (`staged_run`): the two
+/// never share a path, nothing is moved aside or told apart afterwards, and what else is in
+/// `--out` is never moved or deleted.
+fn shallow_gate_retry(
+    cfg: &RunConfig,
+    organelle: &'static str,
+    sr_min_graph_bases: Option<u64>,
+    experimental_deep_bubble_fraction: Option<f64>,
+) -> Result<Value> {
+    let attempt = |dir: &Path, fold: Option<f64>| -> Result<Value> {
+        let mut c = cfg.clone();
+        c.out = dir.to_path_buf();
+        c.recruit_gate_fold = fold;
+        if fold.is_some() {
+            // a --recruit-cache must be a new folder for each recruitment
+            c.recruit_cache = cfg.recruit_cache.as_deref().map(lower_gate_cache);
+        }
+        let mut files = BTreeMap::new();
+        let mut gate = c.shared_depth_gate.clone();
+        let mut recruited = recruit_all(&c, &[organelle], &mut files, &mut gate)?;
+        let r = recruited.remove(organelle).expect("one entry per organelle")?;
+        assemble_organelle(&c, organelle, &r, &c.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, &[], gate.as_deref())
+    };
+    let mut open = 0;
+    let (mut report, retry) = staged_run(
+        &cfg.out,
+        |dir| attempt(dir, None),
+        |first, dir| {
+            open = linear_molecules(first).unwrap_or(0);
+            if open == 0 {
+                return None;
+            }
+            log(&format!(
+                "{organelle}: {open} linear molecule(s) at the default gate: recruiting again at {SHALLOW_GATE_FOLD}x the nuclear peak"
+            ));
+            let second = attempt(dir, Some(SHALLOW_GATE_FOLD));
+            if let Err(e) = &second {
+                if disk_full(e) {
+                    log(&format!(
+                        "{organelle}: the lower-gate attempt ran out of disk ({e:#}); the first attempt stays \
+                         for want of room, not because the lower gate did no better"
+                    ));
+                } else {
+                    log(&format!("{organelle}: at the lower gate failed: {e:#}; the first attempt stays"));
+                }
+            }
+            Some(second)
+        },
+        |first, second| {
+            let keep = prefer_retry(first, second);
+            log(&format!(
+                "{organelle}: at the lower gate {} linear molecule(s) of {}; {}",
+                linear_molecules(second).map_or("no".into(), |n| n.to_string()),
+                second["molecules"],
+                if keep { "kept" } else { "the first attempt stays" }
+            ));
+            keep
+        },
+    )?;
+    let note = match &retry {
+        Retry::NotRun => None,
+        Retry::KeptSecond => Some(json!({"fold": SHALLOW_GATE_FOLD, "first_linear_molecules": open, "kept": true})),
+        Retry::KeptFirst => Some(json!({"fold": SHALLOW_GATE_FOLD, "first_linear_molecules": open, "kept": false})),
+        Retry::Failed { disk_full, error } => Some(json!({
+            "fold": SHALLOW_GATE_FOLD, "first_linear_molecules": open, "kept": false,
+            "second_attempt_failed": error, "disk_full": disk_full,
+        })),
+    };
+    if let Some(note) = note {
+        report["shallow_gate_retry"] = note;
+        write_json(&cfg.out.join("summary.json"), &report)?;
+    }
+    Ok(report)
+}
+
+/// The `--recruit-cache` of the lower-gate attempt: `<cache>.lower_gate` beside the one given
+/// (each recruitment needs a new folder, `replay::Replay::new`).
+fn lower_gate_cache(cache: &Path) -> PathBuf {
+    let mut name = cache.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| "cache".into());
+    name.push(".lower_gate");
+    cache.with_file_name(name)
+}
+
 fn assemble_organelle(
     cfg: &RunConfig,
     organelle: &str,
@@ -3558,7 +3961,7 @@ fn assemble_organelle(
     } else if cfg.prune_gene_free && organelle == "mitochondrion" {
         Some(ComponentFilter::gene_free(organelle, cfg.seed_lineage.name(), !cfg.shallow_seeds)?)
     } else {
-        None
+        Some(ComponentFilter::safety_net(organelle, cfg.seed_lineage.name(), !cfg.shallow_seeds)?)
     };
     let start = match cfg.read_type {
         ReadType::Hifi => cfg.assemble_k.or_else(|| start_k(&recruited.recruitment)),
@@ -3917,13 +4320,46 @@ fn assemble_organelle(
         .run()?;
     // chromosomes and their conformations among the molecules (`ovasm solve chromosomes`); the
     // depth is that of the kept reads, so a shallow component is only to be checked
+    // HiFi reads too shallow to self-correct were assembled as they are: at about 5x the k-mers
+    // of a homopolymer run's two lengths are each held by a few reads, and the graph's way
+    // through it need not be the reads' majority. Sterechinus neumayeri (PMAT2 panel, v3 draw):
+    // 9 mitochondrial reads, depth ~4, k 201; five runs came out one base long (G x5 at 7,083:
+    // reads 4 x 4, 2 x 5), each read with HiFi accuracy. The molecules' runs are set from the
+    // recruited reads (`hp_polish`, its error model learned from them) where a run is read
+    // `SHALLOW_POLISH_MIN_OBS` times: four of the five came back to the reads' majority; the
+    // A x10 at 342, read 16 x 9 and 11 x 10, stays 10. Deep HiFi runs, which correct, are not polished.
+    let homopolymer_polish = if cfg.read_type == ReadType::Hifi
+        && assembly["uncorrected_shallow"].as_bool() == Some(true)
+        && dir.join("molecules.fasta").exists()
+    {
+        let molecules_fa = dir.join("molecules.fasta");
+        let unpolished = dir.join("molecules.unpolished.fasta");
+        log(&format!("polishing the homopolymer runs of the {organelle} molecules with the recruited reads (assembled uncorrected at low depth)"));
+        fs::rename(&molecules_fa, &unpolished)?;
+        let rep = crate::hp_polish::polish(&unpolished, &reads_used, &molecules_fa, SHALLOW_POLISH_MIN_OBS)?;
+        let (added, removed) = rep.molecules.iter().fold((0, 0), |a, m| (a.0 + m.bases_added, a.1 + m.bases_removed));
+        log(&format!(
+            "{} runs judged from {} reads; {} bases added, {} removed",
+            rep.molecules.iter().map(|m| m.runs_judged).sum::<usize>(),
+            rep.reads_placed,
+            added,
+            removed
+        ));
+        files.insert("unpolished_molecules".into(), path_str(&unpolished));
+        Some(serde_json::to_value(&rep)?)
+    } else {
+        None
+    };
     log("calling chromosomes and conformations");
     // a short-read run does not deliver free fragments without seed sequence
     // (`chromosomes::WITHHOLD_READS` read lengths)
-    let withhold = (cfg.read_type == ReadType::Sr)
-        .then(|| median_read_length(&reads_used))
-        .flatten()
+    let median_read = median_read_length(&reads_used);
+    let withhold = median_read
+        .filter(|_| cfg.read_type == ReadType::Sr)
         .map(|l| PathBuf::from((l * crate::chromosomes::WITHHOLD_READS).to_string()));
+    // a circle beside a longer molecule of its component is delivered apart only from one
+    // median read up, with reads across its closing junction (`chromosomes::SUBCIRCLE_RULE`)
+    let min_subcircle = median_read.map(|l| PathBuf::from(l.to_string()));
     Argv::new("solve chromosomes")
         .opt("--gfa", &graph)
         .opt("--evidence", dir.join("evidence.json"))
@@ -3932,6 +4368,7 @@ fn assemble_organelle(
         .opt("--organelle-gfa", dir.join("organelle.gfa"))
         .each("--seeds", cfg.seeds.get(organelle).map_or(&[][..], Vec::as_slice))
         .each("--withhold-under", withhold.as_slice())
+        .each("--min-subcircle", min_subcircle.as_slice())
         .opt("--out-json", dir.join("chromosomes.json"))
         .run()?;
     let chromosomes = read_json(&dir.join("chromosomes.json"))?;
@@ -3941,6 +4378,26 @@ fn assemble_organelle(
         .flatten()
         .filter_map(|w| w["molecule"].as_u64())
         .collect();
+    // low-copy components beside the organelle: where their reads go past their ends
+    // (`low_copy::judge`); a NUMT-like one without genes leaves molecules.fasta
+    let low_copy = if cfg.read_type == ReadType::Hifi {
+        let t = Instant::now();
+        let judged = crate::low_copy::judge(dir, &graph, &reads_used, &recruited.recruitment)?;
+        if let Some(j) = &judged {
+            log(&format!(
+                "low-copy components: {} judged, {} low confidence ({} bp, {}), {} reads scanned in {:.1}s",
+                j.summary["components"].as_array().map_or(0, Vec::len),
+                j.summary["low_confidence"]["count"],
+                j.summary["low_confidence"]["length"],
+                crate::low_copy::LOW_CONFIDENCE_FASTA,
+                j.summary["reads_scanned"],
+                t.elapsed().as_secs_f64()
+            ));
+        }
+        judged
+    } else {
+        None
+    };
     // what the run's own files say about the result, no other tool (`ovasm check assess`)
     log("assessing the assembly from its own evidence");
     Argv::new("check assess")
@@ -4014,6 +4471,7 @@ fn assemble_organelle(
         .enumerate()
         .filter(|(i, _)| !withheld.contains(&(*i as u64 + 1)))
         .map(|(_, m)| m)
+        .filter(|m| !low_copy.as_ref().is_some_and(|j| j.moved_paths.contains(m["path"].as_str().unwrap_or_default())))
         .collect();
     let n_links = evidence["links"].as_array().map_or(0, Vec::len);
     for (key, name) in [
@@ -4053,6 +4511,9 @@ fn assemble_organelle(
     }
     if let Some(f) = linear["configurations_fasta"].as_str() {
         files.insert("configurations_fasta".into(), f.to_string());
+    }
+    if low_copy.as_ref().is_some_and(|j| j.summary["low_confidence"]["count"].as_u64() > Some(0)) {
+        files.insert("low_confidence_fasta".into(), path_str(&dir.join(crate::low_copy::LOW_CONFIDENCE_FASTA)));
     }
     let mut report = json!({
         "backend": "ovasm",
@@ -4108,6 +4569,8 @@ fn assemble_organelle(
         // how many chromosomes the molecules are (a range when the reads cannot tell), each with
         // its conformations and their shares, and the evidence (`ovasm solve chromosomes`)
         "chromosomes": chromosomes,
+        // low-copy components and where their reads go past their ends (`low_copy::judge`)
+        "low_copy": low_copy.as_ref().map(|j| j.summary.clone()),
         // copy number, junction reads, complexity, genes, plastid structure (assessment.json)
         "assessment": assessment,
         "scope": SCOPE,
@@ -4124,6 +4587,17 @@ fn assemble_organelle(
     });
     if let Some(pl) = plastid_layout_summary {
         report["plastid_layout"] = pl;
+    }
+    if let Some(h) = homopolymer_polish {
+        report["homopolymer_polish"] = h;
+        // the polished molecules' lengths, in the same order
+        let polished: Vec<usize> = crate::reconstruct::read_fasta(&dir.join("molecules.fasta"))?
+            .into_iter()
+            .map(|(_, s)| s.len())
+            .collect();
+        if polished.len() == molecules.len() {
+            report["lengths"] = json!(polished);
+        }
     }
     if let Some(m) = methylation_summary {
         report["methylation"] = m;
@@ -4248,8 +4722,17 @@ fn component_filter_summary(report: &Value) -> Value {
             })
         })
         .collect();
+    let gene_free: Vec<Value> = report["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["reason"] == "gene_free" || c["reason"] == "gene_free_shallow")
+        .map(|c| json!({"segments": c["segments"], "length": c["length"], "depth": c["depth"], "shallow": c["reason"] == "gene_free_shallow"}))
+        .collect();
     json!({
         "reference_depth": report["reference_depth"],
+        "gene_free": gene_free,
+        "excluded_gfa": report["excluded_gfa"],
         "kept_components": report["kept_components"],
         "kept_length": report["kept_length"],
         "removed_components": report["removed_components"],
@@ -4372,6 +4855,11 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
         OrganelleChoice::Plastid => &["plastid"],
         OrganelleChoice::Both => &["mitochondrion", "plastid"],
     };
+    if let [organelle] = organelles {
+        if shallow_retry_applies(cfg) {
+            return shallow_gate_retry(cfg, organelle, sr_min_graph_bases, experimental_deep_bubble_fraction);
+        }
+    }
     let mut files = BTreeMap::new();
     let mut shared_gate = cfg.shared_depth_gate.clone();
     let mut recruited: BTreeMap<&'static str, Result<Recruited>> = match cfg.read_set {
@@ -4460,6 +4948,379 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
 
 #[cfg(test)]
 mod tests {
+    /// A test `--out` with an attempt writer: `write(dir, fasta)` writes what a single-organelle
+    /// attempt leaves at the top of its folder (the FASTA, linearization, evidence, graph and a
+    /// summary naming them by path) and returns the summary.
+    fn staged_fixture(tag: &str) -> std::path::PathBuf {
+        let out = std::env::temp_dir().join(format!("ovasm-staged-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        out
+    }
+
+    fn write_attempt(dir: &std::path::Path, fasta: &str, circular: bool) -> serde_json::Value {
+        use std::fs;
+        fs::create_dir_all(dir.join("recruit")).unwrap();
+        fs::write(dir.join("recruit/reads.fastq"), fasta).unwrap();
+        fs::write(dir.join("molecules.fasta"), fasta).unwrap();
+        fs::write(dir.join("assembly.gfa"), fasta).unwrap();
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        fs::write(dir.join("linearization.json"), format!("{{\"fasta\": \"{}\", \"of\": \"{fasta}\"}}", p("molecules.fasta"))).unwrap();
+        fs::write(dir.join("evidence.json"), format!("{{\"gfa\": \"{}\", \"of\": \"{fasta}\"}}", p("assembly.gfa"))).unwrap();
+        let s = serde_json::json!({"status": "complete", "lengths": [fasta.len()], "circular": [circular],
+                                   "molecules": 1, "fasta": p("molecules.fasta"), "of": fasta});
+        fs::write(dir.join("summary.json"), serde_json::to_string(&s).unwrap()).unwrap();
+        s
+    }
+
+    /// C17 #1: the first attempt (one long linear molecule) stays when the second (a shorter
+    /// circle) does not replace it. Every file at the top of `--out` is the first's, the FASTA,
+    /// linearization.json and evidence.json included, and every report names `--out`; when the
+    /// second attempt fails after writing part of its files, the same. The second stays when it
+    /// is preferred, whole.
+    #[test]
+    fn the_attempt_kept_comes_out_whole_with_its_fasta_and_its_reports_naming_out() {
+        use super::{prefer_retry, staged_run};
+        use std::fs;
+        for second_fails in [false, true] {
+            let out = staged_fixture(if second_fails { "first-fails2" } else { "first-stays" });
+            let (report, kept) = staged_run(
+                &out,
+                |d| Ok(write_attempt(d, &"A".repeat(100), false)),
+                |_, d| {
+                    let s = write_attempt(d, &"B".repeat(90), true);
+                    if second_fails {
+                        fs::remove_file(d.join("molecules.fasta")).unwrap();
+                        return Some(Err(anyhow::anyhow!("failed after removing its FASTA")));
+                    }
+                    Some(Ok(s))
+                },
+                prefer_retry,
+            )
+            .unwrap();
+            assert_eq!(kept, if second_fails { super::Retry::Failed { disk_full: false, error: "failed after removing its FASTA".into() } } else { super::Retry::KeptFirst });
+            let a = "A".repeat(100);
+            assert_eq!(fs::read_to_string(out.join("molecules.fasta")).unwrap(), a);
+            assert_eq!(fs::read_to_string(out.join("recruit/reads.fastq")).unwrap(), a);
+            let fasta = out.join("molecules.fasta").to_string_lossy().into_owned();
+            for f in ["linearization.json", "summary.json"] {
+                let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(out.join(f)).unwrap()).unwrap();
+                assert_eq!((v["fasta"].as_str().unwrap(), v["of"].as_str().unwrap()), (fasta.as_str(), a.as_str()), "{f}");
+            }
+            let ev: serde_json::Value = serde_json::from_str(&fs::read_to_string(out.join("evidence.json")).unwrap()).unwrap();
+            assert_eq!(ev["gfa"].as_str().unwrap(), out.join("assembly.gfa").to_string_lossy());
+            assert_eq!(report["fasta"].as_str().unwrap(), fasta);
+            let left: Vec<_> = fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            assert!(left.iter().all(|n| !n.starts_with(".ovasm_run_")), "{left:?}");
+            fs::remove_dir_all(&out).unwrap();
+        }
+        let out = staged_fixture("second-stays");
+        let (report, kept) = staged_run(
+            &out,
+            |d| Ok(write_attempt(d, &"A".repeat(100), false)),
+            |_, d| Some(Ok(write_attempt(d, &"C".repeat(120), true))),
+            prefer_retry,
+        )
+        .unwrap();
+        assert_eq!(kept, super::Retry::KeptSecond);
+        let c = "C".repeat(120);
+        for f in ["molecules.fasta", "assembly.gfa", "recruit/reads.fastq"] {
+            assert_eq!(fs::read_to_string(out.join(f)).unwrap(), c, "{f}");
+        }
+        assert_eq!(report["fasta"].as_str().unwrap(), out.join("molecules.fasta").to_string_lossy());
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    /// C17 #2: files another process puts in `--out` while the run is made (a top-level
+    /// reference.json during the second attempt, seeds/foreign.txt during the first, in a folder
+    /// of the name the run writes too) are never moved or deleted, whichever attempt stays.
+    #[test]
+    fn files_others_put_in_out_during_the_run_are_never_moved_or_deleted() {
+        use super::{prefer_retry, staged_run};
+        use std::fs;
+        for second_len in [90, 120] {
+            let out = staged_fixture(&format!("foreign-{second_len}"));
+            fs::write(out.join("notes.txt"), "mine").unwrap();
+            let (_, kept) = staged_run(
+                &out,
+                |d| {
+                    fs::create_dir_all(out.join("seeds")).unwrap();
+                    fs::write(out.join("seeds/foreign.txt"), "theirs").unwrap();
+                    let s = write_attempt(d, &"A".repeat(100), false);
+                    fs::create_dir_all(d.join("seeds")).unwrap();
+                    fs::write(d.join("seeds/seed.fa"), "run").unwrap();
+                    Ok(s)
+                },
+                |_, d| {
+                    fs::write(out.join("reference.json"), "{\"theirs\": true}").unwrap();
+                    Some(Ok(write_attempt(d, &"B".repeat(second_len), true)))
+                },
+                prefer_retry,
+            )
+            .unwrap();
+            let kept = kept == super::Retry::KeptSecond;
+            assert_eq!(kept, second_len > 100);
+            assert_eq!(fs::read_to_string(out.join("reference.json")).unwrap(), "{\"theirs\": true}");
+            assert_eq!(fs::read_to_string(out.join("seeds/foreign.txt")).unwrap(), "theirs");
+            assert_eq!(fs::read_to_string(out.join("notes.txt")).unwrap(), "mine");
+            assert_eq!(out.join("seeds/seed.fa").exists(), !kept, "the first's seeds come out only with it");
+            fs::remove_dir_all(&out).unwrap();
+        }
+    }
+
+    /// C17: when the first attempt fails part-way (its FASTA cleared, summary not yet written),
+    /// `--out` keeps the earlier run's summary and FASTA as they were, and the failed attempt's
+    /// files are kept in the run's own folder. An existing `.ovasm_run_<pid>` folder (a crashed
+    /// run with the same process number) is not reused or touched.
+    #[test]
+    fn a_failed_first_attempt_leaves_out_as_it_was() {
+        use super::{prefer_retry, staged_run};
+        use std::fs;
+        let out = staged_fixture("first-fails");
+        fs::write(out.join("summary.json"), "{\"earlier\": true}").unwrap();
+        fs::write(out.join("molecules.fasta"), ">earlier\nACGT\n").unwrap();
+        let crashed = out.join(format!(".ovasm_run_{}", std::process::id()));
+        fs::create_dir_all(&crashed).unwrap();
+        fs::write(crashed.join("left.txt"), "crashed").unwrap();
+        let r = staged_run(
+            &out,
+            |d| {
+                fs::write(d.join("assembly.gfa"), "partial").unwrap();
+                Err(anyhow::anyhow!("failed before the summary"))
+            },
+            |_, _| panic!("no second attempt after a failed first"),
+            prefer_retry,
+        );
+        assert!(r.is_err());
+        assert_eq!(fs::read_to_string(out.join("summary.json")).unwrap(), "{\"earlier\": true}");
+        assert_eq!(fs::read_to_string(out.join("molecules.fasta")).unwrap(), ">earlier\nACGT\n");
+        assert!(!out.join("assembly.gfa").exists());
+        assert_eq!(fs::read_to_string(crashed.join("left.txt")).unwrap(), "crashed");
+        let failed = out.join(format!(".ovasm_run_{}-1/default_gate/assembly.gfa", std::process::id()));
+        assert_eq!(fs::read_to_string(failed).unwrap(), "partial");
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    /// C28 (1): publishing clears what the attempt clears in place, through the same function and
+    /// list. An earlier run's molecules.fasta, partial FASTA, configurations, filtered graph,
+    /// components report and backbone graph go when the attempt kept has none of them, exactly as
+    /// `GraphAttempts::attempt` leaves an organelle folder in place; an earlier file of another
+    /// name stays; a dangling link named molecules.fasta stays in both.
+    #[test]
+    fn publishing_clears_the_earlier_results_the_attempt_clears_in_place() {
+        use super::{clear_stale_results, prefer_retry, staged_run, Retry, STALE_RESULTS};
+        use std::fs;
+        let earlier = |dir: &std::path::Path| {
+            for n in STALE_RESULTS {
+                fs::write(dir.join(n), "earlier").unwrap();
+            }
+            fs::write(dir.join("my_notes.txt"), "mine").unwrap();
+        };
+        let listing = |dir: &std::path::Path| {
+            let mut v: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        let in_place = staged_fixture("stale-in-place");
+        earlier(&in_place);
+        clear_stale_results(&in_place, |_| false).unwrap();
+        let out = staged_fixture("stale");
+        earlier(&out);
+        let (_, retry) = staged_run(
+            &out,
+            |d| {
+                fs::write(d.join("summary.json"), "{}").unwrap();
+                Ok(serde_json::json!({"status": "no_molecule", "circular": []}))
+            },
+            |_, _| None,
+            prefer_retry,
+        )
+        .unwrap();
+        assert_eq!(retry, Retry::NotRun);
+        let mut published = listing(&out);
+        published.retain(|n| n != "summary.json");
+        assert_eq!(published, listing(&in_place));
+        assert_eq!(published, vec!["my_notes.txt".to_string()]);
+        #[cfg(unix)]
+        {
+            for d in [&in_place, &out] {
+                std::os::unix::fs::symlink(d.join("gone.fasta"), d.join("molecules.fasta")).unwrap();
+            }
+            clear_stale_results(&in_place, |_| false).unwrap();
+            staged_run(&out, |_| Ok(serde_json::json!({"circular": []})), |_, _| None, prefer_retry).unwrap();
+            for d in [&in_place, &out] {
+                assert!(fs::symlink_metadata(d.join("molecules.fasta")).is_ok(), "{} keeps the dangling link", d.display());
+            }
+        }
+        fs::remove_dir_all(&in_place).unwrap();
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    /// C28 (4): an earlier entry of replicates/ is replaced only where the attempt kept has one of
+    /// that name; a file someone put in replicates/ during the run and an earlier run's other
+    /// replicate stay.
+    #[test]
+    fn publishing_replaces_only_the_replicates_the_run_made() {
+        use super::{prefer_retry, staged_run};
+        use std::fs;
+        let out = staged_fixture("replicates");
+        fs::create_dir_all(out.join("replicates/r1/sub")).unwrap();
+        fs::write(out.join("replicates/r1/sub/old.json"), "earlier").unwrap();
+        fs::create_dir_all(out.join("replicates/r9")).unwrap();
+        fs::write(out.join("replicates/r9/old.json"), "earlier").unwrap();
+        staged_run(
+            &out,
+            |d| {
+                fs::write(out.join("replicates/notes.txt"), "theirs").unwrap();
+                fs::create_dir_all(d.join("replicates/r1/sub")).unwrap();
+                fs::write(d.join("replicates/r1/sub/new.json"), "run").unwrap();
+                fs::write(d.join("replicates/summary.json"), "run").unwrap();
+                Ok(serde_json::json!({"circular": []}))
+            },
+            |_, _| None,
+            prefer_retry,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(out.join("replicates/notes.txt")).unwrap(), "theirs");
+        assert_eq!(fs::read_to_string(out.join("replicates/r9/old.json")).unwrap(), "earlier");
+        assert!(!out.join("replicates/r1/sub/old.json").exists());
+        assert_eq!(fs::read_to_string(out.join("replicates/r1/sub/new.json")).unwrap(), "run");
+        assert_eq!(fs::read_to_string(out.join("replicates/summary.json")).unwrap(), "run");
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    /// C28 (2): both attempt folders exist before their attempt starts, so the disk under the
+    /// lower-gate one can be asked for room for the read cache; an explicit --recruit-cache under a
+    /// --out not made yet gets its parent made, and the lower-gate attempt its own new folder.
+    #[test]
+    fn the_read_cache_finds_its_disk_and_its_folder_for_both_attempts() {
+        use super::{lower_gate_cache, prefer_retry, staged_run};
+        use std::fs;
+        let out = staged_fixture("cache");
+        staged_run(
+            &out,
+            |d| {
+                assert!(d.is_dir());
+                Ok(serde_json::json!({"circular": [false]}))
+            },
+            |_, d| {
+                assert!(d.is_dir(), "the lower-gate folder is made before its attempt");
+                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+                assert!(super::free_bytes(d).is_some());
+                None
+            },
+            prefer_retry,
+        )
+        .unwrap();
+        let cache = out.join("new-out/recruit/cache");
+        crate::replay::Replay::new(&cache).unwrap();
+        assert!(cache.is_dir());
+        let lower = lower_gate_cache(&cache);
+        assert_eq!(lower, out.join("new-out/recruit/cache.lower_gate"));
+        crate::replay::Replay::new(&lower).unwrap();
+        assert!(crate::replay::Replay::new(&cache).is_err(), "a used cache folder is still refused");
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    /// A lower-gate attempt that runs out of disk is reported as such: the first stays for want
+    /// of room, which says nothing of the lower gate.
+    #[test]
+    fn a_second_attempt_out_of_disk_is_reported_as_such() {
+        use super::{disk_full, prefer_retry, staged_run, Retry};
+        let enospc = || anyhow::Error::from(std::io::Error::from_raw_os_error(28)).context("writing the recruited reads");
+        assert!(disk_full(&enospc()));
+        assert!(disk_full(&anyhow::anyhow!("ovasm find recruit: No space left on device (os error 28)")));
+        assert!(!disk_full(&anyhow::anyhow!("reads not found")));
+        let out = staged_fixture("enospc");
+        let (_, retry) = staged_run(
+            &out,
+            |d| Ok(write_attempt(d, &"A".repeat(100), false)),
+            |_, _| Some(Err(enospc())),
+            prefer_retry,
+        )
+        .unwrap();
+        assert!(matches!(retry, Retry::Failed { disk_full: true, .. }), "{retry:?}");
+        assert_eq!(std::fs::read_to_string(out.join("molecules.fasta")).unwrap(), "A".repeat(100));
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    /// The lower-gate attempt stays only when it did not fail, its molecules add up to at least
+    /// the first's bases, and it leaves fewer linear molecules.
+    #[test]
+    fn the_shallow_retry_keeps_neither_a_failed_nor_a_shrunk_second_attempt() {
+        use super::prefer_retry;
+        use serde_json::json;
+        let first = json!({"status": "complete", "lengths": [134194], "circular": [false]});
+        let closed = json!({"status": "complete", "lengths": [156349], "circular": [true]});
+        assert!(prefer_retry(&first, &closed));
+        // a small circle in place of the longer linear molecule
+        let small = json!({"status": "complete", "lengths": [21000], "circular": [true]});
+        assert!(!prefer_retry(&first, &small));
+        // failed, however it looks
+        let failed = json!({"status": "failed_untrustworthy", "lengths": [156349], "circular": [true]});
+        assert!(!prefer_retry(&first, &failed));
+        // as many linear molecules as before
+        let same = json!({"status": "complete", "lengths": [140000], "circular": [false]});
+        assert!(!prefer_retry(&first, &same));
+        // no molecules at all
+        let none = json!({"status": "complete", "lengths": [], "circular": []});
+        assert!(!prefer_retry(&first, &none));
+    }
+
+    /// The median read length is that of every read, so neither the order of the files nor the
+    /// order of the reads within a file changes it (it was the first reads of each file).
+    #[test]
+    fn the_median_read_length_does_not_follow_the_order_of_the_files_or_of_their_reads() {
+        use super::median_read_length;
+        use std::fs;
+        let d = std::env::temp_dir().join(format!("ovasm-median-len-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let rec = |len: usize| format!("@r\n{}\n+\n{}\n", "A".repeat(len), "I".repeat(len));
+        let fq = |name: &str, lens: &[usize]| {
+            let p = d.join(name);
+            fs::write(&p, lens.iter().map(|&l| rec(l)).collect::<String>()).unwrap();
+            p
+        };
+        // one file, the same reads in two orders: three short first, or five long first
+        let short_first = fq("short_first.fq", &[100, 100, 100, 200, 200, 200, 200, 200]);
+        let long_first = fq("long_first.fq", &[200, 200, 200, 200, 200, 100, 100, 100]);
+        assert_eq!(median_read_length(&[short_first.clone()]), Some(200));
+        assert_eq!(median_read_length(&[long_first.clone()]), Some(200));
+        // and across files, in either order
+        let (short, long) = (fq("short.fq", &[100; 3]), fq("long.fq", &[200; 5]));
+        assert_eq!(median_read_length(&[short.clone(), long.clone()]), Some(200));
+        assert_eq!(median_read_length(&[long.clone(), short.clone()]), Some(200));
+        let empty = d.join("empty.fq");
+        fs::write(&empty, "").unwrap();
+        assert_eq!(median_read_length(&[empty.clone(), short.clone(), long.clone()]), Some(200));
+        assert_eq!(median_read_length(&[empty.clone()]), None);
+        assert_eq!(median_read_length(&[d.join("missing.fq")]), None);
+        // the upper median of an even count, as the sorted list's element n / 2
+        let even = fq("even.fq", &[100, 300]);
+        assert_eq!(median_read_length(&[even]), Some(300));
+        // at a scale where the first 50,000 reads of a file would say otherwise: 60,000 reads of
+        // 10 bp, then 100,000 of 20 bp (every read: 20; the first 50,000: 10), and reversed
+        let many = |name: &str, first: (usize, usize), then: (usize, usize)| {
+            let p = d.join(name);
+            let mut s = String::with_capacity(5_000_000);
+            for (len, n) in [first, then] {
+                let r = rec(len);
+                for _ in 0..n {
+                    s.push_str(&r);
+                }
+            }
+            fs::write(&p, s).unwrap();
+            p
+        };
+        let short_first = many("short_first_many.fq", (10, 60_000), (20, 100_000));
+        let long_first = many("long_first_many.fq", (20, 100_000), (10, 60_000));
+        assert_eq!(median_read_length(&[short_first.clone()]), Some(20));
+        assert_eq!(median_read_length(&[long_first.clone()]), Some(20));
+        assert_eq!(median_read_length(&[short_first, long_first]), Some(20));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     /// A merged rescue's `verified.fastq` stays readable for every later reader of `reads_used`
     /// and is deleted only when the guard goes (oat SAMEA111508737); other files stay.
     #[test]
@@ -5159,9 +6020,8 @@ mod tests {
             assert_eq!(s["k_tried"][0]["accepted"], json!(true));
             assert!(s["k_tried"][0]["explained"].as_f64().unwrap() >= MIN_EXPLAINED);
             assert_eq!(s["mode"], "fast");
-            // seed-recruited reads: no component filter, the graph is the assembly graph
-            assert_eq!(s["component_filter"], Value::Null, "{organelle}");
-            assert!(!d.join("assembly.filtered.gfa").exists());
+            // seed-recruited reads: the gene-free safety net only, which removes nothing here
+            assert_eq!(s["component_filter"]["removed_components"], json!(0), "{organelle}");
             assert!(is_rotation(&molecule(&d), genome), "{organelle}");
             let unified = fs::read_to_string(d.join("organelle.gfa")).unwrap();
             assert!(unified.contains("\nP\tdesktop#1#"), "a PanSN path");
