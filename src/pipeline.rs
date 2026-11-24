@@ -3338,12 +3338,15 @@ fn sync_linearization_with_closed_molecules(
         Some(n) => n == name,
         None => flat == idx,
     };
-    let sync = |mols: &mut Vec<Value>, flat: &mut usize| {
+    // returns the paths of the molecules it dropped
+    let sync = |mols: &mut Vec<Value>, flat: &mut usize| -> Vec<String> {
         let mut kept = Vec::with_capacity(mols.len());
+        let mut dropped = Vec::new();
         for mut m in mols.drain(..) {
             let cur = *flat;
             *flat += 1;
             if drops.iter().any(|(i, n)| is(&m, cur, *i, n)) {
+                dropped.extend(m["path"].as_str().map(String::from));
                 continue;
             }
             if let Some((_, _, new_len, k_used)) = updates.iter().find(|(i, n, _, _)| is(&m, cur, *i, n)) {
@@ -3354,6 +3357,14 @@ fn sync_linearization_with_closed_molecules(
             kept.push(m);
         }
         *mols = kept;
+        dropped
+    };
+    // a configuration (witness, ambiguity, alternative) through a dropped molecule's path names a
+    // molecule the FASTA no longer holds: it goes too (review C41: `assemble unify` wrote the
+    // witness [a+, d+, c+] as haplotype 2 through c+ after c+, merged into a+, had left)
+    let through = |config: &Value, gone: &[String]| {
+        config["molecules"].as_array().into_iter().flatten()
+            .any(|m| m["path"].as_str().is_some_and(|p| gone.iter().any(|g| g == p)))
     };
     let mut flat_idx = 0usize;
     let mut total_kept = 0usize;
@@ -3365,9 +3376,16 @@ fn sync_linearization_with_closed_molecules(
                 .and_then(|b| b.get_mut("molecules"))
                 .and_then(|m| m.as_array_mut())
             {
-                sync(mols, &mut flat_idx);
+                let gone = sync(mols, &mut flat_idx);
                 comp_count = Some(mols.len());
                 total_kept += mols.len();
+                if !gone.is_empty() {
+                    for key in ["witness_configurations", "ambiguity_configurations", "alternatives"] {
+                        if let Some(configs) = c.get_mut(key).and_then(|v| v.as_array_mut()) {
+                            configs.retain(|x| !through(x, &gone));
+                        }
+                    }
+                }
             }
             if let Some(n) = comp_count {
                 c["molecules"] = json!(n);
@@ -3379,7 +3397,12 @@ fn sync_linearization_with_closed_molecules(
         .and_then(|b| b.get_mut("molecules"))
         .and_then(|m| m.as_array_mut())
     {
-        sync(best_mols, &mut 0);
+        let gone = sync(best_mols, &mut 0);
+        if !gone.is_empty() {
+            if let Some(configs) = linear.get_mut("alternatives").and_then(|v| v.as_array_mut()) {
+                configs.retain(|x| !through(x, &gone));
+            }
+        }
     }
     if linear.get("molecules").and_then(|v| v.as_u64()).is_some() && flat_idx > 0 {
         linear["molecules"] = json!(total_kept);
@@ -6357,6 +6380,59 @@ mod tests {
         assert_eq!(lin["components"][0]["best"]["molecules"][0]["length"], json!(1600));
         assert_eq!(lin["components"][0]["best"]["molecules"][0]["circular"], json!(false));
         assert_eq!(lin["components"][0]["best"]["molecules"][0]["local_k"], json!(501));
+    }
+
+    /// Review C41: closing A long (linear.1) and dropping A short (linear.3, path c+) also drops
+    /// A's configurations through c+ (the witness [a+, d+, c+], the ambiguity [c+], the
+    /// alternative [a+, c+]); [a+, e+] and B stay. `assemble unify` on the result writes no path
+    /// through c.
+    #[test]
+    fn local_closure_drops_configurations_through_the_dropped_molecule() {
+        let mol = |p: &str| json!({"path": p, "circular": true});
+        let mut lin = json!({
+            "molecules": 3,
+            "components": [
+                {"molecules": 2, "decisive": false,
+                 "best": {"molecules": [
+                    {"path": "a+", "length": 1000, "circular": true, "name": "linear.1"},
+                    {"path": "c+", "length": 100, "circular": true, "name": "linear.3"}], "score": 0.0},
+                 "witness_configurations": [{"molecules": [mol("a+"), mol("d+"), mol("c+")], "score": 0.0},
+                                            {"molecules": [mol("a+"), mol("e+")], "score": 0.0}],
+                 "ambiguity_configurations": [{"molecules": [mol("c+")], "score": 0.0}],
+                 "alternatives": [{"molecules": [mol("a+"), mol("c+")], "score": 0.0}]},
+                {"molecules": 1, "decisive": true,
+                 "best": {"molecules": [{"path": "b+", "length": 800, "circular": true, "name": "linear.2"}], "score": 0.0}}
+            ]
+        });
+        sync_linearization_with_closed_molecules(&mut lin, &[(0, "linear.1".into(), 1050, 301)], &[(2, "linear.3".into())]);
+        let c0 = &lin["components"][0];
+        assert_eq!(c0["witness_configurations"], json!([{"molecules": [mol("a+"), mol("e+")], "score": 0.0}]));
+        assert_eq!(c0["ambiguity_configurations"], json!([]));
+        assert_eq!(c0["alternatives"], json!([]));
+        assert_eq!(lin["components"][1]["best"]["molecules"][0]["name"], json!("linear.2"));
+        // unify writes no path through c
+        let dir = std::env::temp_dir().join(format!("ovasm-closure-unify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut gfa = String::new();
+        for (k, name) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            let sq: String = (0..300 + 17 * k).map(|j| b"ACGT"[(j * 7 + k * 13 + j / 5 + j / 11) % 4] as char).collect();
+            gfa.push_str(&format!("S\t{name}\t{sq}\nL\t{name}\t+\t{name}\t+\t0M\n"));
+        }
+        std::fs::write(dir.join("g.gfa"), gfa).unwrap();
+        std::fs::write(dir.join("lin.json"), lin.to_string()).unwrap();
+        let report = crate::unify::run(&dir.join("g.gfa"), None, Some(&dir.join("lin.json")),
+            &crate::unify::UnifyParams { sample: "s", backend: "ovasm", organelle: "mitochondrion", molecule: "mt", max_alternatives: 3 },
+            &dir.join("out.gfa"), &dir.join("out.json")).unwrap();
+        let text = std::fs::read_to_string(dir.join("out.gfa")).unwrap();
+        let c_seq: String = (0..300 + 17 * 2).map(|j| b"ACGT"[(j * 7 + 2 * 13 + j / 5 + j / 11) % 4] as char).collect();
+        let c_pieces: Vec<&str> = text.lines().filter(|l| l.starts_with("S\t"))
+            .filter_map(|l| { let f: Vec<&str> = l.split('\t').collect(); (c_seq.contains(f[2]) && f[2].len() > 50).then_some(f[1]) }).collect();
+        assert!(!c_pieces.is_empty(), "{text}");
+        for l in text.lines().filter(|l| l.starts_with("P\t")) {
+            let steps: Vec<&str> = l.split('\t').nth(2).unwrap().split(',').map(|x| &x[..x.len() - 1]).collect();
+            assert!(!steps.iter().any(|x| c_pieces.contains(x)), "{l} {:?}", report.paths);
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Review C37: A long (linear.1) and A short (linear.3) in one component, B (linear.2) in
