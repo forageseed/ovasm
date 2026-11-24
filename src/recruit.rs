@@ -1486,6 +1486,9 @@ pub struct TargetOutput {
     pub name: String,
     pub recruited_reads: u64,
     pub recruited_bases: u64,
+    /// Breadth on original target-exclusive seeds in the pre-cap read sample.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed_anchor_kmers: Option<usize>,
     pub seed_length: u64,
     /// recruited bases / seed length; approximate when seeds come from a related species.
     pub estimated_depth: f64,
@@ -2050,6 +2053,13 @@ fn leftover_at_depth(
     deep: f64,
     (lo, hi): (f64, f64),
 ) -> bool {
+    // A high median on the baited portion must not hide quieter new sequence
+    // when ambiguous nuclear peaks call for the conservative bootstrap gate.
+    let minimum = if g.report.single_copy_peak_depth.is_some() && deep >= g.organelle_min_depth {
+        lo.max(deep)
+    } else {
+        lo
+    };
     if g.k() == bait.k {
         let bit = 1u8 << t;
         let others = !bit;
@@ -2057,20 +2067,20 @@ fn leftover_at_depth(
             .profile_of(seq, deep, |km| bait.get(km) & bit == 0)
             .filter(|p| p.sampled >= LEFTOVER_NEW_MIN_SAMPLES)
         {
-            if (lo..=hi).contains(&new.median) {
+            if (minimum..=hi).contains(&new.median) {
                 return true;
             }
             if bait.targets.len() > 1 && new.median > hi {
                 let unbaited_ok = g
                     .profile_of(seq, deep, |km| bait.get(km) == 0)
                     .filter(|p| p.sampled >= LEFTOVER_NEW_MIN_SAMPLES)
-                    .is_some_and(|u| u.organelle_like && (lo..=hi).contains(&u.median));
+                    .is_some_and(|u| u.organelle_like && (minimum..=hi).contains(&u.median));
                 if unbaited_ok
                     && g.profile_of(seq, deep, |km| bait.get(km) & others != 0)
                         .is_some_and(|o| o.sampled >= LEFTOVER_NEW_MIN_SAMPLES)
                     && g.profile_of(seq, deep, |km| bait.get(km) == bit)
                         .filter(|p| p.sampled >= LEFTOVER_NEW_MIN_SAMPLES)
-                        .is_some_and(|own| own.organelle_like && (lo..=hi).contains(&own.median))
+                        .is_some_and(|own| own.organelle_like && (minimum..=hi).contains(&own.median))
                 {
                     return true;
                 }
@@ -2078,7 +2088,7 @@ fn leftover_at_depth(
             return false;
         }
     }
-    g.median_depth(seq).is_some_and(|d| (lo..=hi).contains(&d))
+    g.median_depth(seq).is_some_and(|d| (minimum..=hi).contains(&d))
 }
 /// Fewest sampled new k-mers `leftover_at_depth` judges a leftover's added sequence by (one in
 /// 64 sampled: about 1 kb).
@@ -2185,7 +2195,11 @@ fn extension_deep(g: &DepthGate, core: Option<f64>) -> f64 {
         if let Some((single, high_band_edge)) = g.single_copy_for_extension(target_low) {
             return organelle.min((single * c).sqrt().max(high_band_edge).min(target_low));
         }
-        let nuclear = extension_nuclear(g);
+        let nuclear = if g.report.single_copy_peak_depth.is_some() {
+            f64::from(g.nuclear_peak_depth)
+        } else {
+            extension_nuclear(g)
+        };
         organelle.min((nuclear * c).sqrt()).min(target_low.max(nuclear))
     })
 }
@@ -2296,6 +2310,52 @@ fn extends(
     } else {
         (whole, false)
     }
+}
+
+/// When a fitted collapsed band overlaps the target's lower tail, only reads
+/// backed by the original target-specific seed can use the single-copy gate.
+/// Require a sampled original anchor and evidence on the read above the collapsed
+/// mode after masking deeper targets; low-depth support alone is ambiguous.
+/// Newly added bait is not evidence, and blind bootstrap does not use this path.
+fn anchored_extension_deep(g: &DepthGate, core: Option<f64>) -> Option<f64> {
+    let core = core?;
+    g.copy_ratio()?.1?;
+    if core <= g.collapsed_band_upper() || EXTEND_NEAR_CORE * core > g.collapsed_band_upper() {
+        return None;
+    }
+    let single = f64::from(g.report.single_copy_peak_depth?);
+    Some(g.organelle_min_depth.min((single * core).sqrt()))
+}
+
+fn extends_with_anchor(
+    g: &DepthGate,
+    bait: &BaitSet,
+    t: usize,
+    seq: &[u8],
+    deep: f64,
+    bounds: (Option<f64>, Option<f64>),
+    strip_others: u8,
+    anchored: Option<(&BaitSet, f64)>,
+) -> (Gauge, bool) {
+    let normal = extends(g, bait, t, seq, deep, bounds, strip_others);
+    let Some((original, lower)) = anchored.filter(|_| normal.0 != Gauge::Extends) else {
+        return normal;
+    };
+    let collapsed = f64::from(g.nuclear_peak_depth);
+    let supports_target = |p: ReadDepth| p.sampled >= LEFTOVER_NEW_MIN_SAMPLES
+        && p.median > collapsed && bounds.1.is_none_or(|hi| p.median <= hi);
+    if original.k != g.k() {
+        return normal;
+    }
+    let seed = g.profile_of(seq, collapsed, |km| original.get(km) == 1 << t);
+    if !seed.is_some_and(|p| p.sampled >= LEFTOVER_NEW_MIN_SAMPLES && p.median >= lower)
+        || !(seed.is_some_and(supports_target) || g.profile_of(seq, collapsed, |km| {
+            bait.get(km) & strip_others == 0
+        }).is_some_and(supports_target))
+    {
+        return normal;
+    }
+    extends(g, bait, t, seq, lower, bounds, strip_others)
 }
 
 /// Most sequence a target named for an organelle can stand for (recruited bases over read
@@ -2794,6 +2854,38 @@ fn pass_depths(gate: Option<&DepthGate>, res: &ScanResult) -> PassDepths {
     d
 }
 
+/// An abrupt rise in recruited bases needs commensurate growth in independent
+/// anchor breadth. Allow ordinary growth (up to fourfold) without that test.
+pub(crate) const MAX_RECRUIT_BASE_GROWTH: u64 = 4;
+
+pub(crate) fn excessive_recruit_growth(previous: u64, current: u64) -> bool {
+    current > previous.saturating_mul(MAX_RECRUIT_BASE_GROWTH)
+}
+
+pub(crate) fn anchor_growth_supports(previous: u64, current: u64, old: usize, new: usize) -> bool {
+    new > old && (old == 0 || current as f64 / previous.max(1) as f64
+        <= MAX_RECRUIT_BASE_GROWTH as f64 * new as f64 / old as f64)
+}
+
+/// Breadth on the *original* bait, not depth or hits on words added since.
+/// Repeated copies of the same seed word do not increase it. Compare the
+/// same bounded, deterministic read-name sample used by the depth estimator.
+pub(crate) fn anchor_breadth(anchors: &BaitSet, target: usize, sample: &[&[u8]]) -> usize {
+    let bit = 1u8 << target;
+    sample.par_iter().fold(FxHashSet::default, |mut seen, seq| {
+        seen.extend(CanonicalKmers::new(seq, anchors.k)
+            .map(|(_, km)| km).filter(|&km| anchors.get(km) == bit));
+        seen
+    }).reduce(FxHashSet::default, |mut a, b| { a.extend(b); a }).len()
+}
+
+struct AcceptedBait {
+    bait: BaitSet,
+    tandem_core: Vec<Option<f64>>,
+    tandem_admit: Vec<bool>,
+    core_depth: Vec<Option<f64>>,
+}
+
 /// Stop before committing a rapidly expanding k-mer-gated bait. This is a
 /// recruitment guard, not a determination of the sequence's physical origin.
 fn runaway_bait_gain(previous: Option<usize>, gain: usize, bait_target_kmers: usize) -> bool {
@@ -2839,7 +2931,7 @@ pub(crate) fn run_with_options(
     admission_manifest: Option<&Path>,
     exclusion_manifest: Option<&Path>,
 ) -> Result<RecruitReport> {
-    run_with_options_and_gate(bait, cfg, audit_frontier, admission_manifest, exclusion_manifest)
+    run_with_options_and_gate(bait, cfg, audit_frontier, admission_manifest, exclusion_manifest, None)
         .map(|(r, _)| r)
 }
 
@@ -2847,6 +2939,7 @@ pub(crate) fn run_with_options_and_gate(
     mut bait: BaitSet, mut cfg: RecruitConfig, audit_frontier: bool,
     admission_manifest: Option<&Path>,
     exclusion_manifest: Option<&Path>,
+    report_anchors: Option<&BaitSet>,
 ) -> Result<(RecruitReport, Option<DepthGate>)> {
     use crate::retained::{FrontierAudit, FrontierReason};
 
@@ -2870,7 +2963,10 @@ pub(crate) fn run_with_options_and_gate(
     if replay.is_some() {
         bait.track_changes();
     }
-    let mut result = None;
+    let mut result: Option<ScanResult> = None;
+    let anchors = (cfg.iterations > 1).then(|| bait.snapshot());
+    let mut accepted_bait: Option<AcceptedBait> = None;
+    let mut growth_rollback = false;
     let input_metadata = if replay.is_some() {
         cfg.inputs
             .iter()
@@ -3039,10 +3135,64 @@ pub(crate) fn run_with_options_and_gate(
             ScanPolicies { admission: admission.as_mut(), exclusions: exclusions.as_mut(), pass: Some(it + 1) },
         )?;
 
+        // Inspect the trial before letting it change depth, seed the frontier, or
+        // bootstrap another round. An enlarged bait is not independent evidence.
+        if let (Some(prior), Some(anchors)) = (&result, &anchors) {
+            let rejected: Vec<_> = (0..n_targets).filter_map(|t| {
+                let (old, new) = (prior.recruited[t].bases, res.recruited[t].bases);
+                if !excessive_recruit_growth(old, new) {
+                    return None;
+                }
+                let a = anchor_breadth(anchors, t, &prior.all_sample[t].reads());
+                let b = anchor_breadth(anchors, t, &res.all_sample[t].reads());
+                eprintln!("[ovasm] {}: pass {} recruited bases {old} -> {new}, original anchor breadth {a} -> {b}", bait.targets[t].name, it + 1);
+                (!anchor_growth_supports(old, new, a, b)).then(|| format!(
+                    "{}: rejected pass {}: recruited bases {old} -> {new} exceed the {}x growth limit without matching original-anchor coverage ({a} -> {b}); retained the preceding pass",
+                    bait.targets[t].name, it + 1, MAX_RECRUIT_BASE_GROWTH,
+                ))
+            }).collect();
+            if !rejected.is_empty() {
+                warnings.extend(rejected);
+                eprintln!("[ovasm] recruit pass {} rejected; restoring previous bait and read assignments", it + 1);
+                drop(res);
+                let previous = accepted_bait.take().expect("previous pass snapshot");
+                bait = previous.bait;
+                core_depth = previous.core_depth;
+                bait.prepare_lookup();
+                let restored_tandem = gate.as_ref().filter(|_| cfg.params.min_distinct > 0.0)
+                    .map(|g| TandemCheck { gate: g, core: previous.tandem_core, admitted: previous.tandem_admit });
+                if let Some(plan) = &mut exclusions {
+                    plan.discard_pass(it + 1);
+                }
+                let restored = scan(
+                    &cfg.inputs, &bait, &cfg.params,
+                    &Writes {
+                        out_dir: &cfg.out_dir, numt_path: &numt_path, used: &used,
+                        keep: None, mates: None, pt_guarded_targets: 0, pt_targets_mask,
+                    },
+                    None, None, false, None, None, restored_tandem.as_ref(),
+                    ScanPolicies { admission: admission.as_mut(), exclusions: exclusions.as_mut(), pass: None },
+                )?;
+                anyhow::ensure!(restored.reads == prior.reads && restored.bases == prior.bases
+                    && restored.recruited.iter().zip(&prior.recruited).all(|(a, b)| a.reads == b.reads && a.bases == b.bases),
+                    "recruitment rollback did not reproduce the preceding pass");
+                result = Some(restored);
+                stopped.fill(Some("recruit_growth_guard"));
+                growth_rollback = true;
+                break;
+            }
+        }
+
         if crate::recruit::profiling() {
             eprintln!("[ovasm] profile iteration {} pre-scan+scan {:.1}s", it + 1, t0.elapsed().as_secs_f64());
         }
         let last = it + 1 == cfg.iterations.max(1);
+        if !last {
+            accepted_bait = Some(AcceptedBait {
+                bait: bait.snapshot(), tandem_core: tandem_core.clone(), tandem_admit: tandem_admit.clone(),
+                core_depth: Vec::new(),
+            });
+        }
         if gate.is_none() && wants_gate && (!last || cfg.max_read_depth.is_some()) {
             gate = Some(build_gate(&mut cfg, replay.as_ref(), gate_sketch.take(), &mut warnings)?);
         }
@@ -3156,6 +3306,22 @@ pub(crate) fn run_with_options_and_gate(
             if core_depth[t].is_some() {
                 tandem_core[t] = core_depth[t];
             }
+        }
+        if let Some(stable) = &mut accepted_bait {
+            stable.core_depth.clone_from(&core_depth);
+        }
+        if let Some(g) = gate.as_ref().filter(|g| g.report.single_copy_peak_depth.is_some()) {
+            eprintln!("[ovasm] recruit depth pass {}: read_peak={}x kmer_peak={}x low_peak={:?} ratio/fitted={:?} global={:.1}x target={:?} core={:?} measured={:?} near={:?} collapsed_upper={:.1}x separated={:?} extension={:?} anchored_extension={:?} core_floor={:?} high_copy_ceiling={:?}",
+                it + 1, g.nuclear_peak_depth, g.report.kmer_peak_depth,
+                g.report.single_copy_peak_depth, g.copy_ratio(), g.organelle_min_depth,
+                depths.read, core_depth, depths.measured,
+                core_depth.iter().map(|c| c.map(|d| EXTEND_NEAR_CORE * d)).collect::<Vec<_>>(),
+                g.collapsed_band_upper(),
+                core_depth.iter().map(|c| c.is_some_and(|d| g.single_copy_for_extension(EXTEND_NEAR_CORE * d).is_some())).collect::<Vec<_>>(),
+                core_depth.iter().map(|&c| cfg.extend_gate.then(|| extension_deep(g, c))).collect::<Vec<_>>(),
+                core_depth.iter().map(|&c| cfg.extend_gate.then(|| anchored_extension_deep(g, c)).flatten()).collect::<Vec<_>>(),
+                core_depth.iter().map(|c| c.map(|d| EXTEND_CORE_FLOOR * d)).collect::<Vec<_>>(),
+                core_depth.iter().map(|c| c.map(|d| HIGH_COPY_FOLD * d)).collect::<Vec<_>>());
         }
         if cfg.extend_gate && !last {
             for t in 0..n_targets {
@@ -3275,6 +3441,8 @@ pub(crate) fn run_with_options_and_gate(
                 let ceiling = core_depth[t].map(|c| HIGH_COPY_FOLD * c);
                 let bounds = (floor, ceiling);
                 let strip_others = strippable_others(&bait, t, &core_depth);
+                let anchored = extend_gate.and_then(|g| anchors.as_ref().zip(anchored_extension_deep(g, core_depth[t])));
+                let gate_depth = extend_gate.map(|g| extension_deep(g, core_depth[t]));
                 let (mut fresh, mut picked) = (Vec::new(), Vec::<Vec<u8>>::new());
                 for_each_rec(&path, |r| {
                     let key = name_key(&r.id);
@@ -3306,12 +3474,12 @@ pub(crate) fn run_with_options_and_gate(
                             return;
                         }
                     }
-                    let Some(g) = extend_gate else {
+                    let Some((g, deep)) = extend_gate.zip(gate_depth) else {
                         picked.push(r.seq);
                         return;
                     };
                     let (verdict, by_new) =
-                        extends(g, &bait, t, &r.seq, extension_deep(g, core_depth[t]), bounds, strip_others);
+                        extends_with_anchor(g, &bait, t, &r.seq, deep, bounds, strip_others, anchored);
                     if let Some(reason) = frontier_reason(verdict) {
                         if (!frontier_withheld[t] || frontier_audit.is_some())
                             && has_unbaited_kmer(&bait, t, &r.seq)
@@ -3505,7 +3673,7 @@ pub(crate) fn run_with_options_and_gate(
                 let Some(g) = extend_gate.filter(|_| added[t] > 0) else {
                     continue;
                 };
-                let deep = extension_deep(g, core_depth[t]);
+                let deep = gate_depth.expect("extension depth");
                 let mut pending = res.frontier[t].reads();
                 for _ in 0..FRONTIER_STEPS {
                     bait.prepare_lookup();
@@ -3528,7 +3696,7 @@ pub(crate) fn run_with_options_and_gate(
                     let judged: Vec<(&[u8], Gauge, bool)> = ready
                         .into_par_iter()
                         .map(|s| {
-                            let (verdict, by_new) = extends(g, &bait, t, s, deep, bounds, strip_others);
+                            let (verdict, by_new) = extends_with_anchor(g, &bait, t, s, deep, bounds, strip_others, anchored);
                             (s, verdict, by_new)
                         })
                         .collect();
@@ -3642,6 +3810,12 @@ pub(crate) fn run_with_options_and_gate(
                     None,
                     exclusions.as_ref(),
                 )?;
+                if g.report.single_copy_peak_depth.is_some() {
+                    eprintln!("[ovasm] recruit bootstrap pass {} {}: target={ref_depth:?} floor={floor:.1}x global={:.1}x established={:?} candidates={} recruited={} prior_bases={}",
+                        it + 1, bait.targets[t].name, g.organelle_min_depth,
+                        ref_depth.map(|own| (leftover_bootstrap_deep(g, own), LEFTOVER_DEPTH.0 * own, LEFTOVER_DEPTH.1 * own)),
+                        picked.len(), res.recruited[t].reads, res.recruited[t].bases);
+                }
                 // A seed that failed is bootstrapped from all of them. One that recruits more
                 // reads than are left as deep partial candidates has its genome already, and its
                 // leftovers are other deep sequence (Antitrichia: 7 nuclear repeat reads beside
@@ -3987,7 +4161,7 @@ pub(crate) fn run_with_options_and_gate(
     let mut res = result.expect("at least one iteration");
     // All intermediate bait operations use only identifiers and sequence. Restore
     // actual qualities in one original-input pass after the final calls are known.
-    if replay.is_some() && iterations.len() > 1 {
+    if !growth_rollback && replay.is_some() && iterations.len() > 1 {
         for (path, &(size, modified)) in cfg.inputs.iter().zip(&input_metadata) {
             let meta = std::fs::metadata(path)?;
             anyhow::ensure!(
@@ -4149,6 +4323,7 @@ pub(crate) fn run_with_options_and_gate(
             name: target.name.clone(),
             recruited_reads: counts.reads + added.reads,
             recruited_bases: counts.bases + added.bases,
+            seed_anchor_kmers: report_anchors.map(|a| anchor_breadth(a, t, &res.all_sample[t].reads())),
             seed_length: target.seed_length,
             estimated_depth: if target.seed_length > 0 {
                 (counts.bases + added.bases) as f64 / target.seed_length as f64
@@ -5954,6 +6129,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn recruit_base_jump_without_broader_anchors_rolls_back() {
+        let seed = pseudo_random(1200, 994);
+        let flank = pseudo_random(260, 987);
+        let bridge = [&seed[..], &flank].concat();
+        let repeat = [&seed[420..], &flank].concat();
+        let dir = std::env::temp_dir().join(format!("ovasm-recruit-jump-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let fa = dir.join("reads.fa");
+        let mut data = String::new();
+        for (seq, n, tag) in [(&bridge, 3, "old"), (&repeat, 70, "new")] {
+            for i in 0..n {
+                data.push_str(&format!(">{tag}{i}
+{}
+", std::str::from_utf8(seq).unwrap()));
+            }
+        }
+        std::fs::write(&fa, data).unwrap();
+        let mut bait = BaitSet::new(21);
+        let t = bait.target("mitochondrion").unwrap();
+        bait.add_sequence(t, &seed);
+        bait.targets[t].seed_length = seed.len() as u64;
+        for replay in [false, true] {
+            let mut cfg = test_config(&fa, dir.join(format!("out{replay}")), 3, false);
+            if replay {
+                cfg.replay_dir = Some(dir.join("cache"));
+            }
+            let report = run(bait.clone(), cfg).unwrap();
+            assert!(report.warnings.iter().any(|s| s.contains("rejected pass 2")));
+            assert_eq!(report.iterations_run, 1);
+            assert_eq!(report.outputs[t].recruited_reads, 3);
+            assert_eq!(report.outputs[t].stop_reason, "recruit_growth_guard");
+            assert_eq!(count_reads(&report.outputs[t].output, b'o'), 3);
+            assert_eq!(count_reads(&report.outputs[t].output, b'n'), 0);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recruit_base_growth_needs_proportionate_anchor_gain() {
+        assert!(!excessive_recruit_growth(100, 400));
+        assert!(excessive_recruit_growth(100, 401));
+        assert!(!anchor_growth_supports(100, 500, 10, 10));
+        assert!(!anchor_growth_supports(100, 500, 10, 11));
+        assert!(anchor_growth_supports(100, 500, 10, 15));
+        assert!(!anchor_growth_supports(0, 200, 0, 0));
+        assert!(anchor_growth_supports(0, 200, 0, 15));
+    }
+
     /// The same biological result, pass by pass and file by file (timings aside).
     fn assert_same_recruitment(a: &RecruitReport, b: &RecruitReport) {
         assert_eq!(a.iterations_run, b.iterations_run);
@@ -7074,13 +7298,19 @@ mod tests {
         bait.prepare_lookup();
         assert_eq!(gate.median_depth(&seq), Some(45.0));
         let deep = extension_deep(&gate, Some(66.0));
-        let (verdict, _) = extends(&gate, &bait, 0, &seq, deep, (Some(33.0), Some(132.0)), 0);
+        let lower = anchored_extension_deep(&gate, Some(66.0)).unwrap();
+        assert_eq!(lower, (13.0f64 * 66.0).sqrt());
+        // Even presenting the 45x NUMT as original bait cannot supply a deep seed anchor.
+        let (verdict, _) = extends_with_anchor(&gate, &bait, 0, &seq, deep,
+            (Some(33.0), Some(132.0)), 0, Some((&bait, lower)));
         std::fs::remove_dir_all(dir).unwrap();
         assert!(verdict != Gauge::Extends, "45x nuclear flanks must not extend a 66x core");
         assert_eq!(deep, 49.5);
 
-        // A distant target alone is not evidence that 48x represents collapsed copies.
-        assert_eq!(extension_deep(&gate, Some(200.0)), (48.0f64 * 200.0).sqrt());
+        // A distant target alone is not evidence of collapse: 46/13 lies between multiples.
+        gate.set_nuclear_depth(46, "reads");
+        gate.report.single_copy_peak_depth = Some(13);
+        assert_eq!(extension_deep(&gate, Some(200.0)), (46.0f64 * 200.0).sqrt());
         gate.set_nuclear_depth(52, "reads");
         gate.report.single_copy_peak_depth = Some(13);
         // A 4:1 spectrum alone is not enough if the target overlaps it.
@@ -7129,6 +7359,7 @@ mod tests {
         let leaked = pick(&gate, Some(low));
         assert_eq!(leaked.len(), 2);
         assert!(leaked.iter().all(|s| leftover_at_depth(&gate, &bait, mt, s, low, (33.0, 132.0))));
+        assert!(leaked.iter().all(|s| !leftover_at_depth(&gate, &bait, mt, s, 144.0, (33.0, 132.0))));
         assert!(pick(&gate, None).is_empty());
         let blind = leftover_bootstrap_deep(&gate, 66.0);
         assert_eq!(blind, 144.0);

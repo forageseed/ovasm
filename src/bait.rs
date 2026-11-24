@@ -434,6 +434,11 @@ impl BaitSet {
         Some((words, index.bloom_mask as u64, &index.keys, index.table_mask as u64))
     }
 
+    /// Preserve the effective bait, without retaining transient scan indexes.
+    pub(crate) fn snapshot(&self) -> Self {
+        Self { k: self.k, map: self.map.clone(), targets: self.targets.clone(), lookup: None, changes: None }
+    }
+
     /// Rebuild after extension, before scanning reads (see `LookupIndex`).
     /// This changes lookup cost only: masks and all classification scores are exact.
     pub fn prepare_lookup(&mut self) {

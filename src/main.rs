@@ -2620,6 +2620,9 @@ struct RecruitArgs {
     /// Record bounded diagnostic evidence for reads held out of bait extension.
     #[arg(long)]
     frontier_audit: bool,
+    /// Report coverage of immutable file seeds separately from corrected-read bait.
+    #[arg(long, hide = true)]
+    report_seed_coverage: bool,
     /// Read platform preset: sets k, block_gap, min_hit_frac and numt_min_block defaults.
     #[arg(long, value_enum, default_value_t = Preset::Hifi)]
     preset: Preset,
@@ -2902,6 +2905,7 @@ fn recruit_with_gate(
         let t = bait.target(name)?;
         bait.add_seed_file(t, &PathBuf::from(path))?;
     }
+    let report_anchors = args.report_seed_coverage.then(|| bait.snapshot());
     for spec in &args.seed_reads {
         let (name, path) = spec
             .split_once('=')
@@ -2958,6 +2962,7 @@ fn recruit_with_gate(
         args.frontier_audit,
         args.read_admission_manifest.as_deref(),
         args.read_source_exclusions.as_deref(),
+        report_anchors.as_ref(),
     )?;
     for o in &report.outputs {
         let depth = match (o.read_depth, o.implied_size) {

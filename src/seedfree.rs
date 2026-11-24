@@ -517,9 +517,17 @@ fn low_depth_read_peak(
     None
 }
 
-/// The k-mer error spike is not a genomic mode. Keep the legacy two-copy range separate.
+/// The k-mer error spike is not a genomic mode.
 const MIN_SINGLE_COPY_PEAK: u32 = 10;
-const MAX_TWO_COPY_RATIO: f64 = 2.5;
+/// Allow imprecise modes (48/13 = 3.69 fits four) without treating the middle
+/// of neighboring copy numbers as integer ratios.
+const COPY_RATIO_TOLERANCE: f64 = 1.0 / 3.0;
+
+fn copy_multiple(ratio: f64) -> Option<u32> {
+    let nearest = ratio.round();
+    ((2.0..=8.0).contains(&nearest) && (ratio - nearest).abs() <= COPY_RATIO_TOLERANCE)
+        .then_some(nearest as u32)
+}
 const PEAK_SHOULDER_SIGMA: f64 = 2.0;
 const VALLEY_HIGH_FRACTION: f64 = 2.0 / 3.0;
 const PEAK_TO_VALLEY: f64 = 1.5;
@@ -532,7 +540,9 @@ const COLLAPSED_MIN_RELATIVE_MASS: f64 = 0.10;
 fn candidate_single_copy_peak(
     kmers: &FxHashMap<u32, u64>, mode: u32, read_depth: u32, scale: u64, min_genome: u64,
 ) -> Option<u32> {
-    if mode < MIN_SINGLE_COPY_PEAK || f64::from(read_depth) <= MAX_TWO_COPY_RATIO * f64::from(mode) {
+    // The depth bands must be disjoint; detecting them does not imply an integer ratio.
+    let ratio_min = (1.0 + COLLAPSED_BAND_RADIUS) / (1.0 - COLLAPSED_BAND_RADIUS);
+    if mode < MIN_SINGLE_COPY_PEAK || f64::from(read_depth) <= ratio_min * f64::from(mode) {
         return None;
     }
     let count = |depth| kmers.get(&depth).copied().unwrap_or(0);
@@ -828,13 +838,19 @@ impl DepthGate {
     /// is a floor for relaxed extension, since collapsed nuclear sequence can still match bait.
     pub(crate) fn single_copy_for_extension(&self, target_low: f64) -> Option<(f64, f64)> {
         let low = f64::from(self.report.single_copy_peak_depth?);
-        let high = f64::from(self.nuclear_peak_depth);
-        let copies = high / low;
-        let multiple = copies.round();
-        // Stay within a quarter of one copy, not a tolerance that grows with copy number.
-        let high_band_edge = high * (1.0 + COLLAPSED_BAND_RADIUS);
-        (multiple >= 3.0 && (copies - multiple).abs() <= 0.25 && target_low > high_band_edge)
-            .then_some((low, high_band_edge))
+        self.copy_ratio()?.1?;
+        let high_band_edge = self.collapsed_band_upper();
+        (target_low > high_band_edge).then_some((low, high_band_edge))
+    }
+
+    pub(crate) fn copy_ratio(&self) -> Option<(f64, Option<u32>)> {
+        let low = self.report.single_copy_peak_depth.filter(|&depth| depth != 0)?;
+        let ratio = f64::from(self.nuclear_peak_depth) / f64::from(low);
+        Some((ratio, copy_multiple(ratio)))
+    }
+
+    pub(crate) fn collapsed_band_upper(&self) -> f64 {
+        f64::from(self.nuclear_peak_depth) * (1.0 + COLLAPSED_BAND_RADIUS)
     }
 
     /// The organelle threshold at `fold` times the nuclear peak instead of `discover`'s 3.
@@ -1556,13 +1572,27 @@ mod tests {
     }
 
     #[test]
-    fn polyploid_low_mode_requires_two_populations_and_not_a_two_copy_ratio() {
+    fn copy_ratios_fit_diploids_through_octoploids() {
+        for copies in 2..=8 {
+            assert_eq!(copy_multiple(f64::from(copies)), Some(copies));
+        }
+        assert_eq!(copy_multiple(48.0 / 13.0), Some(4));
+        for ratio in [1.0, 2.5, 3.5, 8.5, 9.0] {
+            assert_eq!(copy_multiple(ratio), None);
+        }
+    }
+
+    #[test]
+    fn polyploid_low_mode_requires_two_resolved_populations() {
         let mut hist = FxHashMap::from_iter([(5, 80), (10, 400), (11, 450), (12, 490),
             (13, 500), (14, 490), (15, 450), (16, 400), (20, 300), (48, 400)]);
         let estimate = |hist: &FxHashMap<u32, u64>, reads| candidate_single_copy_peak(hist, 13, reads, 64, 100_000);
         assert_eq!(estimate(&hist, 48), Some(13));
         assert_eq!(estimate(&hist, 13), None);
-        assert_eq!(estimate(&hist, 26), None);
+        assert_eq!(estimate(&hist, 26), None); // No high-band mass around 26x yet.
+        hist.insert(26, 400);
+        assert_eq!(estimate(&hist, 26), Some(13));
+        hist.remove(&26);
         assert_eq!(candidate_single_copy_peak(&hist, 13, 48, 64, 1_000_000), None);
         hist.insert(5, 350);
         assert_eq!(estimate(&hist, 48), None);

@@ -879,6 +879,19 @@ fn target_output<'a>(report: &'a Value, organelle: &str) -> Result<&'a Value> {
     Ok(&report["outputs"][index])
 }
 
+/// Compare full recruited bases, not the cap-limited pool passed to correction.
+fn round_exceeds_anchor_support(previous: Option<&Value>, current: &Value) -> bool {
+    let Some(previous) = previous else { return false };
+    let Some(old) = previous["recruited_bases"].as_u64() else { return false };
+    let Some(new) = current["recruited_bases"].as_u64() else { return false };
+    if !crate::recruit::excessive_recruit_growth(old, new) {
+        return false;
+    }
+    let a = previous["seed_anchor_kmers"].as_u64().unwrap_or(0) as usize;
+    let b = current["seed_anchor_kmers"].as_u64().unwrap_or(0) as usize;
+    !crate::recruit::anchor_growth_supports(old, new, a, b)
+}
+
 /// Whether a recruitment round is worth using after one that recruited `previous` bases.
 pub fn round_grew(previous: Option<u64>, now: u64) -> bool {
     match previous {
@@ -1072,6 +1085,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     .opt("--preset", "ont")
                     .opt("--k", o.recruit_k.to_string())
                     .opt("--iterations", "1")
+                    .arg("--report-seed-coverage")
                     .opt("--salt", o.salt.to_string())
                     .each("--reads", long);
                 if o.recruit_max_bases > 0 {
@@ -1115,11 +1129,21 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     let out = target_output(&report, organelle)?;
                     let n = |key: &str| out[key].as_u64().unwrap_or(0);
                     let before = reads.get(organelle).and_then(|r| r.as_ref().ok());
-                    let previous = before
-                        .and_then(|r| r.rounds.iter().rev().find(|x| x["used"] == true))
-                        .and_then(|r| r["recruited_bases"].as_u64());
+                    let previous = before.and_then(|r| r.rounds.iter().rev().find(|x| x["used"] == true));
                     let was_capped = before.is_some_and(|r| r.capped);
-                    let grew = !was_capped && round_grew(previous, n("recruited_bases"));
+                    let growth_stopped = before.is_some_and(|r| r.rounds.iter().any(|x| x["growth_guard"] == true));
+                    let rejected = !was_capped && !growth_stopped && round_exceeds_anchor_support(previous, out);
+                    if rejected {
+                        log(&format!(
+                            "{organelle} round {round} rejected: recruited bases {} -> {} exceed the {}x growth limit without matching original-seed coverage ({} -> {}); retaining the last accepted round",
+                            previous.and_then(|r| r["recruited_bases"].as_u64()).unwrap_or(0),
+                            n("recruited_bases"), crate::recruit::MAX_RECRUIT_BASE_GROWTH,
+                            previous.and_then(|r| r["seed_anchor_kmers"].as_u64()).unwrap_or(0),
+                            n("seed_anchor_kmers"),
+                        ));
+                    }
+                    let grew = !was_capped && !growth_stopped && !rejected
+                        && round_grew(previous.and_then(|r| r["recruited_bases"].as_u64()), n("recruited_bases"));
                     let at_cap = grew && out["sampled_by"] == "max_bases";
                     let entry = json!({
                         "round": round,
@@ -1130,6 +1154,8 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                         },
                         "recruited_reads": n("recruited_reads"),
                         "recruited_bases": n("recruited_bases"),
+                        "seed_anchor_kmers": n("seed_anchor_kmers"),
+                        "growth_guard": rejected || growth_stopped,
                         "kept_reads": n("kept_reads"),
                         "kept_bases": n("kept_bases"),
                         "sampled_by": out["sampled_by"],
@@ -2014,6 +2040,20 @@ mod tests {
         assert_eq!(m["long_read"]["rounds"][1]["used"], json!(true));
         assert_genome(&out.join("mitochondrion"), &s.mito, "mitochondrion beside a capped plastid");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn round_growth_uses_untouched_seed_coverage_and_uncapped_bases() {
+        let pass = |bases: u64, anchors: u64| json!({
+            "recruited_bases": bases, "seed_anchor_kmers": anchors, "kept_bases": 725_190_000,
+        });
+        let before = pass(725_190_000, 1000);
+        let jump = pass(3_756_220_000, 1000);
+        assert!(!round_exceeds_anchor_support(None, &jump));
+        assert!(round_exceeds_anchor_support(Some(&before), &jump));
+        assert!(round_exceeds_anchor_support(Some(&before), &pass(3_756_220_000, 1100)));
+        assert!(!round_exceeds_anchor_support(Some(&before), &pass(3_756_220_000, 1500)));
+        assert!(!round_exceeds_anchor_support(Some(&pass(0, 0)), &pass(1, 1)));
     }
 
     #[test]
