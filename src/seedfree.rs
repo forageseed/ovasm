@@ -67,9 +67,171 @@ fn sampled(seq: &[u8], k: usize, threshold: u64) -> impl Iterator<Item = u64> + 
 /// over the ceiling at any of its k-mers.
 pub const MIN_COPY_KMERS: usize = 1;
 
+const TABLE_HASH_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
+const SHARD_BITS: u32 = 6;
+const N_SHARDS: usize = 1 << SHARD_BITS;
+const SHARD_MASK: usize = N_SHARDS - 1;
+const SHARD_SALT: u64 = 0xD1B5_4A32_D192_ED03;
+
+#[inline]
+fn table_hash(km: u64) -> u64 {
+    mix64(km.wrapping_add(TABLE_HASH_SALT))
+}
+
+#[inline]
+fn shard_of(km: u64) -> usize {
+    (mix64(km ^ SHARD_SALT) as usize) & SHARD_MASK
+}
+
+#[derive(Clone, Default)]
+struct MixBuildHasher;
+
+struct MixHasher(u64);
+
+impl std::hash::BuildHasher for MixBuildHasher {
+    type Hasher = MixHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> MixHasher {
+        MixHasher(0)
+    }
+}
+
+impl std::hash::Hasher for MixHasher {
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = table_hash(i);
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            h = mix64(h ^ word.wrapping_add(TABLE_HASH_SALT));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            let word = u64::from_le_bytes(buf) ^ ((rem.len() as u64) << 56);
+            h = mix64(h ^ word.wrapping_add(TABLE_HASH_SALT));
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type MixHashMap<K, V> = std::collections::HashMap<K, V, MixBuildHasher>;
+type MixHashSet<K> = std::collections::HashSet<K, MixBuildHasher>;
+
+/// One shard of the sampled k-mer counts, exact: a k-mer seen once sits in `singles` (a bare key
+/// set, about half the bytes of a counted entry) and moves to `counts` on its second sighting.
+/// Read errors make most of a long-read library's distinct sampled k-mers singletons, so this
+/// saves their memory without approximating any count: an unseen k-mer reads 0, a singleton 1,
+/// a recurrent one its exact count, as in the single map it replaces. (A Bloom filter in place
+/// of `singles` was tried: its false positives turn singletons into count 2 and add 1 to some
+/// recurrent counts, and the read depth medians built on them moved recruitment and assembly.)
+#[derive(Default)]
+struct Shard {
+    counts: MixHashMap<u64, u32>,
+    singles: MixHashSet<u64>,
+}
+
+impl Shard {
+    #[inline]
+    fn insert_key(&mut self, km: u64) {
+        if let Some(v) = self.counts.get_mut(&km) {
+            *v += 1;
+        } else if self.singles.remove(&km) {
+            self.counts.insert(km, 2);
+        } else {
+            self.singles.insert(km);
+        }
+    }
+
+    #[inline]
+    fn count(&self, km: u64) -> u32 {
+        match self.counts.get(&km) {
+            Some(&c) => c,
+            None => self.singles.contains(&km) as u32,
+        }
+    }
+}
+
 struct Sketch {
-    counts: FxHashMap<u64, u32>,
+    shards: Vec<Shard>,
     bases: u64,
+}
+
+impl Default for Sketch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sketch {
+    fn new() -> Self {
+        Self {
+            shards: (0..N_SHARDS).map(|_| Shard::default()).collect(),
+            bases: 0,
+        }
+    }
+
+    /// Times the sketch saw `km`: 0 never, 1 once, else the exact count.
+    #[inline]
+    fn count(&self, km: u64) -> u32 {
+        self.shards[shard_of(km)].count(km)
+    }
+
+    fn distinct_sampled(&self) -> usize {
+        self.shards.iter().map(|s| s.counts.len() + s.singles.len()).sum()
+    }
+
+    /// Insertion is per shard (a k-mer's count only ever changes in its own shard), so the shards
+    /// fill in parallel; counts do not depend on the order the k-mers arrive in.
+    fn add_sharded_chunks(&mut self, chunks: Vec<Vec<Vec<u64>>>) {
+        self.shards.par_iter_mut().enumerate().for_each(|(s, shard)| {
+            for chunk in &chunks {
+                for &km in &chunk[s] {
+                    shard.insert_key(km);
+                }
+            }
+        });
+    }
+
+    #[cfg(test)]
+    fn from_raw_counts_for_test(entries: impl IntoIterator<Item = (u64, u32)>) -> Self {
+        let mut sketch = Self::new();
+        for (km, c) in entries {
+            let shard = &mut sketch.shards[shard_of(km)];
+            if c == 1 {
+                shard.singles.insert(km);
+            } else {
+                shard.counts.insert(km, c);
+            }
+        }
+        sketch
+    }
+
+    #[cfg(test)]
+    fn raw_histogram(&self) -> std::collections::BTreeMap<u32, u64> {
+        let mut hist = std::collections::BTreeMap::new();
+        for shard in &self.shards {
+            for &count in shard.counts.values() {
+                *hist.entry(count).or_insert(0) += 1;
+            }
+            if !shard.singles.is_empty() {
+                *hist.entry(1).or_insert(0) += shard.singles.len() as u64;
+            }
+        }
+        hist
+    }
 }
 
 /// `find discover`'s long-read defaults, as `DepthGate::long_reads` sketches with them (scale
@@ -104,10 +266,7 @@ impl Default for GateSketch {
     fn default() -> Self {
         let p = long_read_gate_params();
         Self {
-            sketch: Sketch {
-                counts: FxHashMap::default(),
-                bases: 0,
-            },
+            sketch: Sketch::new(),
             k: p.k,
             threshold: u64::MAX / p.scale,
         }
@@ -128,10 +287,28 @@ impl GateSketch {
     /// One batch: the sampled k-mers of each read and the batch's bases.
     pub fn add(&mut self, reads: Vec<Vec<u64>>, bases: u64) {
         self.sketch.bases += bases;
-        for v in reads {
-            for km in v {
-                *self.sketch.counts.entry(km).or_insert(0) += 1;
+        let total_kmers: usize = reads.iter().map(Vec::len).sum();
+        if total_kmers < 4096 {
+            for v in reads {
+                for km in v {
+                    self.sketch.shards[shard_of(km)].insert_key(km);
+                }
             }
+        } else {
+            let chunk_sz = (reads.len() / (rayon::current_num_threads() * 2).max(1)).max(16);
+            let chunks: Vec<Vec<Vec<u64>>> = reads
+                .par_chunks(chunk_sz)
+                .map(|slice| {
+                    let mut local = vec![Vec::new(); N_SHARDS];
+                    for v in slice {
+                        for &km in v {
+                            local[shard_of(km)].push(km);
+                        }
+                    }
+                    local
+                })
+                .collect();
+            self.sketch.add_sharded_chunks(chunks);
         }
     }
 }
@@ -145,21 +322,23 @@ pub type Batches = (
 
 fn build_sketch(batches: Batches, p: &DiscoverParams, threshold: u64) -> Result<Sketch> {
     let (rx, reader) = batches;
-    let mut sketch = Sketch {
-        counts: FxHashMap::default(),
-        bases: 0,
-    };
+    let mut sketch = Sketch::new();
     for batch in rx.iter() {
         sketch.bases += batch.iter().map(|r| r.seq.len() as u64).sum::<u64>();
-        let kmers: Vec<Vec<u64>> = batch
-            .par_iter()
-            .map(|r| sampled(&r.seq, p.k, threshold).collect())
+        let chunk_sz = (batch.len() / (rayon::current_num_threads() * 2).max(1)).max(16);
+        let chunks: Vec<Vec<Vec<u64>>> = batch
+            .par_chunks(chunk_sz)
+            .map(|recs| {
+                let mut local = vec![Vec::new(); N_SHARDS];
+                for r in recs {
+                    for km in sampled(&r.seq, p.k, threshold) {
+                        local[shard_of(km)].push(km);
+                    }
+                }
+                local
+            })
             .collect();
-        for v in kmers {
-            for km in v {
-                *sketch.counts.entry(km).or_insert(0) += 1;
-            }
-        }
+        sketch.add_sharded_chunks(chunks);
         if p.sketch_bases > 0 && sketch.bases >= p.sketch_bases {
             break;
         }
@@ -177,11 +356,13 @@ fn histogram_peak(hist: &FxHashMap<u32, u64>) -> u32 {
 
 /// Raw mode retained for audits: recurrent sequencing errors can also occur at count 2.
 #[cfg(test)]
-fn nuclear_peak(counts: &FxHashMap<u64, u32>) -> u32 {
+fn nuclear_peak(sketch: &Sketch) -> u32 {
     let mut hist: FxHashMap<u32, u64> = FxHashMap::default();
-    for &c in counts.values() {
-        if c >= 2 {
-            *hist.entry(c).or_insert(0) += 1;
+    for shard in &sketch.shards {
+        for &c in shard.counts.values() {
+            if c >= 2 {
+                *hist.entry(c).or_insert(0) += 1;
+            }
         }
     }
     histogram_peak(&hist)
@@ -190,17 +371,17 @@ fn nuclear_peak(counts: &FxHashMap<u64, u32>) -> u32 {
 /// A recurrent k-mer contributes to the nuclear histogram only when its count agrees
 /// with the middle half of a carrier read's depth profile. This excludes low-count
 /// errors on deeper reads without excluding genuinely shallow genomic sequence.
-fn context_supported_keys(keys: Vec<u64>, counts: &FxHashMap<u64, u32>) -> Vec<u64> {
-    let mut depths: Vec<u32> = keys.iter().map(|key| counts[key]).collect();
-    if depths.is_empty() {
+fn context_supported_keys(keys: Vec<u64>, sketch: &Sketch) -> Vec<u64> {
+    if keys.is_empty() {
         return Vec::new();
     }
+    let mut depths: Vec<u32> = keys.iter().map(|&key| sketch.count(key)).collect();
     depths.sort_unstable();
     let q = |f: f64| depths[((depths.len() - 1) as f64 * f).round() as usize];
     let (lo, hi) = (q(0.25), q(0.75));
     keys.into_iter()
-        .filter(|key| {
-            let count = counts[key];
+        .filter(|&key| {
+            let count = sketch.count(key);
             count >= 2 && count >= lo && count <= hi
         })
         .collect()
@@ -213,28 +394,57 @@ fn read_context_histogram(
     threshold: u64,
 ) -> Result<FxHashMap<u32, u64>> {
     let (rx, reader) = batches;
-    let mut supported = rustc_hash::FxHashSet::default();
+    let mut supported: Vec<MixHashSet<u64>> =
+        (0..N_SHARDS).map(|_| MixHashSet::default()).collect();
     let mut bases = 0;
     for batch in rx.iter() {
         bases += batch.iter().map(|r| r.seq.len() as u64).sum::<u64>();
-        let selected: Vec<Vec<u64>> = batch
-            .par_iter()
-            .map(|r| {
-                context_supported_keys(sampled(&r.seq, p.k, threshold).collect(), &sketch.counts)
+        let chunk_sz = (batch.len() / (rayon::current_num_threads() * 2).max(1)).max(16);
+        let chunks: Vec<Vec<Vec<u64>>> = batch
+            .par_chunks(chunk_sz)
+            .map(|recs| {
+                let mut local = vec![Vec::new(); N_SHARDS];
+                for r in recs {
+                    for km in context_supported_keys(
+                        sampled(&r.seq, p.k, threshold).collect(),
+                        sketch,
+                    ) {
+                        local[shard_of(km)].push(km);
+                    }
+                }
+                local
             })
             .collect();
         // Each distinct k-mer contributes once, even when many reads support it.
-        supported.extend(selected.into_iter().flatten());
+        supported.par_iter_mut().enumerate().for_each(|(s, set)| {
+            for chunk in &chunks {
+                set.extend(chunk[s].iter().copied());
+            }
+        });
         if p.sketch_bases > 0 && bases >= p.sketch_bases {
             break;
         }
     }
     drop(rx);
     reader.join().expect("reader thread panicked")?;
-    let mut histogram = FxHashMap::default();
-    for key in supported {
-        *histogram.entry(sketch.counts[&key]).or_insert(0) += 1;
-    }
+    let histogram = (0..N_SHARDS)
+        .into_par_iter()
+        .map(|s| {
+            let mut local: FxHashMap<u32, u64> = FxHashMap::default();
+            let counts = &sketch.shards[s].counts;
+            for &key in &supported[s] {
+                if let Some(&c) = counts.get(&key) {
+                    *local.entry(c).or_insert(0) += 1;
+                }
+            }
+            local
+        })
+        .reduce(FxHashMap::default, |mut a, b| {
+            for (k, v) in b {
+                *a.entry(k).or_insert(0) += v;
+            }
+            a
+        });
     Ok(histogram)
 }
 
@@ -269,7 +479,7 @@ fn features_of(kmers: &[u64], sketch: &Sketch, organelle_min: f64) -> Option<Fea
     // Nuclear flanks still count as low depth: their k-mers recur at the nuclear depth (>= 2).
     let mut depths: Vec<u32> = kmers
         .iter()
-        .map(|km| sketch.counts.get(km).copied().unwrap_or(0))
+        .map(|km| sketch.count(*km))
         .filter(|&d| d >= 2)
         .collect();
     if depths.is_empty() {
@@ -520,33 +730,65 @@ type NuclearPass = (FxHashMap<u32, u64>, FxHashMap<u32, (u64, u64)>);
 
 fn nuclear_pass(batches: Batches, sketch: &Sketch, p: &DiscoverParams, threshold: u64) -> Result<NuclearPass> {
     let (rx, reader) = batches;
-    let mut supported = rustc_hash::FxHashSet::default();
+    let mut supported: Vec<MixHashSet<u64>> =
+        (0..N_SHARDS).map(|_| MixHashSet::default()).collect();
     let mut medians: FxHashMap<u32, (u64, u64)> = FxHashMap::default();
     for batch in rx.iter() {
-        let per_read: Vec<(Vec<u64>, Option<u32>, u64)> = batch
-            .par_iter()
-            .map(|r| {
-                let keys: Vec<u64> = sampled(&r.seq, p.k, threshold).collect();
-                let median = features_of(&keys, sketch, 0.0)
-                    .filter(|f| f.sampled >= p.min_sampled)
-                    .map(|f| f.median as u32);
-                (context_supported_keys(keys, &sketch.counts), median, r.seq.len() as u64)
+        let chunk_sz = (batch.len() / (rayon::current_num_threads() * 2).max(1)).max(16);
+        let chunks: Vec<(Vec<Vec<u64>>, FxHashMap<u32, (u64, u64)>)> = batch
+            .par_chunks(chunk_sz)
+            .map(|recs| {
+                let mut local_keys = vec![Vec::new(); N_SHARDS];
+                let mut local_medians: FxHashMap<u32, (u64, u64)> = FxHashMap::default();
+                for r in recs {
+                    let keys: Vec<u64> = sampled(&r.seq, p.k, threshold).collect();
+                    let median = features_of(&keys, sketch, 0.0)
+                        .filter(|f| f.sampled >= p.min_sampled)
+                        .map(|f| f.median as u32);
+                    if let Some(m) = median {
+                        let e = local_medians.entry(m).or_insert((0, 0));
+                        e.0 += 1;
+                        e.1 += r.seq.len() as u64;
+                    }
+                    for km in context_supported_keys(keys, sketch) {
+                        local_keys[shard_of(km)].push(km);
+                    }
+                }
+                (local_keys, local_medians)
             })
             .collect();
-        for (keys, median, len) in per_read {
-            supported.extend(keys);
-            if let Some(m) = median {
+        for (_, local_medians) in &chunks {
+            for (&m, &(reads, bases)) in local_medians {
                 let e = medians.entry(m).or_insert((0, 0));
-                e.0 += 1;
-                e.1 += len;
+                e.0 += reads;
+                e.1 += bases;
             }
         }
+        supported.par_iter_mut().enumerate().for_each(|(s, set)| {
+            for (local_keys, _) in &chunks {
+                set.extend(local_keys[s].iter().copied());
+            }
+        });
     }
     reader.join().expect("reader thread panicked")?;
-    let mut histogram = FxHashMap::default();
-    for key in supported {
-        *histogram.entry(sketch.counts[&key]).or_insert(0) += 1;
-    }
+    let histogram = (0..N_SHARDS)
+        .into_par_iter()
+        .map(|s| {
+            let mut local: FxHashMap<u32, u64> = FxHashMap::default();
+            let counts = &sketch.shards[s].counts;
+            for &key in &supported[s] {
+                if let Some(&c) = counts.get(&key) {
+                    *local.entry(c).or_insert(0) += 1;
+                }
+            }
+            local
+        })
+        .reduce(FxHashMap::default, |mut a, b| {
+            for (k, v) in b {
+                *a.entry(k).or_insert(0) += v;
+            }
+            a
+        });
     Ok((histogram, medians))
 }
 
@@ -593,7 +835,7 @@ fn detailed_features(
     let distinct_frac = distinct.len() as f64 / sampled_n as f64;
     let mut all_depths: Vec<u32> = kmers
         .iter()
-        .map(|km| sketch.counts.get(km).copied().unwrap_or(0))
+        .map(|km| sketch.count(*km))
         .collect();
     let mut depths: Vec<u32> = all_depths.iter().copied().filter(|&d| d >= 2).collect();
     if depths.is_empty() {
@@ -729,7 +971,7 @@ impl DepthGate {
         let report = GateReport {
             source: label,
             sketch_bases: sketch.bases,
-            sampled_kmers: sketch.counts.len(),
+            sampled_kmers: sketch.distinct_sampled(),
             nuclear_peak_depth: nuclear,
             organelle_min_depth: organelle_min,
             depth_fold: params.depth_fold,
@@ -846,7 +1088,7 @@ impl DepthGate {
         }
         let judged = copies
             .keys()
-            .filter(|km| self.sketch.counts.get(km).copied().unwrap_or(0) >= 2)
+            .filter(|km| self.sketch.count(**km) >= 2)
             .count();
         if judged < MIN_COPY_KMERS {
             return None;
@@ -854,7 +1096,7 @@ impl DepthGate {
         let mut ratios: Vec<f64> = kmers
             .iter()
             .filter_map(|km| {
-                let d = self.sketch.counts.get(km).copied().unwrap_or(0);
+                let d = self.sketch.count(*km);
                 (d >= 2).then(|| d as f64 / copies[km] as f64)
             })
             .collect();
@@ -872,7 +1114,7 @@ impl DepthGate {
         kmers
             .iter()
             .filter(|&&km| mix64(km) < self.threshold)
-            .map(|km| self.sketch.counts.get(km).copied().unwrap_or(0))
+            .map(|km| self.sketch.count(*km))
             .collect()
     }
 
@@ -991,7 +1233,7 @@ pub fn run(inputs: Vec<PathBuf>, p: DiscoverParams, out_dir: PathBuf) -> Result<
     let organelle_min = nuclear as f64 * p.depth_fold;
     eprintln!(
         "[ovasm] sketch: {:.2} Gbp, {} sampled k-mers, nuclear peak {}x, organelle threshold {:.0}x (sketch depth)",
-        sketch.bases as f64 / 1e9, sketch.counts.len(), nuclear, organelle_min
+        sketch.bases as f64 / 1e9, sketch.distinct_sampled(), nuclear, organelle_min
     );
 
     let (rx, reader) = read_batches(&inputs);
@@ -1136,7 +1378,7 @@ pub fn run(inputs: Vec<PathBuf>, p: DiscoverParams, out_dir: PathBuf) -> Result<
         version: env!("CARGO_PKG_VERSION"),
         inputs: inputs.iter().map(|p| p.display().to_string()).collect(),
         sketch_bases: sketch.bases,
-        sketch_kmers: sketch.counts.len(),
+        sketch_kmers: sketch.distinct_sampled(),
         nuclear_peak_depth: nuclear,
         organelle_min_depth: organelle_min,
         reads_scanned: reads,
@@ -1164,52 +1406,162 @@ mod tests {
 
     #[test]
     fn nuclear_peak_skips_the_error_spike() {
-        let mut counts = FxHashMap::default();
+        let mut raw = Vec::new();
         for i in 0..1000u64 {
-            counts.insert(i, 1); // sequencing errors
+            raw.push((i, 1)); // sequencing errors
         }
         for i in 1000..1300u64 {
-            counts.insert(i, 7); // nuclear
+            raw.push((i, 7)); // nuclear
         }
         for i in 1300..1350u64 {
-            counts.insert(i, 40); // organelle
+            raw.push((i, 40)); // organelle
         }
-        assert_eq!(nuclear_peak(&counts), 7);
+        let sketch = Sketch::from_raw_counts_for_test(raw);
+        assert_eq!(nuclear_peak(&sketch), 7);
     }
 
     #[test]
     fn read_context_rejects_recurrent_errors_without_a_fixed_depth_floor() {
-        let mut counts = FxHashMap::default();
+        let mut raw = Vec::new();
         let mut supported = rustc_hash::FxHashSet::default();
         // Three recurrent error keys per read dominate the raw distinct-key mode.
         // Their carrier reads otherwise agree at depth 17.
         for i in 0..100u64 {
-            counts.insert(i, 17);
+            raw.push((i, 17));
         }
         for i in 100..400u64 {
-            counts.insert(i, 2);
+            raw.push((i, 2));
         }
         for i in 400..450u64 {
-            counts.insert(i, 100); // organelle: deep, but fewer distinct keys
+            raw.push((i, 100)); // organelle: deep, but fewer distinct keys
         }
-        assert_eq!(nuclear_peak(&counts), 2);
+        let sketch = Sketch::from_raw_counts_for_test(raw);
+        assert_eq!(nuclear_peak(&sketch), 2);
         for i in 0..100u64 {
             let mut keys: Vec<_> = (0..20).map(|j| (i + j) % 100).collect();
             keys.extend(100 + i * 3..103 + i * 3);
-            supported.extend(context_supported_keys(keys, &counts));
+            supported.extend(context_supported_keys(keys, &sketch));
         }
-        supported.extend(context_supported_keys((400..450).collect(), &counts));
+        supported.extend(context_supported_keys((400..450).collect(), &sketch));
         let mut hist = FxHashMap::default();
         for key in supported {
-            *hist.entry(counts[&key]).or_insert(0) += 1;
+            *hist.entry(sketch.count(key)).or_insert(0) += 1;
         }
         assert_eq!(histogram_peak(&hist), 17);
         assert!(!hist.contains_key(&2));
 
         // Truly shallow genomic reads remain usable; count 2 is not an error label.
-        let shallow = context_supported_keys((100..400).collect(), &counts);
+        let shallow = context_supported_keys((100..400).collect(), &sketch);
         assert_eq!(shallow.len(), 300);
-        assert!(context_supported_keys(Vec::new(), &counts).is_empty());
+        assert!(context_supported_keys(Vec::new(), &sketch).is_empty());
+    }
+
+    #[test]
+    fn mix_hasher_and_shard_distribution_are_uniform_on_sampled_kmers() {
+        use std::hash::{BuildHasher, Hasher};
+
+        let mut x = 0x1234_5678_9ABC_DEF1u64;
+        let seq: Vec<u8> = (0..4_500_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                b"ACGT"[(x & 3) as usize]
+            })
+            .collect();
+        let threshold = u64::MAX / 64;
+        let sampled_kmers: Vec<u64> = sampled(&seq, 21, threshold).collect();
+        assert!(sampled_kmers.len() >= 60_000, "got {}", sampled_kmers.len());
+
+        let mut shard_counts = [0usize; N_SHARDS];
+        let mut h2_counts = [0usize; 128];
+        let bh = MixBuildHasher;
+        for &km in &sampled_kmers {
+            assert!(mix64(km) < threshold);
+            shard_counts[shard_of(km)] += 1;
+            let mut hasher = bh.build_hasher();
+            hasher.write_u64(km);
+            let h = hasher.finish();
+            assert_eq!(h, table_hash(km));
+            h2_counts[(h >> 57) as usize] += 1;
+        }
+        let n = sampled_kmers.len() as f64;
+        let shard_mean = n / N_SHARDS as f64;
+        for (i, &c) in shard_counts.iter().enumerate() {
+            assert!(
+                c as f64 > shard_mean * 0.7 && (c as f64) < shard_mean * 1.3,
+                "shard {i} skewed: {c} vs mean {shard_mean:.1}"
+            );
+        }
+        let h2_mean = n / 128.0;
+        for (i, &c) in h2_counts.iter().enumerate() {
+            assert!(
+                c as f64 > h2_mean * 0.65 && (c as f64) < h2_mean * 1.35,
+                "H2 bucket {i} skewed: {c} vs mean {h2_mean:.1}"
+            );
+        }
+
+        // Generic bytes path produces distinct well-mixed hashes across tail lengths.
+        let mut byte_hashes = std::collections::HashSet::new();
+        for len in 0..=24 {
+            let buf: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+                .collect();
+            let mut hasher = bh.build_hasher();
+            hasher.write(&buf);
+            assert!(byte_hashes.insert(hasher.finish()));
+        }
+    }
+
+    #[test]
+    fn sharded_sketch_counts_exactly_like_one_map() {
+        // Reference: one FxHashMap over the same k-mers, as the sketch was before sharding. Keys
+        // recur or not (most once, like read errors) and arrive through both insertion paths.
+        let key_of = |i: u64| mix64(i.wrapping_add(1) ^ 0x5555_AAAA_3333_CCCC);
+        let mut reads: Vec<Vec<u64>> = Vec::new();
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        for r in 0..3_000u64 {
+            let mut read = Vec::new();
+            for j in 0..40u64 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // a third from a small pool (recurrent), the rest unique to this read (singletons)
+                let km = if x % 3 == 0 { key_of(x % 5_000) } else { key_of(1_000_000 + r * 40 + j) };
+                read.push(km);
+            }
+            reads.push(read);
+        }
+        let mut gate = GateSketch::default();
+        for (i, batch) in reads.chunks(250).enumerate() {
+            // small batches take the serial path, large ones the parallel sharded one
+            let batch: Vec<Vec<u64>> = if i % 2 == 0 { batch.to_vec() } else { batch[..50].to_vec() };
+            gate.add(batch, 0);
+        }
+        let mut expected: FxHashMap<u64, u32> = FxHashMap::default();
+        for (i, batch) in reads.chunks(250).enumerate() {
+            let batch = if i % 2 == 0 { batch } else { &batch[..50] };
+            for read in batch {
+                for &km in read {
+                    *expected.entry(km).or_insert(0) += 1;
+                }
+            }
+        }
+        let sketch = &gate.sketch;
+        assert_eq!(sketch.distinct_sampled(), expected.len());
+        for (&km, &c) in &expected {
+            assert_eq!(sketch.count(km), c, "count of {km:#x}");
+        }
+        assert!(expected.values().any(|&c| c == 1) && expected.values().any(|&c| c >= 3));
+        for i in 0..1_000u64 {
+            let unseen = key_of(9_000_000 + i);
+            assert_eq!(sketch.count(unseen), expected.get(&unseen).copied().unwrap_or(0));
+        }
+        let mut hist = std::collections::BTreeMap::new();
+        for &c in expected.values() {
+            *hist.entry(c).or_insert(0u64) += 1;
+        }
+        assert_eq!(sketch.raw_histogram(), hist);
     }
 
     #[test]
