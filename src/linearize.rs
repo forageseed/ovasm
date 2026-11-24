@@ -2156,6 +2156,12 @@ fn rescue_read_tier(fit: &crate::read_model::ReadFit) -> (u64, u64, usize, usize
      fit.weak_junctions, fit.unphased_branch_visits)
 }
 
+fn eligible_rescue_fit(first: &crate::read_model::ReadFit, candidate: &crate::read_model::ReadFit) -> bool {
+    candidate.unobserved_junctions == 0 && candidate.weak_junctions == 0
+        && candidate.adjacency_record_occurrences_explained >= first.adjacency_record_occurrences_explained
+        && rescue_read_tier(first) == rescue_read_tier(candidate)
+}
+
 /// One key for a link and its reverse complement.
 fn link_key(a: Oriented, b: Oriented) -> (Oriented, Oriented) {
     (a, b).min((flip(b), flip(a)))
@@ -3441,9 +3447,8 @@ fn run_inner(
         let mut repeat_preference_changed_representative = false;
         if let Some(copies) = rescued_repeats.as_ref().filter(|c| !c.expected.is_empty()) {
             if let Some(fit) = ranked.first().and_then(|(_, c, _)| c.read_support.as_ref()) {
-                let tier = rescue_read_tier(fit);
                 let best = ranked.iter().enumerate()
-                    .filter(|(_, (_, c, _))| c.read_support.as_ref().is_some_and(|f| rescue_read_tier(f) == tier))
+                    .filter(|(_, (_, c, _))| c.read_support.as_ref().is_some_and(|f| eligible_rescue_fit(fit, f)))
                     .min_by_key(|(_, (walks, c, _))| copies.order_key(walks, c))
                     .map(|(i, _)| i).unwrap_or(0);
                 ranked[..=best].rotate_right(1);
@@ -3808,6 +3813,18 @@ fn run_inner(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn c43_equal_counts_do_not_license_an_unobserved_link() {
+        use crate::read_model::ReadFit;
+        let first = ReadFit { unobserved_junctions: 1, ..Default::default() };
+        let alternative = ReadFit { unobserved_junctions: 1, ..Default::default() };
+        assert!(!eligible_rescue_fit(&first, &alternative));
+        let supported = ReadFit { adjacency_record_occurrences_explained: 7, ..Default::default() };
+        assert!(eligible_rescue_fit(&supported, &supported));
+        let less = ReadFit { adjacency_record_occurrences_explained: 6, ..Default::default() };
+        assert!(!eligible_rescue_fit(&supported, &less));
+    }
+
     #[test]
     fn rescued_repeats_prefer_distinct_spanned_copies_to_a_cut_or_duplicate() {
         let o = |id| (id, true);

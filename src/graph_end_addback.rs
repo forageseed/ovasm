@@ -1,5 +1,5 @@
 //! One HiFi rescue from the original recruited pools, after plastid assembly.
-//! The negative evidence is the delivered plastid molecules, not bait or graph branches.
+//! Plastid negative evidence includes delivered molecules, bait, deep unitigs and pool coverage.
 
 use crate::evidence::{flip, revcomp, Graph, Oriented};
 use crate::kmer::CanonicalKmers;
@@ -8,11 +8,14 @@ use anyhow::Result;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
+use sha2::{Digest, Sha256};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-const K: usize = 21;
+pub(crate) const K: usize = 21;
 const TIP_BP: usize = crate::tip_rescue::TIP_WINDOW;
 const ANCHOR_BP: usize = 1_000;
 const MIN_EXTENSION_BP: usize = 200;
@@ -22,14 +25,14 @@ const MAX_ANCHOR_GAP: usize = 50;
 const END_SLOP: usize = 50;
 const DIAGONAL_BIN: isize = 64;
 const MAX_WORD_PLACEMENTS: usize = 32;
-const FINGERPRINT_BP: usize = 250;
-const FINGERPRINT_WINDOW: usize = 16;
+// Count the whole proximal path, not words on a downstream repeat.
+const PATH_BP: usize = MIN_EXTENSION_BP;
 // Whole records include the anchored flank as well as the missing sequence.
 const WHOLE_READ_OVERHEAD: f64 = 2.0;
 const MIN_RETAINED_MT_SHARE: f64 = 0.99;
 
 pub(crate) type Words = FxHashSet<u64>;
-type Junction = (usize, u64); // oriented graph end, outward word
+type Junction = (usize, [u8; PATH_BP]); // oriented graph end, proximal outward path
 
 pub(crate) fn plastid_words(molecules: &[(String, Vec<u8>)]) -> Words {
     let mut words = Words::default();
@@ -41,6 +44,61 @@ pub(crate) fn plastid_words(molecules: &[(String, Vec<u8>)]) -> Words {
         }
     }
     words
+}
+
+/// Calibrate against the delivered plastid in the same undownsampled pool. Count
+/// a word at most once per read. Shallow carryover must not mask true mt flanks.
+pub(crate) fn mask_plastid_pool(
+    graph: &Graph, ends: &[Oriented], blocked: &mut Words, bait: &Words,
+    calibration: &Words, pool: &Path,
+) -> Result<()> {
+    let tips = Tips::new(graph, ends, blocked);
+    if tips.words.is_empty() { return Ok(()); }
+    if fs::metadata(pool)?.len() == 0 {
+        blocked.extend(bait.iter().copied());
+        return Ok(());
+    }
+    let mut depths: FxHashMap<_, u32> = tips.words.into_keys()
+        .filter(|k| !blocked.contains(k)).chain(calibration.iter().copied())
+        .map(|k| (k, 0)).collect();
+    let (batches, reader) = read_batches(&[pool.to_path_buf()]);
+    for batch in batches {
+        let hits: Vec<_> = batch.par_iter().map(|r| {
+            let mut words: Vec<_> = CanonicalKmers::new(&r.seq, K).map(|(_, km)| km)
+                .filter(|km| depths.contains_key(km)).collect();
+            words.sort_unstable();
+            words.dedup();
+            words
+        }).collect();
+        for words in hits {
+            for km in words {
+                let d = depths.get_mut(&km).expect("counting indexed plastid-pool words");
+                *d = d.saturating_add(1);
+            }
+        }
+    }
+    reader.join().expect("plastid pool reader panicked")?;
+    let mut reference: Vec<_> = calibration.iter().map(|km| depths[km]).collect();
+    let mid = reference.len() / 2;
+    let typical = if reference.is_empty() { 0 } else { *reference.select_nth_unstable(mid).1 };
+    let minimum = MIN_READS as u32;
+    let pool_cutoff = (typical / 2).max(minimum);
+    let bait_cutoff = ((typical as f64 * crate::bait::SEED_PEAK_FRACTION) as u32).max(minimum);
+    // Multi-target seed construction can label genuine mt sequence as plastid bait.
+    // Bait plus plastid-pool coverage is stronger evidence than the pool alone;
+    // use a lower cutoff, and do not discount the bait when depth is uncalibrated.
+    blocked.extend(depths.into_iter().filter_map(|(km, d)| {
+        let in_bait = bait.contains(&km);
+        let veto = d >= pool_cutoff || (in_bait && (typical < minimum || d >= bait_cutoff));
+        veto.then_some(km)
+    }));
+    Ok(())
+}
+
+/// Thin the reference-depth calibration, but test every tip word.
+pub(crate) fn pool_calibration(molecules: &[(String, Vec<u8>)]) -> Words {
+    molecules.iter().flat_map(|(_, seq)| CanonicalKmers::new(seq, K).step_by(127))
+        .map(|(_, k)| k).collect()
 }
 
 /// Only physical graph ends. A linear representative can stop at an existing
@@ -118,19 +176,16 @@ impl Tips {
         let mut crossings = Vec::new();
         for ((end, same), (_, boundary)) in best {
             let available = seq.len() - boundary;
-            let n = available.min(FINGERPRINT_BP);
             let reverse;
-            let outward = if same { &seq[boundary..boundary+n] } else {
-                reverse = revcomp(&seq[available-n..available]); &reverse
+            let outward = if same { &seq[boundary..boundary + PATH_BP] } else {
+                reverse = revcomp(&seq[available - PATH_BP..available]);
+                &reverse
             };
-            let words: Vec<_> = CanonicalKmers::new(outward, K).map(|(_, word)| word).collect();
-            let mut keys: Vec<_> = words.windows(FINGERPRINT_WINDOW).step_by(FINGERPRINT_WINDOW / 2)
-                .filter_map(|window| window.iter().min().map(|&word| (end, word))).collect();
-            keys.sort_unstable();
-            keys.dedup();
-            if !keys.is_empty() { crossings.push(Crossing { end, extension: available, keys }); }
+            if outward.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+                crossings.push(Crossing { key: (end, outward.try_into().unwrap()), extension: available });
+            }
         }
-        crossings.sort_unstable_by_key(|c| c.end);
+        crossings.sort_unstable_by_key(|c| (c.key, Reverse(c.extension)));
         crossings
     }
 }
@@ -177,8 +232,22 @@ fn crossing_boundary(hits: &[(usize, Placement)], tip_len: usize) -> Option<(usi
     best
 }
 
-struct Crossing { end: usize, extension: usize, keys: Vec<Junction> }
-struct Candidate { pool: usize, row: usize, len: usize, crossings: Vec<Crossing> }
+struct Crossing { key: Junction, extension: usize }
+struct Candidate {
+    pool: usize,
+    row: usize,
+    len: usize,
+    name: Vec<u8>,
+    digest: [u8; 32],
+    crossings: Vec<Crossing>,
+}
+
+impl Candidate {
+    fn extension(&self) -> usize {
+        self.crossings.iter().map(|h| h.extension).max().unwrap_or(0)
+    }
+}
+
 
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct Report {
@@ -194,62 +263,91 @@ pub(crate) struct Report {
     supported_junctions: FxHashSet<Junction>,
 }
 
-fn support(candidates: &[&Candidate]) -> FxHashMap<Junction, usize> {
-    let mut counts = FxHashMap::<_, usize>::default();
-    for c in candidates {
-        let keys: FxHashSet<_> = c.crossings.iter().flat_map(|hit| hit.keys.iter().copied()).collect();
-        for k in keys { *counts.entry(k).or_default() += 1; }
+type PathVotes = Vec<usize>;
+
+/// Fund a group atomically. A read crossing both ends is charged only once.
+fn fund_paths(
+    paths: &[(Junction, PathVotes)], ext: &BTreeMap<usize, usize>, candidates: &[Candidate],
+    chosen: &mut FxHashSet<usize>, room: &mut u64,
+) {
+    let mut eligible = FxHashSet::default();
+    for (_, votes) in paths {
+        let need = MIN_READS.saturating_sub(votes.iter().filter(|i| chosen.contains(*i)).count());
+        let mut missing: Vec<_> = votes.iter().copied().filter(|i| !chosen.contains(i)).collect();
+        let cost = |ids: &[usize]| ids.iter().map(|&i| candidates[i].len as u64).sum::<u64>();
+        if cost(&missing[..need]) > *room {
+            // Try the cheapest quorum if the top ranked reads do not fit.
+            missing.sort_unstable_by_key(|&i| (candidates[i].len, Reverse(ext[&i]), i));
+        }
+        let seed = &missing[..need];
+        let cost = cost(seed);
+        if cost <= *room {
+            chosen.extend(seed.iter().copied());
+            *room -= cost;
+            eligible.extend(votes.iter().copied());
+        }
     }
-    counts
+    let mut ranked: Vec<_> = eligible.into_iter().collect();
+    ranked.sort_unstable_by_key(|i| (Reverse(ext[i]), *i));
+    for i in ranked {
+        let len = candidates[i].len as u64;
+        if len <= *room && chosen.insert(i) { *room -= len; }
+    }
 }
 
 fn select<'a>(candidates: &'a [Candidate], depth: f64, recruited_bases: u64, report: &mut Report) -> Vec<&'a Candidate> {
-    let all: Vec<_> = candidates.iter().collect();
-    let votes = support(&all);
-    let carries = |h: &Crossing| h.keys.iter().any(|k| votes[k] >= MIN_READS);
-    let mut lengths = vec![Vec::new(); report.open_ends];
-    let mut ranked = Vec::new();
-    for c in all {
-        let mut best = 0;
-        for h in c.crossings.iter().filter(|h| carries(h)) {
-            best = best.max(h.extension);
-            lengths[h.end].push(h.extension);
+    let mut votes = BTreeMap::<Junction, PathVotes>::new();
+    for (i, c) in candidates.iter().enumerate() {
+        for k in c.crossings.iter().map(|hit| hit.key).collect::<FxHashSet<_>>() {
+            votes.entry(k).or_default().push(i);
         }
-        if best > 0 { ranked.push((c, best)); }
     }
-    report.supported_reads = ranked.len();
-    // The median anchored overhang estimates the gap at each end without a reference.
-    // A gap reached from both ends can be counted twice, hence the independent share cap.
-    report.missing_bp_estimate = lengths.iter_mut().filter(|v| v.len() >= MIN_READS).map(|v| {
-        v.sort_unstable();
-        v[v.len() / 2]
-    }).sum();
+    votes.retain(|_, ids| ids.len() >= MIN_READS);
+    let mut by_end = (0..report.open_ends).map(|_| Vec::new()).collect::<Vec<_>>();
+    let mut extensions = vec![BTreeMap::<usize, usize>::new(); report.open_ends];
+    let mut supported = FxHashSet::default();
+    for (key, ids) in votes {
+        for &i in &ids {
+            supported.insert(i);
+            let ext = candidates[i].crossings.iter().filter(|c| c.key == key).map(|c| c.extension).max().unwrap();
+            extensions[key.0].entry(i).and_modify(|e| *e = (*e).max(ext)).or_insert(ext);
+        }
+        by_end[key.0].push((key, ids));
+    }
+    report.supported_reads = supported.len();
+    let mut ends: Vec<_> = by_end.into_iter().zip(extensions).filter_map(|(mut paths, ext)| {
+        if paths.is_empty() { return None; }
+        paths.sort_by_key(|(key, ids)| (Reverse(ids.len()), *key));
+        for (_, ids) in &mut paths { ids.sort_unstable_by_key(|i| (Reverse(ext[i]), *i)); }
+        let mut lengths: Vec<_> = ext.values().copied().collect();
+        let median = *lengths.select_nth_unstable(ext.len() / 2).1;
+        Some((median, paths, ext))
+    }).collect();
+    // Stable within equal support: graph ends are already ordered.
+    ends.sort_by_key(|(median, _, ext)| (Reverse(ext.len()), Reverse(*median)));
+    report.missing_bp_estimate = ends.iter().map(|(median, _, _)| median).sum();
     report.cap_bases = ((depth * report.missing_bp_estimate as f64 * WHOLE_READ_OVERHEAD) as u64)
         .min((recruited_bases as f64 * crate::tip_rescue::MAX_SHARE) as u64);
-    ranked.sort_unstable_by_key(|(c, ext)| (std::cmp::Reverse(*ext), c.pool, c.row));
-    let mut bases = 0u64;
-    let mut selected = Vec::new();
-    for (c, _) in ranked {
-        if bases + c.len as u64 <= report.cap_bases {
-            bases += c.len as u64;
-            selected.push(c);
-        }
+    let mut chosen = FxHashSet::default();
+    let mut available = report.cap_bases;
+    for (median, paths, ext) in &ends {
+        let share = (u128::from(report.cap_bases) * *median as u128 / report.missing_bp_estimate as u128) as u64;
+        let mut room = share;
+        fund_paths(paths, ext, candidates, &mut chosen, &mut room);
+        available -= share - room;
     }
-    // The budget must not leave an end supported by only one or two reads.
-    let votes = support(&selected);
-    let mut supported_ends = FxHashSet::default();
-    selected.retain(|c| {
-        let mut ok = false;
-        for h in &c.crossings {
-            for &key in h.keys.iter().filter(|k| votes[k] >= MIN_READS) {
+    // Reallocate unspent shares deterministically, without buying partial quorums.
+    for (_, paths, ext) in &ends { fund_paths(paths, ext, candidates, &mut chosen, &mut available); }
+    for (_, paths, _) in ends {
+        for (key, ids) in paths {
+            if ids.iter().filter(|i| chosen.contains(*i)).count() >= MIN_READS {
                 report.supported_junctions.insert(key);
-                supported_ends.insert(h.end);
-                ok = true;
             }
         }
-        ok
-    });
-    report.supported_ends = supported_ends.len();
+    }
+    report.supported_ends = report.supported_junctions.iter().map(|k| k.0).collect::<FxHashSet<_>>().len();
+    let selected: Vec<_> = candidates.iter().enumerate()
+        .filter_map(|(i, c)| chosen.contains(&i).then_some(c)).collect();
     report.reads = selected.len();
     report.bases = selected.iter().map(|c| c.len as u64).sum();
     selected
@@ -276,37 +374,53 @@ pub(crate) fn collect(
                 if seen.contains(sample_name(&r.id, true)) { Vec::new() } else { tips.crossings(&r.seq) }
             }).collect();
             for (i, (r, crossings)) in batch.iter().zip(matches).enumerate() {
-                if !crossings.is_empty() && seen.insert(sample_name(&r.id, true).to_vec()) {
-                    candidates.push(Candidate { pool, row: offset + i, len: r.seq.len(), crossings });
+                if !crossings.is_empty() {
+                    let mut digest = Sha256::new();
+                    digest.update(&r.seq);
+                    digest.update([0]);
+                    digest.update(&r.id);
+                    if let Some(q) = &r.qual { digest.update(q); }
+                    candidates.push(Candidate {
+                        pool, row: offset + i, len: r.seq.len(),
+                        name: sample_name(&r.id, true).to_vec(), digest: digest.finalize().into(), crossings,
+                    });
                 }
             }
             offset += batch.len();
         }
         reader.join().expect("add-back pool reader panicked")?;
     }
+    candidates.sort_unstable_by(|a, b| {
+        a.name.cmp(&b.name).then_with(|| b.extension().cmp(&a.extension()))
+            .then_with(|| a.digest.cmp(&b.digest)).then_with(|| a.pool.cmp(&b.pool))
+    });
+    candidates.dedup_by(|a, b| a.name == b.name);
     report.anchored_reads = candidates.len();
     let selected = select(&candidates, depth, recruited_bases, &mut report);
     if selected.is_empty() { return Ok(report); }
     let mut rows = vec![FxHashMap::default(); pools.len()];
-    for c in selected { rows[c.pool].insert(c.row, c); }
-    let mut writer = BufWriter::new(File::create(out)?);
-    let mut audit = BufWriter::new(File::create(out.with_extension("tsv"))?);
-    writeln!(audit, "read_id	pool	read_bp	physical_ends")?;
+    for (i, c) in selected.iter().enumerate() { rows[c.pool].insert(c.row, i); }
+    let mut records = Vec::with_capacity(selected.len());
     for (path, rows) in pools.iter().zip(rows) {
         if rows.is_empty() { continue; }
         let mut index = 0;
-        let mut write = Ok(());
         for_each_rec(path, |r| {
-            if let Some(c) = rows.get(&index).filter(|_| write.is_ok()) {
-                let ends = c.crossings.iter().filter(|h| h.keys.iter().any(|k| report.supported_junctions.contains(k)))
-                    .map(|h| graph.label(open_ends[h.end])).collect::<std::collections::BTreeSet<_>>();
-                write = write_rec(&mut writer, &r).and_then(|()| writeln!(audit, "{}	{}	{}	{}",
-                    String::from_utf8_lossy(sample_name(&r.id, true)), path.display(), c.len,
-                    ends.into_iter().collect::<Vec<_>>().join(",")).map_err(Into::into));
-            }
+            if let Some(&i) = rows.get(&index) { records.push((i, r)); }
             index += 1;
         })?;
-        write?;
+    }
+    anyhow::ensure!(records.len() == selected.len(), "add-back pools changed between passes");
+    records.sort_unstable_by_key(|(i, _)| *i);
+    let mut writer = BufWriter::new(File::create(out)?);
+    let mut audit = BufWriter::new(File::create(out.with_extension("tsv"))?);
+    writeln!(audit, "read_id	pool	read_bp	physical_ends")?;
+    for (i, r) in records {
+        let c = selected[i];
+        let ends = c.crossings.iter().filter(|h| report.supported_junctions.contains(&h.key))
+            .map(|h| graph.label(open_ends[h.key.0])).collect::<std::collections::BTreeSet<_>>();
+        write_rec(&mut writer, &r)?;
+        writeln!(audit, "{}	{}	{}	{}", String::from_utf8_lossy(&c.name), pools[c.pool].display(),
+            c.len, ends.into_iter().collect::<Vec<_>>().join(","))?;
     }
     writer.flush()?;
     audit.flush()?;
@@ -328,11 +442,11 @@ pub(crate) fn extended_ends(
         molecules.iter().flat_map(|(h, seq)| {
             let wrap;
             let seq = if circular(h) {
-                let flank = seq.len().min(TIP_BP + FINGERPRINT_BP);
+                let flank = seq.len().min(TIP_BP + PATH_BP);
                 wrap = [&seq[seq.len() - flank..], &seq[..]].concat();
                 wrap.as_slice()
             } else { seq.as_slice() };
-            tips.crossings(seq).into_iter().flat_map(|h| h.keys)
+            tips.crossings(seq).into_iter().map(|h| h.key)
                 .filter(|k| selection.supported_junctions.contains(k)).collect::<Vec<_>>()
         }).collect::<FxHashSet<_>>()
     };
@@ -341,13 +455,26 @@ pub(crate) fn extended_ends(
         .collect::<std::collections::BTreeSet<_>>().into_iter().collect()
 }
 
-/// Preserve each previously spelled mt junction, even if it accounts for far less
-/// than 1% of a large genome. Score sequence across the junction (not node labels)
-/// and include the origin of circles so that rotations do not count as losses.
+fn contains_junction(molecules: &[(String, Vec<u8>)], seam: &[u8]) -> bool {
+    let reverse = revcomp(seam);
+    let Ok(forward) = std::str::from_utf8(seam) else { return false; };
+    let reverse = std::str::from_utf8(&reverse).expect("DNA reverse complement is ASCII");
+    molecules.iter().any(|(h, seq)| {
+        if seq.is_empty() { return false; }
+        let wrapped;
+        let seq = if circular(h) {
+            wrapped = seq.iter().copied().cycle().take(seq.len() + seam.len() - 1).collect();
+            &wrapped
+        } else { seq };
+        std::str::from_utf8(seq).is_ok_and(|s| s.contains(forward) || s.contains(reverse))
+    })
+}
+
+/// Protect the previous walk's adjacencies irrespective of overall base retention.
+/// Use one contiguous two-sided witness, including across a circular FASTA origin.
 pub(crate) fn lost_junctions(
-    g: &Graph, walks: &[(Vec<Oriented>, bool)], after: &[(String, Vec<u8>)], plastid: &Words,
+    g: &Graph, walks: &[(Vec<Oriented>, bool)], after: &[(String, Vec<u8>)],
 ) -> Vec<String> {
-    let after_words = plastid_words(after);
     let overlaps: FxHashMap<_, _> = g.links.iter().zip(&g.overlaps).flat_map(|(&(a, b), &n)| {
         [((a, b), n), ((flip(b), flip(a)), n)]
     }).collect();
@@ -359,14 +486,16 @@ pub(crate) fn lost_junctions(
             let Some(&n) = overlaps.get(&(a, b)) else { continue; };
             let left = &g.seqs[a.0];
             let right = &g.seqs[b.0];
-            if n >= right.len() || left.len() < K - 1 { continue; }
-            let stop = (n + K - 1).min(right.len());
-            let mut seam = if a.1 { left[left.len() - (K - 1)..].to_vec() } else { revcomp(&left[..K - 1]) };
-            if b.1 { seam.extend(&right[n..stop]); }
-            else { seam.extend(revcomp(&right[right.len()-stop..right.len()-n])); }
-            let words: Words = CanonicalKmers::new(&seam, K).map(|(_, k)| k)
-                .filter(|k| !plastid.contains(k)).collect();
-            if !words.is_empty() && 2 * words.intersection(&after_words).count() < words.len() {
+            // Crossing the spelling seam alone can lie entirely in B. Require bases
+            // on both sides of the *whole* overlap, in one occurrence. A containment
+            // has no sequence unique to both sides and is not testable this way.
+            if n >= left.len() || n >= right.len() { continue; }
+            let l = (left.len() - n).min(K - 1);
+            let r = (right.len() - n).min(K - 1);
+            let mut seam = if a.1 { left[left.len()-n-l..].to_vec() } else { revcomp(&left[..n+l]) };
+            if b.1 { seam.extend(&right[n..n+r]); }
+            else { seam.extend(revcomp(&right[right.len()-n-r..right.len()-n])); }
+            if !contains_junction(after, &seam) {
                 lost.insert(format!("{} {}", g.label(a), g.label(b)));
             }
         }
@@ -403,6 +532,110 @@ mod tests {
 
     fn record(seq: Vec<u8>) -> (String, Vec<u8>) { ("molecule circular=false".into(), seq) }
 
+    fn collect_fixture(label: &str, graph: &Graph, ends: &[Oriented], pt: &Words,
+                       records: &[(String, Vec<u8>)], pt_reads: usize, cap: u64) -> (Report, Vec<Vec<u8>>) {
+        let dir = std::env::temp_dir().join(format!("ovasm-c43-{label}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pt_pool = dir.join("pt.fastq");
+        let mt_pool = dir.join("mt.fastq");
+        let write = |path: &Path, rows: &[(String, Vec<u8>)]| {
+            let mut file = File::create(path).unwrap();
+            for (id, seq) in rows {
+                write_rec(&mut file, &Rec { id: id.as_bytes().to_vec(), seq: seq.clone(), qual: None }).unwrap();
+            }
+        };
+        write(&pt_pool, &records[..pt_reads]);
+        write(&mt_pool, &records[pt_reads..]);
+        let output = dir.join("add.fastq");
+        let _ = fs::remove_file(&output);
+        let mut blocked = pt.clone();
+        mask_plastid_pool(graph, ends, &mut blocked, &Words::default(), pt, &pt_pool).unwrap();
+        let report = collect(graph, ends, &blocked, &[mt_pool, pt_pool], &[], 100.0, cap * 10, &output).unwrap();
+        let mut names = Vec::new();
+        if output.exists() { for_each_rec(&output, |r| names.push(r.id)).unwrap(); }
+        names.sort();
+        fs::remove_dir_all(dir).unwrap();
+        (report, names)
+    }
+
+    #[test]
+    fn c43_plastid_pool_vetoes_anchor_missing_from_plastid_assembly() {
+        let a = dna(1_500, 124);
+        let b = dna(1_500, 125);
+        let c = dna(1_500, 126);
+        let g = graph(a.clone());
+        let finished = plastid_words(&[record(c.clone())]);
+        let ab = [a, b].concat();
+        let records: Vec<_> = (0..12).flat_map(|i| [(format!("ab{i}"), ab.clone()), (format!("c{i}"), c.clone())]).collect();
+        let (report, _) = collect_fixture("pt", &g, &[(0, true)], &finished, &records, records.len(), 100_000);
+        assert_eq!(report.reads, 0);
+    }
+
+    #[test]
+    fn bait_at_plastid_depth_masks_an_unfinished_branch_but_shallow_bait_does_not() {
+        let true_pt = dna(1_500, 182);
+        let shared = dna(1_500, 183);
+        let shallow = dna(1_500, 184);
+        let mut g = graph(shared.clone());
+        g.names.push("shallow".into());
+        g.seqs.push(shallow.clone());
+        let bait = plastid_words(&[record(shared.clone()), record(shallow.clone())]);
+        let finished = [record(true_pt.clone())];
+        let mut blocked = plastid_words(&finished);
+        let pool = std::env::temp_dir().join(format!("ovasm-c43-bait-{}.fa", std::process::id()));
+        let mut out = File::create(&pool).unwrap();
+        // 24x calibration: 8x corroborates labeled bait, but not the pool alone.
+        for (count, seq) in [(24, true_pt), (8, shared), (3, shallow)] {
+            for i in 0..count { writeln!(out, ">{count}-{i}
+{}", std::str::from_utf8(&seq).unwrap()).unwrap(); }
+        }
+        drop(out);
+        mask_plastid_pool(&g, &[(0, true), (1, true)], &mut blocked, &bait, &pool_calibration(&finished), &pool).unwrap();
+        assert!(!has_anchor(&g.seqs[0], |w| !blocked.contains(&w)));
+        assert!(has_anchor(&g.seqs[1], |w| !blocked.contains(&w)));
+        fs::remove_file(pool).unwrap();
+    }
+
+    #[test]
+    fn c43_downstream_repeat_does_not_combine_different_end_paths() {
+        let tip = dna(1_500, 249);
+        let repeat = dna(1_460, 250);
+        let records: Vec<_> = (0..3).map(|i| (format!("r{i}"), [tip.clone(), dna(40, 251+i), repeat.clone()].concat())).collect();
+        let (report, _) = collect_fixture("paths", &graph(tip), &[(0, true)], &Words::default(), &records, 0, 100_000);
+        assert_eq!(report.anchored_reads, 3);
+        assert_eq!(report.reads, 0);
+    }
+
+    #[test]
+    fn c43_budget_is_order_independent_and_keeps_complete_votes() {
+        let a = dna(1_500, 302);
+        let b = dna(1_500, 303);
+        let mut g = graph(a.clone());
+        g.names.push("second".into());
+        g.seqs.push(b.clone());
+        let first = [a, dna(1_500, 304)].concat();
+        let second = [b, dna(1_500, 305)].concat();
+        let ordered: Vec<_> = (0..6).map(|i| (format!("r{i}"), if i < 3 { first.clone() } else { second.clone() })).collect();
+        let shuffled: Vec<_> = [0, 3, 1, 4, 2, 5].iter().map(|&i| ordered[i].clone()).collect();
+        let run = |label, rows: &[_]| collect_fixture(label, &g, &[(0, true), (1, true)], &Words::default(), rows, 0, 9_000).1;
+        let keep = run("ordered", &ordered);
+        assert_eq!(keep.len(), 3);
+        assert_eq!(keep, run("shuffled", &shuffled));
+    }
+
+    #[test]
+    fn c43_an_overlapping_junction_cannot_be_witnessed_inside_one_segment() {
+        let overlap = dna(400, 501);
+        let a = [dna(1_200, 502), overlap.clone()].concat();
+        let b = [overlap, dna(1_300, 503)].concat();
+        let g = Graph { names: vec!["a".into(), "b".into()], seqs: vec![a.clone(), b.clone()],
+                        links: vec![((0, true), (1, true))], overlaps: vec![400] };
+        let walks = [(vec![(0, true), (1, true)], false)];
+        assert_eq!(lost_junctions(&g, &walks, &[record(a.clone()), record(b.clone())]), ["a+ b+"]);
+        let joined = [a, b[400..].to_vec()].concat();
+        assert!(lost_junctions(&g, &walks, &[record(revcomp(&joined))]).is_empty());
+    }
+
     #[test]
     fn needs_a_new_selected_flank_in_the_delivered_sequence() {
         let tip = dna(1_600, 42);
@@ -413,7 +646,7 @@ mod tests {
         let joined = [&tip[..], &flank[..]].concat();
         let tips = Tips::new(&g, &ends, &pt);
         let report = Report {
-            supported_junctions: tips.crossings(&joined)[0].keys.iter().copied().collect(),
+            supported_junctions: [tips.crossings(&joined)[0].key].into_iter().collect(),
             ..Default::default()
         };
         let before = [record(tip)];
@@ -433,9 +666,8 @@ mod tests {
             links: vec![((0, true), (1, true))], overlaps: vec![0],
         };
         let walks = [(vec![(0, true), (1, true)], false)];
-        let pt = Words::default();
-        assert_eq!(lost_junctions(&g, &walks, &[record(left.clone()), record(right.clone())], &pt), ["left+ right+"]);
-        assert!(lost_junctions(&g, &walks, &[("circle circular=true".into(), [right, left].concat())], &pt).is_empty());
+        assert_eq!(lost_junctions(&g, &walks, &[record(left.clone()), record(right.clone())]), ["left+ right+"]);
+        assert!(lost_junctions(&g, &walks, &[("circle circular=true".into(), [right, left].concat())]).is_empty());
     }
 
     #[test]
@@ -450,7 +682,7 @@ mod tests {
         let reversed = tips.crossings(&revcomp(&bridge));
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].extension, donor.len());
-        assert_eq!(hits[0].keys, reversed[0].keys);
+        assert_eq!(hits[0].key, reversed[0].key);
         let contaminated_plastid_graph = plastid_words(&[record(donor), record(bridge.clone())]);
         assert!(Tips::new(&g, &[(0, true)], &contaminated_plastid_graph).crossings(&bridge).is_empty());
     }
@@ -508,7 +740,7 @@ mod tests {
             assert_eq!(r.qual.as_ref().unwrap(), &vec![b'H'; bridge.len()]);
             kept.push(r.id);
         }).unwrap();
-        assert_eq!(kept, [b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]);
+        assert_eq!(kept, [b"one".to_vec(), b"three".to_vec(), b"two".to_vec()]);
         fs::remove_dir_all(scratch).unwrap();
     }
 

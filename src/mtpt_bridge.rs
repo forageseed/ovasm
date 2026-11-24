@@ -7,7 +7,10 @@ const MTPT_BRIDGE_ANCHOR_BP: usize = 1_000;
 type JunctionKey = (u64, u64);
 type JunctionRead = ((usize, usize), Vec<JunctionKey>);
 
-fn junctions(seq: &[u8], bait: &BaitSet, mt: usize, pt: u8, params: &ClassifyParams) -> Vec<JunctionKey> {
+fn junctions(
+    seq: &[u8], bait: &BaitSet, mt: usize, pt: u8, params: &ClassifyParams,
+    anchor_ok: impl Fn(&[u8]) -> bool,
+) -> Vec<JunctionKey> {
     let transition = clean_trans_mtpt_junctions(seq, bait, mt, pt, params);
     if transition.is_empty() {
         return Vec::new();
@@ -17,6 +20,28 @@ fn junctions(seq: &[u8], bait: &BaitSet, mt: usize, pt: u8, params: &ClassifyPar
     let mut words = Vec::new();
     let mut keys = Vec::new();
     bait.scan_masks(seq, |i, mask| words.push((i, mask)));
+    // Bait exclusivity is not enough before plastid assembly: an incomplete pt
+    // bait can leave truly plastid sequence labelled mt-only. Verify the local
+    // mt side in the library-depth sketch, not the median over the entire read.
+    let min_anchor = params.numt_min_block;
+    let mut blocks = Vec::<(usize, usize)>::new();
+    let mut interrupted = true;
+    for &(pos, mask) in &words {
+        if mask == mt_bit {
+            if let Some((_, end)) = blocks.last_mut().filter(|(_, end)| !interrupted && pos <= *end + params.block_gap) {
+                *end = pos + k;
+            } else {
+                blocks.push((pos, pos + k));
+            }
+            interrupted = false;
+        } else if mask & pt != 0 {
+            interrupted = true;
+        }
+    }
+    blocks.retain(|(start, end)| end - start >= min_anchor);
+    let checked: Vec<_> = blocks.into_iter().map(|(start, end)| {
+        (start, end, anchor_ok(&seq[start..start + min_anchor]), anchor_ok(&seq[end - min_anchor..end]))
+    }).collect();
     // Require a full mt-exclusive word and a full plastid word on opposite
     // sides of a novel straddling word. A donor word or a one-base shift of
     // the donor alone is not an independent junction fingerprint.
@@ -27,7 +52,13 @@ fn junctions(seq: &[u8], bait: &BaitSet, mt: usize, pt: u8, params: &ClassifyPar
             continue;
         }
         let canonical = |i| CanonicalKmers::new(&seq[i..i + k], k).next().map(|(_, km)| km);
-        let Some(anchor) = canonical(if a == mt_bit { left } else { right }) else { continue };
+        let mt_left = a == mt_bit;
+        let pos = if mt_left { left } else { right };
+        let i = checked.partition_point(|&(start, _, _, _)| start <= pos);
+        if i == 0 { continue; }
+        let (_, end, head_ok, tail_ok) = checked[i - 1];
+        if pos + k > end || !(if mt_left { tail_ok } else { head_ok }) { continue; }
+        let Some(anchor) = canonical(pos) else { continue };
         for &(i, mask) in &span[1..width] {
             if mask == 0 {
                 if let Some(mid) = canonical(i).filter(|key| transition.binary_search(key).is_ok()) {
@@ -63,12 +94,13 @@ pub(super) fn admit(
     dir: &Path,
     partial: &Path,
     exclusions: Option<&crate::read_admission::Exclusions>,
+    anchor_ok: impl Fn(&[u8]) -> bool + Sync,
 ) -> Result<TargetCounts> {
     let mt_path = pass_path(dir, &bait.targets[mt].name);
     let mut paths = vec![mt_path.clone(), partial.to_path_buf()];
     paths.extend(bait.targets.iter().enumerate().filter(|(i, _)| pt & (1 << i) != 0)
         .map(|(_, t)| pass_path(dir, &t.name)));
-    let params = ClassifyParams { numt_min_block: MTPT_BRIDGE_ANCHOR_BP, ..params.clone() };
+    let params = ClassifyParams { numt_min_block: MTPT_BRIDGE_ANCHOR_BP.max(params.numt_min_block), ..params.clone() };
     let mut reads = FxHashMap::<Vec<u8>, JunctionRead>::default();
     let mut already_mt = FxHashSet::default();
     for (pool, path) in paths.iter().enumerate() {
@@ -82,7 +114,7 @@ pub(super) fn admit(
                 if exclusions.is_some_and(|e| e.mask(&rec.id) & (1 << mt) != 0) {
                     Vec::new()
                 } else {
-                    junctions(&rec.seq, bait, mt, pt, &params)
+                    junctions(&rec.seq, bait, mt, pt, &params, &anchor_ok)
                 }
             }).collect();
             let n = batch.len();
@@ -144,6 +176,34 @@ mod tests {
     }
 
     #[test]
+    fn c43_bait_gap_does_not_make_a_deep_plastid_flank_mitochondrial() {
+        let a = dna(1_200, 607);
+        let b = dna(6_000, 608);
+        let ab = [&a[..], &b[..]].concat();
+        let mut bait = BaitSet::new(21);
+        let mt = bait.target("mitochondrion").unwrap();
+        let pt = bait.target("plastid").unwrap();
+        bait.add_sequence(mt, &a);
+        bait.add_sequence(pt, &b);
+        bait.prepare_lookup();
+        let p = ClassifyParams {
+            min_cover: 0.80, min_hit_frac: 0.20, numt_min_block: MTPT_BRIDGE_ANCHOR_BP,
+            block_gap: 50, min_distinct: 0.50,
+        };
+        assert!(!junctions(&ab, &bait, mt, 1 << pt, &p, |_| true).is_empty());
+        let path = std::env::temp_dir().join(format!("ovasm-c43-early-depth-{}.fa", std::process::id()));
+        let mut f = File::create(&path).unwrap();
+        for i in 0..120 { writeln!(f, ">pt{i}
+{}", std::str::from_utf8(&ab).unwrap()).unwrap(); }
+        drop(f);
+        let gate = crate::seedfree::DepthGate::long_reads(&[path.clone()]).unwrap();
+        let check = |s: &[u8]| gate.slice_in_depth_band(s, 0.0, 60.0, 3);
+        assert!(junctions(&ab, &bait, mt, 1 << pt, &p, check).is_empty());
+        assert!(junctions(&crate::evidence::revcomp(&ab), &bait, mt, 1 << pt, &p, check).is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn final_bridge_requires_a_kilobase_and_three_distinct_junction_reads() {
         let mt_flank = dna(1_200, 7);
         let donor = dna(6_000, 23);
@@ -160,9 +220,9 @@ mod tests {
             block_gap: 50, min_distinct: 0.50,
         };
         assert_eq!(classify(&bridge, &bait, &p).0, Call::Organelle(1 << pt));
-        assert!(!junctions(&bridge, &bait, mt, 1 << pt, &p).is_empty());
-        assert!(junctions(&short, &bait, mt, 1 << pt, &p).is_empty());
-        assert!(junctions(&donor, &bait, mt, 1 << pt, &p).is_empty());
+        assert!(!junctions(&bridge, &bait, mt, 1 << pt, &p, |_| true).is_empty());
+        assert!(junctions(&short, &bait, mt, 1 << pt, &p, |_| true).is_empty());
+        assert!(junctions(&donor, &bait, mt, 1 << pt, &p, |_| true).is_empty());
 
         let dir = std::env::temp_dir().join(format!("ovasm-mtpt-bridge-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -178,9 +238,9 @@ mod tests {
         write(&mt_path, &[(b"plain-mt", &mt_flank)]);
         write(&pt_path, &[(b"pure-plastid", &donor), (b"one duplicate", &bridge), (b"short", &short)]);
         write(&partial, &[(b"one", &bridge), (b"two", &bridge)]);
-        assert_eq!(admit(&bait, mt, 1 << pt, &p, &dir, &partial, None).unwrap().reads, 0);
+        assert_eq!(admit(&bait, mt, 1 << pt, &p, &dir, &partial, None, |_| true).unwrap().reads, 0);
         write(&partial, &[(b"one", &bridge), (b"two", &bridge), (b"three", &bridge)]);
-        let admitted = admit(&bait, mt, 1 << pt, &p, &dir, &partial, None).unwrap();
+        let admitted = admit(&bait, mt, 1 << pt, &p, &dir, &partial, None, |_| true).unwrap();
         assert_eq!(admitted.reads, 3);
         assert_eq!(admitted.bases, 3 * bridge.len() as u64);
         let mut got = Vec::new();

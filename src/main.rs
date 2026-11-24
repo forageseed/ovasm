@@ -2821,7 +2821,7 @@ pub(crate) fn run_recruit_with_gate(
     argv: &[std::ffi::OsString],
     precomputed_gate: Option<crate::seedfree::DepthGate>,
     retain_assembly_pools: bool,
-) -> Result<Option<crate::seedfree::DepthGate>> {
+) -> Result<recruit::RecruitmentEvidence> {
     let name = argv[1..3]
         .iter()
         .map(|a| a.to_string_lossy())
@@ -2834,7 +2834,7 @@ pub(crate) fn run_recruit_with_gate(
             .with_context(|| format!("`ovasm {name}` failed")),
         other => dispatch(other)
             .with_context(|| format!("`ovasm {name}` failed"))
-            .map(|()| None),
+            .map(|()| recruit::RecruitmentEvidence::default()),
     }
 }
 
@@ -2846,7 +2846,7 @@ fn recruit_with_gate(
     args: RecruitArgs,
     precomputed_gate: Option<crate::seedfree::DepthGate>,
     retain_assembly_pools: bool,
-) -> Result<Option<crate::seedfree::DepthGate>> {
+) -> Result<recruit::RecruitmentEvidence> {
     if let Some(m) = args.max_read_methylation {
         anyhow::ensure!((0.0..=1.0).contains(&m), "--max-read-methylation must be in [0, 1]");
     }
@@ -2923,7 +2923,7 @@ fn recruit_with_gate(
         bait.k,
         bait.targets.iter().map(|t| &t.name).collect::<Vec<_>>()
     );
-    let (report, built_gate) = recruit::run_with_options_and_gate(
+    let (report, evidence) = recruit::run_with_options_and_gate(
         bait,
         recruit::RecruitConfig {
             bait_growth_guard: false,
@@ -2990,7 +2990,7 @@ fn recruit_with_gate(
     if filt_r > 0 {
         eprintln!("[ovasm] recruit: filtered {filt_r} hypermethylated BAM reads ({filt_b} bp)");
     }
-    Ok(built_gate)
+    Ok(evidence)
 }
 
 /// Run one subcommand; `pipeline` runs its stages through this too.

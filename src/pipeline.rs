@@ -1221,7 +1221,30 @@ impl Drop for UndownsampledPools {
 
 struct FinishedPlastid<'a> {
     words: crate::graph_end_addback::Words,
+    bait: crate::graph_end_addback::Words,
+    calibration: crate::graph_end_addback::Words,
+    plastid_pool: PathBuf,
     pools: &'a [PathBuf],
+}
+
+fn plastid_graph_words(path: &Path) -> Result<crate::graph_end_addback::Words> {
+    let g = parse_gfa(path)?;
+    let depths = parse_gfa_dp_tags(&fs::read_to_string(path)?);
+    let mut measured: Vec<_> = g.names.iter().zip(&g.seqs).filter_map(|(name, seq)| {
+        depths.get(name).copied().filter(|&d| d > 0.0).map(|d| (d, seq.len()))
+    }).collect();
+    measured.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let half = measured.iter().map(|(_, len)| len).sum::<usize>() / 2;
+    let mut bases = 0;
+    let typical = measured.into_iter().find_map(|(d, len)| {
+        bases += len;
+        (bases > half).then_some(d)
+    });
+    // Unknown depths are not evidence of a shallow off-target branch.
+    let unitigs = g.names.into_iter().zip(g.seqs).filter(|(name, _)| {
+        typical.zip(depths.get(name)).map_or(true, |(d, node)| *node >= 0.5 * d)
+    }).collect::<Vec<_>>();
+    Ok(crate::graph_end_addback::plastid_words(&unitigs))
 }
 
 fn recruit_all(
@@ -1229,6 +1252,7 @@ fn recruit_all(
     organelles: &[&'static str],
     files: &mut BTreeMap<String, String>,
     shared_gate: &mut Option<std::sync::Arc<crate::seedfree::DepthGate>>,
+    plastid_bait: &mut crate::graph_end_addback::Words,
 ) -> Result<BTreeMap<&'static str, Result<Recruited>>> {
     let recruit_dir = cfg.out.join("recruit");
     let by_seeds = cfg.recruit != RecruitBy::Discover;
@@ -1339,12 +1363,13 @@ fn recruit_all(
         {
             argv = argv.opt("--iterations", n.to_string());
         }
-        let built_gate = crate::run_recruit_with_gate(
+        let evidence = crate::run_recruit_with_gate(
             &argv.0, shared_gate.as_deref().cloned(), post_plastid_addback(cfg),
         )?;
         if shared_gate.is_none() {
-            *shared_gate = built_gate.map(std::sync::Arc::new);
+            *shared_gate = evidence.gate.map(std::sync::Arc::new);
         }
+        *plastid_bait = evidence.plastid_bait;
         files.insert(
             "recruitment".into(),
             path_str(&recruit_dir.join("recruit.json")),
@@ -3343,6 +3368,20 @@ fn sync_linearization_with_closed_molecules(
     }
 }
 
+/// Rescue reads can outlive graph construction (e.g. standard-mode replicates).
+struct RemoveFastqOnDrop([PathBuf; 3]);
+
+impl Drop for RemoveFastqOnDrop {
+    fn drop(&mut self) {
+        for dir in &self.0 { remove_fastq_files(dir); }
+    }
+}
+
+fn cleanup_rescue_reads(dir: &Path) -> RemoveFastqOnDrop {
+    RemoveFastqOnDrop([AUTONOMOUS_CIRCLE_RESCUE_DIR, LOCAL_OPEN_CLOSE_DIR, GRAPH_END_ADDBACK_DIR]
+        .map(|sub| dir.join(sub)))
+}
+
 /// Delete every `.fastq` / `.fq` file under `root` (missing folders are fine).
 fn remove_fastq_files(root: &Path) {
     let Ok(entries) = fs::read_dir(root) else { return };
@@ -3572,6 +3611,25 @@ fn addback_walks(dir: &Path, g: &crate::evidence::Graph) -> Result<Vec<(Vec<crat
     }).collect())
 }
 
+fn representative_digest(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
+}
+
+fn finalize_graph_end_addback(dir: &Path, status: &str) -> Result<()> {
+    let audit_path = dir.join(GRAPH_END_ADDBACK_DIR).join("rescue.json");
+    let mut audit = read_json(&audit_path)?;
+    let fasta = dir.join("molecules.fasta");
+    let final_digest = (status == "assembled" && fasta.is_file())
+        .then(|| representative_digest(&fasta)).transpose()?;
+    let matches = final_digest.as_deref().zip(audit["retry_representative_sha256"].as_str())
+        .is_some_and(|(a, b)| a == b);
+    audit["kept"] = json!(matches);
+    audit["representative_superseded"] = json!(final_digest.is_some() && !matches);
+    audit["final_representative_sha256"] = json!(final_digest);
+    write_json(&audit_path, &audit)
+}
+
 fn add_back_at_graph_ends(
     cfg: &RunConfig,
     attempts: &GraphAttempts<'_>,
@@ -3586,6 +3644,15 @@ fn add_back_at_graph_ends(
     if ends.is_empty() { return Ok(None); }
     let mut pools = plastid.pools.to_vec();
     pools.extend(partial.map(Path::to_path_buf));
+    pools.retain(|p| p.is_file());
+    let mut blocked = plastid.words.clone();
+    if plastid.plastid_pool.is_file() {
+        crate::graph_end_addback::mask_plastid_pool(
+            &graph, &ends, &mut blocked, &plastid.bait, &plastid.calibration, &plastid.plastid_pool,
+        )?;
+    } else {
+        blocked.extend(plastid.bait.iter().copied());
+    }
     let depth = (bases as f64 / initial.total_length.max(1) as f64)
         .min(cfg.recruit_max_depth.unwrap_or(f64::INFINITY))
         .min(cfg.recruit_depth.unwrap_or(f64::INFINITY));
@@ -3593,7 +3660,7 @@ fn add_back_at_graph_ends(
     fs::create_dir_all(&sub)?;
     let rescued = sub.join("reads.fastq");
     let report = crate::graph_end_addback::collect(
-        &graph, &ends, &plastid.words, &pools, attempts.reads, depth, bases, &rescued,
+        &graph, &ends, &blocked, &pools, attempts.reads, depth, bases, &rescued,
     )?;
     let mut audit = json!({"selection": report, "target_depth": depth, "rounds": 0, "kept": false});
     log(&format!(
@@ -3624,11 +3691,11 @@ fn add_back_at_graph_ends(
         let after_ends = crate::graph_end_addback::ends(&after_graph);
         let before = parse_fasta_records(&attempts.dir.join("molecules.fasta"))?;
         let after = parse_fasta_records(&sub.join("molecules.fasta"))?;
-        let extended = crate::graph_end_addback::extended_ends(&graph, &ends, &plastid.words, &report, &before, &after);
+        let extended = crate::graph_end_addback::extended_ends(&graph, &ends, &blocked, &report, &before, &after);
         let walks = addback_walks(attempts.dir, &graph)?;
-        let lost = crate::graph_end_addback::lost_junctions(&graph, &walks, &after, &plastid.words);
+        let lost = crate::graph_end_addback::lost_junctions(&graph, &walks, &after);
         kept = !extended.is_empty() && lost.is_empty()
-            && crate::graph_end_addback::preserves_mitochondrion(&before, &after, &plastid.words);
+            && crate::graph_end_addback::preserves_mitochondrion(&before, &after, &blocked);
         audit["extended_ends"] = json!(extended);
         audit["lost_junctions"] = json!(lost);
         audit["endpoints_after"] = after_ends.len().into();
@@ -3638,12 +3705,21 @@ fn add_back_at_graph_ends(
         if kept { "kept" } else { "initial assembly retained" }));
     audit["dead_ends_after"] = outcome.open_ends.into();
     audit["circular_bases_after"] = outcome.circular_bases.into();
-    audit["kept"] = kept.into();
+    audit["retry_accepted"] = kept.into();
+    if kept {
+        audit["retry_representative_sha256"] = json!(representative_digest(&sub.join("molecules.fasta"))?);
+    }
     write_json(&sub.join("rescue.json"), &audit)?;
     if !kept { return Ok(None); }
     // Linearization stores absolute FASTA paths; update them before installation.
     let linear_path = sub.join("linearization.json");
     let mut linear = read_json(&linear_path)?;
+    let evidence_path = sub.join("evidence.json");
+    let mut evidence = read_json(&evidence_path)?;
+    evidence["graph"] = json!(path_str(&attempts.dir.join(graph_name)));
+    write_json(&evidence_path, &evidence)?;
+    linear["graph"] = evidence["graph"].clone();
+    linear["evidence"] = json!(path_str(&attempts.dir.join("evidence.json")));
     for (key, file) in [
         ("configurations_fasta", "molecules.configurations.fasta"),
         ("partial_fasta", "molecules.partial.fasta"),
@@ -3726,7 +3802,9 @@ fn assemble_organelle(
         .filter(|p| p.exists());
     // Preserve successful narrow rescue from the mt NUMT pool. Only widen to mixed
     // pools if the established route did not actually improve the first assembly.
+    let _rescue_reads = cleanup_rescue_reads(dir);
     let mut narrow_rescue_kept = false;
+    let mut graph_end_retry_accepted = false;
     if let (ReadType::Hifi, "mitochondrion", true, Some(pool), Some((_, bases))) =
         (cfg.read_type, organelle, ladder.accepted, &pool, recruited.kept)
     {
@@ -3813,6 +3891,7 @@ fn assemble_organelle(
             ladder.chosen = ladder.tried.len();
             ladder.tried.push(outcome);
             reads_used = with;
+            graph_end_retry_accepted = true;
         }
     }
     let is_mt_hifi_landplant = cfg.read_type == ReadType::Hifi
@@ -4017,10 +4096,6 @@ fn assemble_organelle(
         )?;
     }
     drop(mt_vet_storage);
-    // the rescues' read files are spent once the graph is final (Carex laevigata v3 kept 1.36 GB)
-    for sub in [AUTONOMOUS_CIRCLE_RESCUE_DIR, LOCAL_OPEN_CLOSE_DIR, GRAPH_END_ADDBACK_DIR] {
-        remove_fastq_files(&dir.join(sub));
-    }
     if let Some(floor) = sr_min_graph_bases {
         write_json(&dir.join("pan_retry_floor.json"), &json!({
             "floor_bases": floor, "chosen": ladder.chosen, "accepted": ladder.accepted,
@@ -4290,6 +4365,7 @@ fn assemble_organelle(
             ("assembled", String::new())
         }
     };
+    if graph_end_retry_accepted { finalize_graph_end_addback(dir, status)?; }
     report["status"] = json!(status);
     report["status_reason"] = json!(status_reason);
     write_json(&dir.join("summary.json"), &report)?;
@@ -4523,6 +4599,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
     } else { Vec::new() });
     let mut files = BTreeMap::new();
     let mut shared_gate = cfg.shared_depth_gate.clone();
+    let mut plastid_bait = crate::graph_end_addback::Words::default();
     let mut recruited: BTreeMap<&'static str, Result<Recruited>> = match cfg.read_set {
         ReadSet::Target => {
             log("using the supplied target reads; whole-genome recruitment was not run");
@@ -4549,7 +4626,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
             if cfg.recruit == RecruitBy::Discover && !cfg.seeds.is_empty() {
                 log("note: --seeds are not used with --recruit discover");
             }
-            recruit_all(cfg, organelles, &mut files, &mut shared_gate)?
+            recruit_all(cfg, organelles, &mut files, &mut shared_gate, &mut plastid_bait)?
         }
     };
     if let [organelle] = organelles {
@@ -4582,9 +4659,19 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
             Ok(report) => {
                 if preserve_pools && organelle == "plastid" && report["status"] == "assembled" {
                     if let Some(fasta) = report["files"]["assembly_fasta"].as_str() {
-                        let words = crate::graph_end_addback::plastid_words(&parse_fasta_records(Path::new(fasta))?);
+                        let molecules = parse_fasta_records(Path::new(fasta))?;
+                        let mut words = crate::graph_end_addback::plastid_words(&molecules);
                         if !words.is_empty() {
-                            finished_plastid = Some(FinishedPlastid { words, pools: &pools.0 });
+                            let calibration = crate::graph_end_addback::pool_calibration(&molecules);
+                            if let Some(graph) = report["files"]["filtered_assembly_graph"].as_str()
+                                .or_else(|| report["files"]["assembly_graph"].as_str())
+                            {
+                                words.extend(plastid_graph_words(Path::new(graph))?);
+                            }
+                            let plastid_pool = crate::recruit::pre_downsample_path(&cfg.out.join("recruit"), "plastid");
+                            finished_plastid = Some(FinishedPlastid {
+                                words, bait: std::mem::take(&mut plastid_bait), calibration, plastid_pool, pools: &pools.0,
+                            });
                         }
                     }
                 }
@@ -4619,6 +4706,50 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn c43_standard_downsamples_addback_before_cleanup() {
+        use super::*;
+        let dir = tmpdir("addback-downsample");
+        let rescue = dir.join(GRAPH_END_ADDBACK_DIR);
+        fs::create_dir_all(&rescue).unwrap();
+        let fq = rescue.join("reads.fastq");
+        let audit = rescue.join("rescue.json");
+        fs::write(&fq, "@r\nACGT\n+\nIIII\n").unwrap();
+        fs::write(&audit, "{}").unwrap();
+        {
+            let _cleanup = cleanup_rescue_reads(&dir);
+            assert_eq!(replicate::downsample(&[fq.clone()], 1.0, 0, &dir.join("replicate.fastq")).unwrap(), (1, 4));
+        }
+        assert!(!fq.exists());
+        assert!(audit.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn c43_audit_separates_the_accepted_retry_from_the_delivered_representative() {
+        use super::*;
+        let dir = tmpdir("addback-audit");
+        let rescue = dir.join(GRAPH_END_ADDBACK_DIR);
+        fs::create_dir_all(&rescue).unwrap();
+        let audit = rescue.join("rescue.json");
+        let fasta = dir.join("molecules.fasta");
+        fs::write(&fasta, ">retry
+ACGT
+").unwrap();
+        write_json(&audit, &json!({"retry_accepted": true, "retry_representative_sha256": representative_digest(&fasta).unwrap()})).unwrap();
+        finalize_graph_end_addback(&dir, "assembled").unwrap();
+        assert_eq!(read_json(&audit).unwrap()["kept"], true);
+        fs::write(&fasta, ">pruned
+TGCA
+").unwrap();
+        finalize_graph_end_addback(&dir, "assembled").unwrap();
+        let report = read_json(&audit).unwrap();
+        assert_eq!(report["retry_accepted"], true);
+        assert_eq!(report["representative_superseded"], true);
+        assert_eq!(report["kept"], false);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn recruitment_summary_preserves_depth_uncertainty() {
         let report = serde_json::json!({

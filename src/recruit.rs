@@ -3097,12 +3097,19 @@ pub(crate) fn run_with_options(
         .map(|(r, _)| r)
 }
 
+/// In-memory evidence for the assembly consumer; not part of `recruit.json`.
+#[derive(Default)]
+pub(crate) struct RecruitmentEvidence {
+    pub gate: Option<DepthGate>,
+    pub plastid_bait: crate::graph_end_addback::Words,
+}
+
 pub(crate) fn run_with_options_and_gate(
     mut bait: BaitSet, mut cfg: RecruitConfig, audit_frontier: bool,
     admission_manifest: Option<&Path>,
     exclusion_manifest: Option<&Path>,
     retain_assembly_pools: bool,
-) -> Result<(RecruitReport, Option<DepthGate>)> {
+) -> Result<(RecruitReport, RecruitmentEvidence)> {
     use crate::retained::{FrontierAudit, FrontierReason};
 
     let start = Instant::now();
@@ -4367,9 +4374,12 @@ pub(crate) fn run_with_options_and_gate(
         && admission.is_none()
     {
         if let Some(mt) = bait.targets.iter().position(|t| t.name == LEFTOVER_TARGET) {
-            if let Some(pt) = pt_kmer_guard(&bait, mt, &core_depth) {
+            if let (Some(pt), Some(gate)) = (pt_kmer_guard(&bait, mt, &core_depth), gate.as_ref()) {
+                let ceiling = 0.5 * core_depth.iter().enumerate().filter_map(|(i, &depth)| {
+                    if pt & (1 << i) != 0 { depth } else { None }
+                }).fold(f64::INFINITY, f64::min);
                 let added = mtpt_bridge::admit(&bait, mt, pt, &cfg.params, &cfg.out_dir,
-                    &numt_path, exclusions.as_ref())?;
+                    &numt_path, exclusions.as_ref(), |anchor| gate.slice_in_depth_band(anchor, 0.0, ceiling, 3))?;
                 if added.reads > 0 {
                     eprintln!("[ovasm] mitochondrion: admitted {} MTPT bridge reads ({} bp) before downsampling",
                         added.reads, added.bases);
@@ -4550,7 +4560,13 @@ pub(crate) fn run_with_options_and_gate(
     if let Some(cache) = replay {
         cache.remove()?;
     }
-    Ok((report, gate))
+    let plastid_bait = if retain_assembly_pools && bait.k == crate::graph_end_addback::K {
+        bait.targets.iter().position(|t| t.name == "plastid")
+            .map(|pt| bait.target_kmers(pt)).unwrap_or_default()
+    } else {
+        FxHashSet::default()
+    };
+    Ok((report, RecruitmentEvidence { gate, plastid_bait }))
 }
 
 /// Peak resident memory from /proc (Linux); `None` elsewhere.
