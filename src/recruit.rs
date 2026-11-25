@@ -855,13 +855,104 @@ pub(crate) fn adapter_start(seq: &[u8]) -> Option<usize> {
 /// The input files whose adapter counts were reported (once each).
 static ADAPTER_REPORTED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
+/// Bytes inflated ahead of the parser (`open_fastx`): chunks of `INFLATE_CHUNK`, at most
+/// `INFLATE_AHEAD` waiting.
+const INFLATE_CHUNK: usize = 4 << 20;
+const INFLATE_AHEAD: usize = 4;
+
+/// The inflated bytes of a gzip input, from the thread that inflates them (`open_fastx`).
+struct Inflated {
+    rx: crossbeam_channel::Receiver<std::io::Result<Vec<u8>>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl std::io::Read for Inflated {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos == self.buf.len() {
+            match self.rx.recv() {
+                Ok(Ok(chunk)) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// The FASTA/FASTQ parser of one input file, as `needletail::parse_fastx_file` gives it, but a
+/// gzip file is inflated on a thread of its own and the parser reads the inflated bytes: the
+/// reader thread spent about 60% of its time inflating (Carex distans, gdb samples of
+/// freeze-1124-v4), and the input passes of the protein seeds, the depth sketch and the final
+/// outputs wait on that one thread. The parser sees the same bytes, so the records are the same.
+fn open_fastx(path: &Path) -> Result<Box<dyn needletail::FastxReader>> {
+    use std::io::{Read, Seek};
+    let mut file = File::open(path)?;
+    let mut magic = [0u8; 2];
+    let mut got = 0;
+    while got < 2 {
+        match file.read(&mut magic[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    file.seek(std::io::SeekFrom::Start(0))?;
+    if got < 2 || magic != [0x1f, 0x8b] {
+        return Ok(needletail::parse_fastx_reader(file)?);
+    }
+    let (tx, rx) = crossbeam_channel::bounded::<std::io::Result<Vec<u8>>>(INFLATE_AHEAD);
+    std::thread::spawn(move || {
+        let mut gz = flate2::read::MultiGzDecoder::new(std::io::BufReader::with_capacity(1 << 20, file));
+        loop {
+            let mut chunk = vec![0u8; INFLATE_CHUNK];
+            let (mut filled, mut end, mut failed) = (0, false, None);
+            while filled < chunk.len() {
+                match gz.read(&mut chunk[filled..]) {
+                    Ok(0) => {
+                        end = true;
+                        break;
+                    }
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            if filled > 0 {
+                chunk.truncate(filled);
+                if tx.send(Ok(chunk)).is_err() {
+                    return;
+                }
+            }
+            if let Some(e) = failed {
+                let _ = tx.send(Err(e));
+                return;
+            }
+            if end {
+                return;
+            }
+        }
+    });
+    Ok(needletail::parse_fastx_reader(Inflated { rx, buf: Vec::new(), pos: 0 })?)
+}
+
 /// Read one FASTA/FASTQ(.gz) file into batches of about `BATCH_BASES` bases; short reads lose any
 /// adapter read-through (`adapter_start`).
 fn read_file(path: &Path, tx: &crossbeam_channel::Sender<Vec<Rec>>) -> Result<()> {
     if crate::methylation::is_bam_path(path) {
         return crate::methylation::stream_bam_file(path, BATCH_BASES, tx);
     }
-    let mut parser = needletail::parse_fastx_file(path)
+    let mut parser = open_fastx(path)
         .with_context(|| format!("cannot read {}", path.display()))?;
     let (mut batch, mut bases) = (Vec::new(), 0usize);
     let (mut reads, mut cut, mut dropped) = (0u64, 0u64, 0u64);
@@ -1955,6 +2046,21 @@ fn longest_anchor(bait: &BaitSet, t: usize, seq: &[u8]) -> usize {
 /// Whether a read may extend target `t` (`RecruitConfig::kmer_gate`): the k-mers it would add,
 /// those the target's bait lacks, at the target's depth `depth` by the table's counts, and, when
 /// `anchored`, the bait holding `KMER_GATE_ANCHOR` of the read in one exact run.
+/// Reads of a pass's file whose extension calls are taken on the thread pool at once.
+const EXTENSION_CHUNK: usize = 1024;
+
+/// What a recruitment pass makes of one read of a target's pass file when extending the target:
+/// taken before (`Used`), left out by the extension subsample, refused by the k-mer depth gate, or
+/// gauged against the depth gate (`extends_with_anchor`); `Ungauged` without a gate.
+#[derive(Clone, Copy, PartialEq)]
+enum ExtensionCall {
+    Used,
+    Subsampled,
+    KmerGated,
+    Ungauged,
+    Gauged(Gauge, bool),
+}
+
 fn kmer_extends(table: &crate::frontier::KmerCounts, bait: &BaitSet, t: usize, seq: &[u8], depth: f64, floor: f64, anchored: bool) -> bool {
     match new_kmer_median(table, bait, t, seq) {
         None => true,
@@ -4041,62 +4147,98 @@ pub(crate) fn run_with_options_and_gate(
                 let anchored = extend_gate.and_then(|g| anchors.as_ref().zip(anchored_extension_deep(g, core_depth[t])));
                 let gate_depth = extend_gate.map(|g| extension_deep(g, core_depth[t]));
                 let (mut fresh, mut picked) = (Vec::new(), Vec::<Vec<u8>>::new());
-                for_each_rec(&path, |r| {
-                    let key = name_key(&r.id);
-                    if !recount && used[t].contains(&key) {
-                        return;
-                    }
-                    fresh.push(key);
-                    if mate_reach {
-                        mate_pairs[t].insert(pair_key(&r.id));
+                // Each read's call (`ExtensionCall`) is a pure function of the read and this
+                // pass's bait, gate and k-mer table, so a chunk of reads is called on the thread
+                // pool; the calls are then taken in file order, as one read at a time before.
+                let kmer_gauge = kmer_table.as_ref().zip(kmer_target_depth[t]);
+                let kmer_anchored = cfg.growth_bound.is_some() && it > 0;
+                let depth_gauge = extend_gate.zip(gate_depth);
+                let (used_t, kmer_floor_t, bait_r) = (&used[t], kmer_floor[t], &bait);
+                let call = |r: &Rec| -> ExtensionCall {
+                    if !recount && used_t.contains(&name_key(&r.id)) {
+                        return ExtensionCall::Used;
                     }
                     if fraction < 1.0 && unit_hash(&r.id, EXTEND_SALT) >= fraction {
-                        extension_subsampled[t] = true;
-                        if let Some(audit) = &mut frontier_audit {
-                            audit.record(t, it + 1, FrontierReason::ExtensionSubsampled, key, &r);
-                        }
-                        return;
+                        return ExtensionCall::Subsampled;
                     }
-                    if let (Some(table), Some(d)) = (kmer_table.as_ref(), kmer_target_depth[t]) {
-                        if !kmer_extends(table, &bait, t, &r.seq, d, kmer_floor[t].unwrap_or(KMER_GATE_FLOOR * d), cfg.growth_bound.is_some() && it > 0) {
-                            gated_out[t] += 1;
-                            if (!frontier_withheld[t] || frontier_audit.is_some())
-                                && has_unbaited_kmer(&bait, t, &r.seq)
-                            {
-                                frontier_withheld[t] = true;
+                    if let Some((table, d)) = kmer_gauge {
+                        if !kmer_extends(table, bait_r, t, &r.seq, d, kmer_floor_t.unwrap_or(KMER_GATE_FLOOR * d), kmer_anchored) {
+                            return ExtensionCall::KmerGated;
+                        }
+                    }
+                    match depth_gauge {
+                        None => ExtensionCall::Ungauged,
+                        Some((g, deep)) => {
+                            let (verdict, by_new) =
+                                extends_with_anchor(g, bait_r, t, &r.seq, deep, bounds, strip_others, anchored);
+                            ExtensionCall::Gauged(verdict, by_new)
+                        }
+                    }
+                };
+                let mut take = |chunk: &mut Vec<Rec>| {
+                    let calls: Vec<ExtensionCall> = chunk.par_iter().map(&call).collect();
+                    for (r, c) in chunk.drain(..).zip(calls) {
+                        if matches!(c, ExtensionCall::Used) {
+                            continue;
+                        }
+                        let key = name_key(&r.id);
+                        fresh.push(key);
+                        if mate_reach {
+                            mate_pairs[t].insert(pair_key(&r.id));
+                        }
+                        match c {
+                            ExtensionCall::Used => unreachable!(),
+                            ExtensionCall::Subsampled => {
+                                extension_subsampled[t] = true;
                                 if let Some(audit) = &mut frontier_audit {
-                                    audit.record(t, it + 1, FrontierReason::KmerDepthGate, key, &r);
+                                    audit.record(t, it + 1, FrontierReason::ExtensionSubsampled, key, &r);
                                 }
                             }
-                            return;
-                        }
-                    }
-                    let Some((g, deep)) = extend_gate.zip(gate_depth) else {
-                        picked.push(r.seq);
-                        return;
-                    };
-                    let (verdict, by_new) =
-                        extends_with_anchor(g, &bait, t, &r.seq, deep, bounds, strip_others, anchored);
-                    if let Some(reason) = frontier_reason(verdict) {
-                        if (!frontier_withheld[t] || frontier_audit.is_some())
-                            && has_unbaited_kmer(&bait, t, &r.seq)
-                        {
-                            frontier_withheld[t] = true;
-                            if let Some(audit) = &mut frontier_audit {
-                                audit.record(t, it + 1, reason, key, &r);
+                            ExtensionCall::KmerGated => {
+                                gated_out[t] += 1;
+                                if (!frontier_withheld[t] || frontier_audit.is_some())
+                                    && has_unbaited_kmer(&bait, t, &r.seq)
+                                {
+                                    frontier_withheld[t] = true;
+                                    if let Some(audit) = &mut frontier_audit {
+                                        audit.record(t, it + 1, FrontierReason::KmerDepthGate, key, &r);
+                                    }
+                                }
+                            }
+                            ExtensionCall::Ungauged => picked.push(r.seq),
+                            ExtensionCall::Gauged(verdict, by_new) => {
+                                if let Some(reason) = frontier_reason(verdict) {
+                                    if (!frontier_withheld[t] || frontier_audit.is_some())
+                                        && has_unbaited_kmer(&bait, t, &r.seq)
+                                    {
+                                        frontier_withheld[t] = true;
+                                        if let Some(audit) = &mut frontier_audit {
+                                            audit.record(t, it + 1, reason, key, &r);
+                                        }
+                                    }
+                                }
+                                match (verdict, by_new) {
+                                    (Gauge::Extends, by_new) => {
+                                        new_part[t] += u64::from(by_new);
+                                        picked.push(r.seq);
+                                    }
+                                    (Gauge::Shallow, _) => shallow_out[t] += 1,
+                                    (Gauge::Deep, _) => deep_out[t] += 1,
+                                    (Gauge::Gated, _) => gated_out[t] += 1,
+                                }
                             }
                         }
                     }
-                    match (verdict, by_new) {
-                        (Gauge::Extends, by_new) => {
-                            new_part[t] += u64::from(by_new);
-                            picked.push(r.seq);
-                        }
-                        (Gauge::Shallow, _) => shallow_out[t] += 1,
-                        (Gauge::Deep, _) => deep_out[t] += 1,
-                        (Gauge::Gated, _) => gated_out[t] += 1,
+                };
+                let mut chunk = Vec::with_capacity(EXTENSION_CHUNK);
+                for_each_rec(&path, |r| {
+                    chunk.push(r);
+                    if chunk.len() == EXTENSION_CHUNK {
+                        take(&mut chunk);
                     }
                 })?;
+                take(&mut chunk);
+                drop(take);
                 extended_from[t] = picked.len() as u64;
                 let pt_guard = pt_kmer_guard(&bait, t, &core_depth);
                 let run_guard = cfg.bait_growth_guard

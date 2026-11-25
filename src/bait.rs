@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::kmer::CanonicalKmers;
@@ -504,21 +505,42 @@ impl BaitSet {
 }
 
 /// `SolidCounting::Exact`: the counting of every read type but high-error long reads.
+/// Reads holding each canonical k-mer of `reads` (each read counted once), in shards of the k-mer
+/// hash counted on the thread pool: every shard reads every read and counts only its own k-mers,
+/// so together the shards hold the counts of one serial pass. Counting on one thread took most of
+/// a recruitment pass's serial time after its scan.
+fn read_kmer_counts(k: usize, reads: &[&[u8]]) -> Vec<FxHashMap<u64, u32>> {
+    let shards = rayon::current_num_threads().clamp(1, 32);
+    let total: usize = reads.iter().map(|r| r.len()).sum();
+    let shards = if total < (1 << 20) { 1 } else { shards };
+    let shard_of = |kmer: u64| ((kmer.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize) % shards;
+    (0..shards)
+        .into_par_iter()
+        .map(|s| {
+            let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
+            let mut seen: FxHashSet<u64> = FxHashSet::default();
+            for seq in reads {
+                seen.clear();
+                for (_, kmer) in CanonicalKmers::new(seq, k) {
+                    if shard_of(kmer) == s && seen.insert(kmer) {
+                        *counts.entry(kmer).or_insert(0) += 1;
+                    }
+                }
+            }
+            counts
+        })
+        .collect()
+}
+
 fn solid_kmers_exact<'a, I>(k: usize, reads: I, min_count: u32, peak_fraction: f64) -> Vec<u64>
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
-    let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
-    for seq in reads {
-        let mut seen: FxHashSet<u64> = FxHashSet::default();
-        for (_, kmer) in CanonicalKmers::new(seq, k) {
-            if seen.insert(kmer) {
-                *counts.entry(kmer).or_insert(0) += 1;
-            }
-        }
-    }
+    let reads: Vec<&[u8]> = reads.into_iter().collect();
+    let shards = read_kmer_counts(k, &reads);
+    drop(reads);
     let mut hist = vec![0u64; 4098];
-    for &n in counts.values() {
+    for &n in shards.iter().flat_map(|c| c.values()) {
         hist[(n as usize).min(4097)] += 1;
     }
     let valley = (3..4097)
@@ -530,8 +552,9 @@ where
     // 125 kb genome in one pass).
     let peak = (valley..=4097).max_by_key(|&c| hist[c]).unwrap_or(valley);
     let threshold = min_count.max((peak_fraction * peak as f64) as u32);
-    let mut out: Vec<u64> = counts
+    let mut out: Vec<u64> = shards
         .into_iter()
+        .flatten()
         .filter(|&(_, n)| n >= threshold)
         .map(|(kmer, _)| kmer)
         .collect();
