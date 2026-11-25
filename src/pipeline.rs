@@ -4311,7 +4311,15 @@ fn add_back_graph_end_round(
         let after = parse_fasta_records(&sub.join("molecules.fasta"))?;
         let extended = crate::graph_end_addback::extended_ends(&graph, &ends, &blocked, &report, &before, &after);
         let walks = addback_walks(attempts.dir, &graph)?;
-        let lost = crate::graph_end_addback::lost_junctions(&graph, &walks, &after);
+        // In an MTPT round, a previous adjacency the retry still reports as one of its
+        // configurations is not lost: Carex laevigata closed both MTPT ends into one 1.63 Mb
+        // unitig and kept the old repeat exit only in configuration 1.2.1.
+        let mut family = after.clone();
+        let configurations = sub.join("molecules.configurations.fasta");
+        if report.mtpt_supported_ends > 0 && configurations.is_file() {
+            family.extend(parse_fasta_records(&configurations)?);
+        }
+        let lost = crate::graph_end_addback::lost_junctions(&graph, &walks, &family);
         kept = !extended.is_empty() && lost.is_empty()
             && crate::graph_end_addback::preserves_mitochondrion_with(
                 &before, &after, &blocked,
