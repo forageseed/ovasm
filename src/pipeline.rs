@@ -637,14 +637,17 @@ impl ComponentFilter {
 
     /// `graph` without the components that are not the target organelle, written to `kept`;
     /// the full report to `json`.
-    fn keep_target(&self, graph: &Path, kept: &Path, json: &Path) -> Result<ComponentsReport> {
-        let report = components::run(
+    fn keep_target(
+        &self, graph: &Path, kept: &Path, json: &Path, other: Option<&crate::graph_end_addback::Words>,
+    ) -> Result<ComponentsReport> {
+        let report = components::run_with_other(
             graph,
             &self.organelle,
             &self.panel,
             &self.params,
             kept,
             json,
+            other,
         )?;
         if report.removed_components > 0 {
             log(&format!(
@@ -677,6 +680,9 @@ struct GraphAttempts<'a> {
     rescued_repeat_copies: bool,
     /// `assemble graph --high-error` (`RunConfig::high_error`).
     high_error: bool,
+    /// The finished plastid's 21-mers (`FinishedPlastid::words`): the component filter's
+    /// plastid-copy rule needs most of a component to be plastid (`components::run_with_other`).
+    plastid_words: Option<&'a crate::graph_end_addback::Words>,
 }
 
 /// The plant mitochondrion output rule (`master` module, `linearize::promote_master_circle`):
@@ -849,7 +855,7 @@ impl Attempts for GraphAttempts<'_> {
         // reads found by depth: the stages go on with the target's components only
         let (graph, total_length, unitigs) = match self.filter {
             Some(f) => {
-                let kept = f.keep_target(&graph, &filtered, &components_json)?;
+                let kept = f.keep_target(&graph, &filtered, &components_json, self.plastid_words)?;
                 (filtered, kept.kept_length as u64, kept.kept_segments)
             }
             None => (
@@ -1818,7 +1824,7 @@ fn run_replicates(
         let graph = match filter {
             Some(f) => {
                 let kept = d.join("assembly.filtered.gfa");
-                f.keep_target(&assembled, &kept, &d.join("components.json"))?;
+                f.keep_target(&assembled, &kept, &d.join("components.json"), None)?;
                 kept
             }
             None => assembled,
@@ -2810,6 +2816,7 @@ fn try_local_k_stepdown_close(
             experimental_deep_bubble_fraction: None,
             master_circle: false,
             rescued_repeat_copies: false,
+            plastid_words: None,
         };
         let Ok(o) = ga.attempt(Some(k_try)) else {
             continue;
@@ -3030,6 +3037,7 @@ fn rescue_autonomous_closed_circles(
         experimental_deep_bubble_fraction: None,
         master_circle: false,
         rescued_repeat_copies: false,
+        plastid_words: None,
     };
     let sub_ladder = k_ladder(&mut sub_attempts, true, None)?;
     let mol_path = asm_dir.join("molecules.fasta");
@@ -4342,6 +4350,7 @@ fn assemble_organelle(
         experimental_deep_bubble_fraction,
         master_circle: master_circle_rule(cfg, organelle),
         rescued_repeat_copies: false,
+        plastid_words: finished_plastid.map(|pt| &pt.words),
     };
     let mut ladder = match cfg.read_type {
         ReadType::Hifi => k_ladder(&mut attempts, true, start)?,
@@ -6058,7 +6067,7 @@ mod tests {
         let reads = Vec::new();
         let mut attempts = GraphAttempts {reads: &reads, read_context: None, dir: &dir,
             read_type: ReadType::Hifi, filter: None, nuclear_share: None, depth_reference: None,
-            experimental_deep_bubble_fraction: None, master_circle: true, rescued_repeat_copies: false, high_error: false};
+            experimental_deep_bubble_fraction: None, master_circle: true, rescued_repeat_copies: false, high_error: false, plastid_words: None};
         let mol = dir.join("molecules.fasta");
         let iso = crate::linearize::isoform_fasta_path(&mol);
         assert!(ATTEMPT_FILES.contains(&iso.file_name().unwrap().to_str().unwrap()));
@@ -6088,7 +6097,7 @@ mod tests {
         let dir=tmpdir("configuration-family-restore");
         let reads=Vec::new();
         let mut attempts=GraphAttempts {reads:&reads,read_context:None,dir:&dir,
-            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,master_circle:false,rescued_repeat_copies:false,high_error:false};
+            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,master_circle:false,rescued_repeat_copies:false,high_error:false,plastid_words:None};
         // Restoring a retry must restore its family, including the absence of one.
         let family=dir.join("molecules.configurations.fasta");
         fs::write(&family,"best family").unwrap();

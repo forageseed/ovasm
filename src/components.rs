@@ -213,6 +213,22 @@ pub struct Stat {
     /// Bases in runs of k-mers of the nuclear rDNA reference (`nuclear_rdna_bp`); counted for
     /// `ComponentParams::gene_free_safety_net` only.
     pub nuclear_rdna_bp: usize,
+    /// Share of the component's 21-mers in the other organelle's finished sequence, when the
+    /// run has it (`run_with_other`); `None` leaves the gene rules as they were.
+    pub other_kmer_share: Option<f64>,
+}
+
+/// A component is a copy of the other organelle by its genes only when it is also mostly that
+/// organelle's sequence, if that sequence is known (`Stat::other_kmer_share`). A mitochondrial
+/// stretch holding long MTPTs carries plastid genes but few plastid k-mers: Carex laevigata
+/// (freeze-1124-v2) lost a 178,002 bp mitochondrial unitig at the mitochondrion's depth (145.8x
+/// against 144.1x) with 13 plastid and no mitochondrial panel genes, 6.7% of its 21-mers in the
+/// plastid, as "other_organelle_copy"; a leaked plastome or plastid piece shares nearly all.
+pub const OTHER_COPY_MIN_KMER_SHARE: f64 = 0.5;
+
+fn other_organelle_copy(s: &Stat, p: &ComponentParams) -> bool {
+    s.other_genes >= p.min_other_genes
+        && s.other_kmer_share.map_or(true, |f| f >= OTHER_COPY_MIN_KMER_SHARE)
 }
 
 /// Nuclear rDNA bases (`nuclear_rdna_bp`) that make a component hold nuclear-type rRNA. The
@@ -270,7 +286,7 @@ fn safety_net_call(s: &Stat, ref_depth: Option<f64>, p: &ComponentParams) -> (bo
     if s.target_genes > 0 {
         return (true, "target_genes");
     }
-    if s.other_genes >= p.min_other_genes {
+    if other_organelle_copy(s, p) {
         return (false, "other_organelle_copy");
     }
     if s.nuclear_rdna_bp >= NUCLEAR_RDNA_MIN_BP {
@@ -343,7 +359,7 @@ pub fn decide(stats: &[Stat], p: &ComponentParams) -> (Option<usize>, Vec<(bool,
                 } else {
                     "genes_on_closed_reference"
                 })
-            } else if s.other_genes >= p.min_other_genes && s.other_genes >= 2 * s.target_genes {
+            } else if other_organelle_copy(s, p) && s.other_genes >= 2 * s.target_genes {
                 (false, "other_organelle")
             } else if !p.judge_depth {
                 (true, "depth_not_judged")
@@ -388,6 +404,9 @@ pub struct ComponentReport {
     /// `Stat::nuclear_rdna_bp` (safety net only).
     #[serde(skip_serializing_if = "is_zero")]
     pub nuclear_rdna_bp: usize,
+    /// `Stat::other_kmer_share`, when the other organelle's sequence was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_kmer_share: Option<f64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub read_origin_evidence: Vec<SegmentOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -502,6 +521,21 @@ pub fn run(
     out_gfa: &Path,
     out_json: &Path,
 ) -> Result<ComponentsReport> {
+    run_with_other(gfa, organelle, panel, p, out_gfa, out_json, None)
+}
+
+/// `run`, with the other organelle's finished 21-mers (`graph_end_addback::plastid_words`)
+/// to tell its copies from target sequence that holds some of its genes
+/// (`OTHER_COPY_MIN_KMER_SHARE`).
+pub fn run_with_other(
+    gfa: &Path,
+    organelle: &str,
+    panel: &Panel,
+    p: &ComponentParams,
+    out_gfa: &Path,
+    out_json: &Path,
+    other_words: Option<&FxHashSet<u64>>,
+) -> Result<ComponentsReport> {
     let target_is_mito = match organelle {
         "mitochondrion" => true,
         "plastid" => false,
@@ -569,6 +603,16 @@ pub fn run(
             } else {
                 0
             },
+            other_kmer_share: other_words.map(|words| {
+                let (mut total, mut shared) = (0usize, 0usize);
+                for &s in part {
+                    for (_, key) in crate::kmer::CanonicalKmers::new(&g.seqs[s], crate::graph_end_addback::K) {
+                        total += 1;
+                        shared += usize::from(words.contains(&key));
+                    }
+                }
+                shared as f64 / total.max(1) as f64
+            }),
         });
         genes.push((target.gene_segments, other.gene_segments));
     }
@@ -699,6 +743,7 @@ pub fn run(
             kept,
             reason,
             nuclear_rdna_bp: stat.nuclear_rdna_bp,
+            other_kmer_share: stat.other_kmer_share,
             read_origin_evidence,
             read_origin_status,
             target_assignment,
@@ -885,6 +930,20 @@ mod tests {
         Panel::parse(&t, 6, &[]).unwrap()
     }
 
+    #[test]
+    fn plastid_genes_on_mostly_mitochondrial_sequence_are_no_plastid_copy() {
+        let q = ComponentParams { gene_free_safety_net: true, ..ComponentParams::default() };
+        let main = stat(2_500_000, 144.0, 34, 21);
+        let mtpt_rich = |share| Stat { other_kmer_share: share, ..stat(178_002, 145.8, 0, 13) };
+        // unknown plastid sequence: the gene rule as before
+        assert_eq!(decide(&[main.clone(), mtpt_rich(None)], &q).1[1], (false, "other_organelle_copy"));
+        assert_eq!(decide(&[main.clone(), mtpt_rich(Some(0.067))], &q).1[1], (true, "gene_free"));
+        assert_eq!(decide(&[main.clone(), mtpt_rich(Some(0.95))], &q).1[1], (false, "other_organelle_copy"));
+        let plain = ComponentParams::default();
+        assert_eq!(decide(&[main.clone(), mtpt_rich(Some(0.067))], &plain).1[1], (true, "depth_like_reference"));
+        assert_eq!(decide(&[main, mtpt_rich(Some(0.95))], &plain).1[1], (false, "other_organelle"));
+    }
+
     fn stat(length: usize, depth: f64, target_genes: usize, other_genes: usize) -> Stat {
         Stat {
             length,
@@ -894,6 +953,7 @@ mod tests {
             closed: false,
             target_names: (0..target_genes).map(|i| format!("g{i}")).collect(),
             nuclear_rdna_bp: 0,
+            other_kmer_share: None,
         }
     }
 
