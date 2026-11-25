@@ -240,18 +240,11 @@ impl Argv {
     }
 
     /// Run the subcommand in this process. Its thread pool is the one `ovasm run` set up.
-    pub(crate) fn run(self) -> Result<()> { self.run_with_mtpt(None) }
-
-    fn run_with_mtpt(self, support: Option<&crate::graph_end_addback::MtptReadSupport<'_>>) -> Result<()> {
+    pub(crate) fn run(self) -> Result<()> {
         let name = self.0[1..3].iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
         let cli = crate::Cli::try_parse_from(&self.0)
             .map_err(|e| anyhow!("internal: bad arguments for `ovasm {name}`: {e}"))?;
-        match cli.command {
-            crate::Command::Assemble(crate::AssembleCommand::Graph(args)) if support.is_some() => {
-                crate::assemble_with_mtpt(args, support)
-            }
-            command => crate::dispatch(command),
-        }.with_context(|| format!("`ovasm {name}` failed"))
+        crate::dispatch(cli.command).with_context(|| format!("`ovasm {name}` failed"))
     }
 }
 
@@ -5180,9 +5173,12 @@ fn assemble_organelle(
     if let ("assembled", Some(pt)) = (status, finished_plastid) {
         let g = parse_gfa(&graph)?;
         let walks = addback_walks(dir, &g)?;
-        let represented: crate::graph_end_addback::Words = parse_fasta_records(&fasta)?.iter()
-            .flat_map(|(_, seq)| crate::kmer::CanonicalKmers::new(seq, crate::graph_end_addback::K).map(|(_, k)| k))
-            .collect();
+        // The representatives and every reported configuration: a minor configuration's
+        // junction is represented even when no representative passes through it.
+        let represented = crate::graph_end_addback::represented_words(&[
+            fasta.clone(),
+            crate::linearize::isoform_fasta_path(&fasta),
+        ])?;
         let unplaced = crate::graph_end_addback::unplaced_segments(&g, &walks, &evidence, &pt.words, &represented);
         if !unplaced.is_empty() {
             // These are real graph segments, not inferred configurations or extra chromosomes.
@@ -5194,8 +5190,7 @@ fn assemble_organelle(
                 let name = format!("unplaced.{}", g.names[i]);
                 let seq = &g.seqs[i];
                 writeln!(writer, ">{name} circular=false length={} graph_segment={} status=unplaced_graph_segment", seq.len(), g.names[i])?;
-                for line in seq.chunks(80) { writer.write_all(line)?; writer.write_all(b"
-")?; }
+                for line in seq.chunks(80) { writer.write_all(line)?; writer.write_all(b"\n")?; }
                 fragments.push(json!({"name": name, "segment": g.names[i], "length": seq.len()}));
             }
             writer.flush()?;

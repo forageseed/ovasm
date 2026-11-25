@@ -25,7 +25,7 @@ use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::Serialize;
 
 use crate::evidence::revcomp;
-use crate::graph_end_addback::{diagnostic_markers, mostly_plastid, MtptReadSupport, MIN_UNPLACED_SEGMENT_BP};
+use crate::graph_end_addback::{diagnostic_markers, mostly_plastid, MtptReadSupport};
 use crate::kmer::CanonicalKmers;
 use crate::recruit::{peak_rss_mb, read_batches};
 
@@ -1270,6 +1270,12 @@ fn shallow_reference_depth(
 }
 fn is_zero_usize(n: &usize) -> bool { *n == 0 }
 
+/// Shortest tip or bubble arm the diagnostic MTPT cleaning guard (`assemble graph
+/// --mtpt-plastid`) considers, and the mitochondrial flank its read witness must carry.
+/// Off in `ovasm run`: on Alnus glutinosa it kept 12 proposals and broke the graph.
+const MTPT_GUARD_MIN_BP: usize = 1_000;
+const MTPT_GUARD_FLANK_BP: usize = 1_000;
+
 /// One round of graph cleaning on unitigs; returns how many unitigs were removed.
 ///
 /// Sequencing errors that recur in a minority of reads leave three shapes: short dead ends
@@ -1593,12 +1599,12 @@ fn clean(
     }
     if let Some(support) = mtpt {
         let mut queries = Vec::new();
-        for u in (0..n).filter(|&u| remove[u] && matches!(why[u], "tip" | "bubble") && len[u] >= MIN_UNPLACED_SEGMENT_BP) {
+        for u in (0..n).filter(|&u| remove[u] && matches!(why[u], "tip" | "bubble") && len[u] >= MTPT_GUARD_MIN_BP) {
             let seq = unitig_prefix(&unitigs[u], kmers, k, true, len[u]);
             if !mostly_plastid(&seq, support.plastid) { continue; }
             for (&(from, to), &overlap) in &ov {
                 if to.0 != u || from.0 == u || remove[from.0] || overlap >= seq.len() { continue; }
-                let flank = unitig_prefix(&unitigs[from.0], kmers, k, !from.1, overlap + MIN_UNPLACED_SEGMENT_BP);
+                let flank = unitig_prefix(&unitigs[from.0], kmers, k, !from.1, overlap + MTPT_GUARD_FLANK_BP);
                 if flank.len() <= overlap || !diagnostic_markers(&flank[overlap..], support.plastid) { continue; }
                 let mut span = revcomp(&flank);
                 if to.1 { span.extend(&seq[overlap..]); }
@@ -3473,9 +3479,7 @@ mod tests {
         let write = |n: usize, linked: bool| {
             let seq = if linked { seqs.concat() } else { seqs[1].clone() };
             let seq = std::str::from_utf8(&seq).unwrap();
-            let text: String = (0..n).map(|i| format!(">r{i}
-{seq}
-")).collect();
+            let text: String = (0..n).map(|i| format!(">r{i}\n{seq}\n")).collect();
             fs::write(&reads[0], text).unwrap();
         };
         let retained = || {

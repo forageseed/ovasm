@@ -19,6 +19,11 @@ pub(crate) const K: usize = 21;
 const TIP_BP: usize = crate::tip_rescue::TIP_WINDOW;
 const ANCHOR_BP: usize = 1_000;
 const MIN_EXTENSION_BP: usize = 200;
+// Independent original records, an absolute count as in open-end rescue (`tip_rescue`).
+// It is not scaled with depth: a record counts only when it holds the whole exact seam (or
+// MTPT suffix with its mitochondrial variants), which a nuclear or plastid copy does not; the
+// MTPT rounds are also capped by the shared add-back budget and accepted only through the
+// retry checks (extended ends, no lost adjacency, retained mitochondrial words).
 const MIN_READS: usize = crate::tip_rescue::MIN_SUPPORT as usize;
 // Bridge small HiFi errors; longer interruptions cannot count as one exclusive block.
 const MAX_ANCHOR_GAP: usize = 50;
@@ -709,6 +714,16 @@ pub(crate) fn unplaced_segments(
     }).collect()
 }
 
+/// The canonical words of every record in those FASTA files that exist (representatives and
+/// their configurations), for `unplaced_segments`.
+pub(crate) fn represented_words(paths: &[std::path::PathBuf]) -> Result<Words> {
+    let mut words = Words::default();
+    for path in paths.iter().filter(|p| p.is_file()) {
+        for_each_rec(path, |r| words.extend(CanonicalKmers::new(&r.seq, K).map(|(_, k)| k)))?;
+    }
+    Ok(words)
+}
+
 /// Reject loss of original mt-specific sequence or a detached pt-like molecule.
 pub(crate) fn preserves_mitochondrion(
     before: &[(String, Vec<u8>)], after: &[(String, Vec<u8>)], plastid: &Words,
@@ -854,6 +869,20 @@ mod tests {
         // a junction whose sequence the representatives already hold is not exported
         let held = plastid_words(&[record(g.seqs[1].clone())]);
         assert!(unplaced_segments(&g, &[(vec![(0, true)], false)], &evidence, &pt, &held).is_empty());
+        // nor one that only a reported configuration holds
+        let dir = std::env::temp_dir().join(format!("ovasm-unplaced-config-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (mols, configs) = (dir.join("molecules.fasta"), dir.join("molecules.configurations.fasta"));
+        let fasta = |path: &std::path::Path, seq: &[u8]| {
+            fs::write(path, [b">r circular=false\n".as_slice(), seq, b"\n".as_slice()].concat()).unwrap();
+        };
+        fasta(&mols, &g.seqs[0]);
+        let only_mols = represented_words(&[mols.clone(), configs.clone()]).unwrap();
+        assert_eq!(unplaced_segments(&g, &[(vec![(0, true)], false)], &evidence, &pt, &only_mols), [1]);
+        fasta(&configs, &[&g.seqs[0][..], &g.seqs[1][..]].concat());
+        let with_configs = represented_words(&[mols, configs]).unwrap();
+        assert!(unplaced_segments(&g, &[(vec![(0, true)], false)], &evidence, &pt, &with_configs).is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn collect_fixture(label: &str, graph: &Graph, ends: &[Oriented], pt: &Words,
