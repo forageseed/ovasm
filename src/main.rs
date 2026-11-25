@@ -1369,6 +1369,7 @@ fn run(mut args: RunArgs) -> Result<()> {
     let json_out = args.json;
     let report = pipeline::run(&pipeline::RunConfig {
         reads: args.reads,
+        high_error: false,
         organelle: args.organelle,
         out: args.out.clone(),
         read_type: args.read_type,
@@ -1458,6 +1459,14 @@ struct CorrectArgs {
     /// Auto solid threshold is at least this fraction of the solid k-mers' peak count.
     #[arg(long, default_value_t = 0.3)]
     peak_fraction: f64,
+    /// Judge each read against a solid threshold from its own k-mer depth (self-correction of
+    /// high-error reads such as PacBio CLR, whose low-depth stretches miss the global threshold).
+    #[arg(long)]
+    local_depth: bool,
+    /// Internal: the reads are high-error long reads (`ovasm run ont` on PacBio CLR); turns on
+    /// the high-error parts of correction (`CorrectParams::high_error`).
+    #[arg(long, hide = true)]
+    high_error: bool,
     /// Accurate short reads (Illumina) whose k-mers define the solid set (hybrid correction);
     /// repeat for several files, e.g. both mates.
     #[arg(long = "short-reads")]
@@ -1526,6 +1535,8 @@ fn correct(args: CorrectArgs) -> Result<()> {
             keep_ends: args.keep_ends,
             relative: args.relative,
             peak_fraction: args.peak_fraction,
+            local_depth: args.local_depth,
+            high_error: args.high_error,
         },
         chemistry,
         &args.out,
@@ -1600,6 +1611,10 @@ struct AssembleArgs {
     /// unzipping are not implemented.
     #[arg(long, conflicts_with_all = ["multichrom_graph", "auto_k_depth"])]
     rust_hpc: bool,
+    /// Internal: the reads are high-error long reads (`ovasm run ont` on PacBio CLR); see
+    /// `AssembleParams::high_error`.
+    #[arg(long, hide = true)]
+    high_error: bool,
     #[arg(long)]
     threads: Option<usize>,
     /// Output assembly graph (GFA, exact nM overlaps).
@@ -1651,6 +1666,7 @@ fn assemble_with_mtpt(args: AssembleArgs, mtpt: Option<&graph_end_addback::MtptR
             nuclear_share: args.nuclear_share, depth_reference: args.depth_reference.map(|p| &*Box::leak(p.into_boxed_path())),
             auto_k_depth: args.auto_k_depth.unwrap_or(assemble::AUTO_K_NODE_DEPTH),
             context: args.read_context.as_deref(),
+            high_error: args.high_error,
         },
         &args.out,
         &args.out_json,
@@ -2776,6 +2792,13 @@ struct RecruitArgs {
     /// A k-mer must occur in at least this many recruited reads to join the bait set.
     #[arg(long, default_value_t = 3)]
     extend_min_count: u32,
+    /// Minimum fraction of the seed-read depth peak required for a k-mer to join `--seed-reads`.
+    #[arg(long)]
+    extend_peak_fraction: Option<f64>,
+    /// Internal: the reads are high-error long reads (`ovasm run ont` on PacBio CLR); solid
+    /// k-mers of the bait are counted as `bait::SolidCounting::HighError` (`BaitSet::high_error`).
+    #[arg(long, hide = true)]
+    high_error: bool,
     /// Internal automatic HiFi pipeline policy; never override an explicit support floor.
     #[arg(long, hide = true, conflicts_with = "extend_min_count")]
     auto_shallow_edge_support: bool,
@@ -3017,6 +3040,7 @@ fn recruit_with_gate(
         bail!("--max-read-depth and --max-bases must be positive");
     }
     let mut bait = bait::BaitSet::new(k);
+    bait.high_error = args.high_error;
     if args.seeds.is_empty() && args.seed_reads.is_empty() {
         bail!("give --seed NAME=PATH or --seed-reads NAME=PATH");
     }
@@ -3033,7 +3057,13 @@ fn recruit_with_gate(
             .split_once('=')
             .with_context(|| format!("--seed-reads must be NAME=PATH, got {spec:?}"))?;
         let t = bait.target(name)?;
-        let n = bait.add_seed_reads(t, &PathBuf::from(path), args.extend_min_count)?;
+        let peak_fraction = args.extend_peak_fraction.unwrap_or(bait::SEED_PEAK_FRACTION);
+        let n = bait.add_seed_reads_with_peak_fraction(
+            t,
+            &PathBuf::from(path),
+            args.extend_min_count,
+            peak_fraction,
+        )?;
         eprintln!("[ovasm] seed {name}: {n} solid k-mers from reads {path}");
     }
     eprintln!(
