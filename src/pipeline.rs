@@ -855,8 +855,10 @@ impl Attempts for GraphAttempts<'_> {
         if self.high_error {
             asm = asm.arg("--high-error");
         }
-        let mtpt = self.finished_plastid_words.map(|words| crate::graph_end_addback::MtptReadSupport::new(words, self.reads));
-        asm.run_with_mtpt(mtpt.as_ref())?;
+        // The MTPT cleaning guard (`assemble graph --mtpt-plastid`) stays a diagnostic: in runs it
+        // kept 12 tip/bubble proposals on Alnus glutinosa, the graph broke from 9 to 16 segments
+        // and one circle was lost against freeze-1124-v3. Graph-end add-back recovers MTPTs instead.
+        asm.run()?;
         let assembly = read_json(&d.join("assembly.json"))?;
         // reads found by depth: the stages go on with the target's components only
         let (graph, total_length, unitigs) = match self.filter {
@@ -5170,11 +5172,15 @@ fn assemble_organelle(
     if let ("assembled", Some(pt)) = (status, finished_plastid) {
         let g = parse_gfa(&graph)?;
         let walks = addback_walks(dir, &g)?;
-        let unplaced = crate::graph_end_addback::unplaced_segments(&g, &walks, &evidence, &pt.words);
+        let represented: crate::graph_end_addback::Words = parse_fasta_records(&fasta)?.iter()
+            .flat_map(|(_, seq)| crate::kmer::CanonicalKmers::new(seq, crate::graph_end_addback::K).map(|(_, k)| k))
+            .collect();
+        let unplaced = crate::graph_end_addback::unplaced_segments(&g, &walks, &evidence, &pt.words, &represented);
         if !unplaced.is_empty() {
             // These are real graph segments, not inferred configurations or extra chromosomes.
-            // Do not change representative names, coverage or chromosome accounting.
-            let mut writer = BufWriter::new(fs::OpenOptions::new().append(true).open(&fasta)?);
+            // They go to a file of their own beside the representatives, never into molecules.fasta.
+            let unplaced_fasta = dir.join("molecules.unplaced.fasta");
+            let mut writer = BufWriter::new(fs::File::create(&unplaced_fasta)?);
             let mut fragments = Vec::new();
             for i in unplaced {
                 let name = format!("unplaced.{}", g.names[i]);
@@ -5185,7 +5191,7 @@ fn assemble_organelle(
                 fragments.push(json!({"name": name, "segment": g.names[i], "length": seq.len()}));
             }
             writer.flush()?;
-            log(&format!("exported {} read-linked unplaced graph segment(s)", fragments.len()));
+            log(&format!("exported {} read-linked unplaced graph segment(s) -> {}", fragments.len(), unplaced_fasta.display()));
             let mut graph_report = read_json(&dir.join("linearization.json"))?;
             graph_report["unplaced_graph_segments"] = json!(fragments);
             write_json(&dir.join("linearization.json"), &graph_report)?;

@@ -31,7 +31,12 @@ const PATH_BP: usize = MIN_EXTENSION_BP;
 const WHOLE_READ_OVERHEAD: f64 = 2.0;
 const MIN_RETAINED_MT_SHARE: f64 = 0.99;
 const MTPT_MARKERS: usize = 3;
-const MTPT_MARKER_SPACING: usize = 10;
+// One substitution changes the K words that overlap it; markers at least K apart
+// therefore come from different differing sites.
+const MTPT_MARKER_SPACING: usize = K;
+// A segment whose words are mostly in the representatives already (a minor
+// configuration's junction) is not missing sequence.
+const UNPLACED_MAX_REPRESENTED: f64 = 0.9;
 const MTPT_MARKER_SPAN: usize = 200;
 const MTPT_SHARED_PERCENT: usize = 80;
 const MTPT_ANCHOR_STEP: usize = 500;
@@ -141,8 +146,9 @@ struct Tips {
     calibration_words: Words,
 }
 
-// The tip is assembled, so these variants have read support. Adjacent
-// k-mers arising from a single substitution are not independent markers.
+// The tip is assembled, so these variants have read support. Markers are taken
+// at least K apart, so each comes from a different differing site: three sites
+// spread over >= MTPT_MARKER_SPAN bp, never one or two.
 pub(crate) fn diagnostic_markers(seq: &[u8], plastid: &Words) -> bool {
     let mut words = Words::default();
     let mut first = 0;
@@ -675,6 +681,7 @@ pub(crate) fn lost_junctions(
 /// read records. A graph edge alone is not enough to export an extra sequence.
 pub(crate) fn unplaced_segments(
     graph: &Graph, walks: &[(Vec<Oriented>, bool)], evidence: &serde_json::Value, plastid: &Words,
+    represented: &Words,
 ) -> Vec<usize> {
     let used: FxHashSet<_> = walks.iter().flat_map(|(walk, _)| walk.iter().map(|o| o.0)).collect();
     let supported: FxHashSet<_> = evidence["thread_evidence"]["links"].as_array().into_iter().flatten()
@@ -691,7 +698,13 @@ pub(crate) fn unplaced_segments(
         (accepted(a, b) || accepted(flip(b), flip(a))).then_some(extra)
     }).collect();
     graph.seqs.iter().enumerate().filter_map(|(i, seq)| {
-        (seq.len() >= MIN_UNPLACED_SEGMENT_BP && connected.contains(&i)
+        let (mut total, mut known) = (0usize, 0usize);
+        for (_, key) in CanonicalKmers::new(seq, K) {
+            total += 1;
+            known += usize::from(represented.contains(&key));
+        }
+        let new_sequence = (known as f64) < UNPLACED_MAX_REPRESENTED * total.max(1) as f64;
+        (seq.len() >= MIN_UNPLACED_SEGMENT_BP && connected.contains(&i) && new_sequence
             && (!mostly_plastid(seq, plastid) || diagnostic_markers(seq, plastid))).then_some(i)
     }).collect()
 }
@@ -762,6 +775,24 @@ mod tests {
     }
 
     #[test]
+    fn markers_count_differing_sites_not_words() {
+        let donor = dna(ANCHOR_BP, 445);
+        let pt = plastid_words(&[record(donor.clone())]);
+        let with = |sites: &[usize]| {
+            let mut mt = donor.clone();
+            for &i in sites { mt[i] = if mt[i] == b'A' { b'C' } else { b'A' }; }
+            diagnostic_markers(&mt, &pt)
+        };
+        assert!(!with(&[300]));
+        // two sites far apart give two markers, not three
+        assert!(!with(&[100, 330]));
+        assert!(!with(&[100, 600]));
+        assert!(with(&[100, 330, 600]));
+        // three sites within MTPT_MARKER_SPAN are one local cluster
+        assert!(!with(&[100, 150, 250]));
+    }
+
+    #[test]
     fn one_variant_cluster_is_not_three_markers() {
         let donor = dna(ANCHOR_BP, 445);
         let mut mt = donor.clone();
@@ -817,8 +848,12 @@ mod tests {
             {"from": "u0+", "to": "u3+", "records": 3},
             {"from": "u0+", "to": "u4+", "records": 3}
         ]}});
-        assert_eq!(unplaced_segments(&g, &[(vec![(0, true)], false)], &evidence, &pt), [1]);
-        assert!(unplaced_segments(&g, &[(vec![(0, true), (1, true)], false)], &evidence, &pt).is_empty());
+        let none = Words::default();
+        assert_eq!(unplaced_segments(&g, &[(vec![(0, true)], false)], &evidence, &pt, &none), [1]);
+        assert!(unplaced_segments(&g, &[(vec![(0, true), (1, true)], false)], &evidence, &pt, &none).is_empty());
+        // a junction whose sequence the representatives already hold is not exported
+        let held = plastid_words(&[record(g.seqs[1].clone())]);
+        assert!(unplaced_segments(&g, &[(vec![(0, true)], false)], &evidence, &pt, &held).is_empty());
     }
 
     fn collect_fixture(label: &str, graph: &Graph, ends: &[Oriented], pt: &Words,
