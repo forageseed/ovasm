@@ -3017,6 +3017,13 @@ fn rescue_autonomous_closed_circles(
                 if r.seq.len() < 1_000 {
                     return None;
                 }
+                let prof = vet.gate.profile_detailed_at(&r.seq, eval_min_d)?;
+                let maybe_cand = prof.organelle_like && (lo_d..=hi_d).contains(&prof.median);
+                let maybe_pool = (pool_lo..=3.0 * d_mt).contains(&prof.median)
+                    && (prof.organelle_like || prof.median >= 0.55 * d_mt);
+                if !maybe_cand && !maybe_pool {
+                    return None;
+                }
                 if crate::protein_seed::has_nuclear_rdna_signature(&r.seq) {
                     return None;
                 }
@@ -3043,16 +3050,9 @@ fn rescue_autonomous_closed_circles(
                 if comp_frac < 0.80 {
                     return None;
                 }
-                let prof = vet.gate.profile_detailed_at(&r.seq, eval_min_d)?;
-                if known_frac < 0.15
-                    && comp_frac >= 0.82
-                    && prof.organelle_like
-                    && (lo_d..=hi_d).contains(&prof.median)
-                {
+                if known_frac < 0.15 && comp_frac >= 0.82 && maybe_cand {
                     Some((1u8, r))
-                } else if (pool_lo..=3.0 * d_mt).contains(&prof.median)
-                    && (prof.organelle_like || prof.median >= 0.55 * d_mt)
-                {
+                } else if maybe_pool {
                     Some((2u8, r))
                 } else {
                     None
@@ -4441,6 +4441,7 @@ fn assemble_organelle(
         ReadType::Sr => sr_ladder_with_evidence_floor(&mut attempts, sr_min_graph_bases, organelle == "plastid")?,
     };
     stage_profiles.push(k_ladder_guard.finish());
+    crate::metrics::trim_allocator();
     let primary_k_profiles = attempt_profiles.borrow().clone();
     // reads the open ends of the mitochondrion's graph left among the NUMT candidates
     // (`tip_rescue`): assembled again with them, kept when that closes open ends
@@ -4532,6 +4533,7 @@ fn assemble_organelle(
                 fs::remove_dir_all(&sub)?;
             }
             stage_profiles.push(tip_guard.finish());
+            crate::metrics::trim_allocator();
         }
     }
     if let (false, "mitochondrion", true, Some(plastid), Some((_, bases))) =
@@ -4547,6 +4549,7 @@ fn assemble_organelle(
             graph_end_retry_accepted = true;
         }
         stage_profiles.push(addback_guard.finish());
+        crate::metrics::trim_allocator();
     }
     let is_mt_hifi_landplant = cfg.read_type == ReadType::Hifi
         && organelle == "mitochondrion"
@@ -4718,6 +4721,7 @@ fn assemble_organelle(
             }
         }
         stage_profiles.push(auto_guard.finish());
+        crate::metrics::trim_allocator();
         }
         let prune_guard = StageGuard::start("prune_contaminant_mt_components");
         let _ = prune_contaminant_mt_components(
@@ -5284,6 +5288,7 @@ fn assemble_organelle(
         }
     }
     log(&message);
+    crate::metrics::trim_allocator();
     Ok(report)
 }
 
@@ -5532,6 +5537,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
             let rec_guard = StageGuard::start("recruit");
             let r = recruit_all(cfg, organelles, &mut files, &mut shared_gate, &mut plastid_bait)?;
             recruit_profile = Some(rec_guard.finish());
+            crate::metrics::trim_allocator();
             r
         }
     };

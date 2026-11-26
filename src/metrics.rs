@@ -52,6 +52,19 @@ pub fn vm_hwm_mb() -> Option<f64> {
     }
 }
 
+/// Ask glibc on Linux to return free heap arenas to the OS between heavy stages.
+pub fn trim_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
 /// Total user + system CPU seconds consumed by the current process.
 pub fn cpu_seconds() -> Option<f64> {
     #[cfg(target_os = "linux")]

@@ -20,11 +20,12 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 
 use crate::evidence::revcomp;
-use crate::recruit::for_each_rec;
+use crate::recruit::read_batches;
 
 const TILE: usize = 500;
 const STEP: usize = 250;
@@ -72,6 +73,73 @@ fn name_hash(name: &[u8]) -> u64 {
     name.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
 }
 
+#[inline]
+fn base_code(b: u8) -> Option<u64> {
+    match b {
+        b'A' => Some(0),
+        b'C' => Some(1),
+        b'G' => Some(2),
+        b'T' => Some(3),
+        _ => None,
+    }
+}
+
+fn pack_k(w: &[u8]) -> Option<u64> {
+    let mut v = 0u64;
+    for &b in w {
+        v = (v << 2) | base_code(b)?;
+    }
+    Some(v)
+}
+
+fn scan_strand_tiles(
+    seq: &[u8],
+    h: u64,
+    bound_u64: &FxHashMap<u64, (usize, usize)>,
+    bound_other: &FxHashMap<Vec<u8>, (usize, usize)>,
+    is_start: &[rustc_hash::FxHashSet<usize>],
+    out: &mut Vec<(usize, usize, u64, Vec<u8>)>,
+) {
+    if seq.len() < K {
+        return;
+    }
+    const MASK: u64 = (1u64 << (2 * K)) - 1;
+    let mut hits: FxHashMap<(usize, usize), Vec<usize>> = FxHashMap::default();
+    let mut word = 0u64;
+    let mut valid = 0usize;
+    let check_other = !bound_other.is_empty();
+    for (idx, &b) in seq.iter().enumerate() {
+        if let Some(code) = base_code(b) {
+            word = ((word << 2) | code) & MASK;
+            valid += 1;
+            if valid >= K {
+                let j = idx + 1 - K;
+                if let Some(&loc) = bound_u64.get(&word) {
+                    hits.entry(loc).or_default().push(j);
+                }
+            }
+        } else {
+            valid = 0;
+        }
+        if check_other && valid < K && idx + 1 >= K {
+            let j = idx + 1 - K;
+            if let Some(&loc) = bound_other.get(&seq[j..j + K]) {
+                hits.entry(loc).or_default().push(j);
+            }
+        }
+    }
+    for (&(mi, a), ja) in &hits {
+        if ja.len() != 1 || !is_start[mi].contains(&a) {
+            continue;
+        }
+        let Some(jb) = hits.get(&(mi, a + TILE - K)) else { continue };
+        if jb.len() != 1 || jb[0] <= ja[0] {
+            continue;
+        }
+        out.push((mi, a, h, seq[ja[0]..jb[0] + K].to_vec()));
+    }
+}
+
 fn judge(mols: &[Mol], reads: &[PathBuf]) -> Result<(usize, usize, Vec<Todo>)> {
     let mut exts = Vec::new();
     let mut starts: Vec<Vec<usize>> = Vec::new();
@@ -107,13 +175,18 @@ fn judge(mols: &[Mol], reads: &[PathBuf]) -> Result<(usize, usize, Vec<Todo>)> {
         *count.entry(w).or_default() += 1;
     }
     // boundary word -> (molecule, position in the molecule's extended sequence)
-    let mut bound: FxHashMap<Vec<u8>, (usize, usize)> = FxHashMap::default();
+    let mut bound_u64: FxHashMap<u64, (usize, usize)> = FxHashMap::default();
+    let mut bound_other: FxHashMap<Vec<u8>, (usize, usize)> = FxHashMap::default();
     for (mi, ext) in exts.iter().enumerate() {
         for &a in &starts[mi] {
             for p in [a, a + TILE - K] {
                 let w = &ext[p..p + K];
                 if count.get(w).copied() == Some(1) {
-                    bound.insert(w.to_vec(), (mi, p));
+                    if let Some(code) = pack_k(w) {
+                        bound_u64.insert(code, (mi, p));
+                    } else {
+                        bound_other.insert(w.to_vec(), (mi, p));
+                    }
                 }
             }
         }
@@ -123,38 +196,33 @@ fn judge(mols: &[Mol], reads: &[PathBuf]) -> Result<(usize, usize, Vec<Todo>)> {
     // kept (a sample of the reads that does not depend on their order in the files)
     type Sample = Vec<(u64, Vec<u8>)>;
     let mut seen: Vec<FxHashMap<usize, Sample>> = vec![FxHashMap::default(); mols.len()];
-    for path in reads {
-        for_each_rec(path, |r| {
-            let name = r.id.split(|&b| b == b' ' || b == b'\t').next().unwrap_or(&r.id[..]);
-            let h = name_hash(name);
-            let fw = r.seq.to_ascii_uppercase();
-            let rc = revcomp(&fw);
-            for read in [fw, rc] {
-                // (molecule, boundary position) -> read positions
-                let mut hits: FxHashMap<(usize, usize), Vec<usize>> = FxHashMap::default();
-                for (j, w) in read.windows(K).enumerate() {
-                    if let Some(&b) = bound.get(w) {
-                        hits.entry(b).or_default().push(j);
-                    }
-                }
-                for (&(mi, a), ja) in &hits {
-                    if ja.len() != 1 || !is_start[mi].contains(&a) {
-                        continue;
-                    }
-                    let Some(jb) = hits.get(&(mi, a + TILE - K)) else { continue };
-                    if jb.len() != 1 || jb[0] <= ja[0] {
-                        continue;
-                    }
-                    let tile = seen[mi].entry(a).or_default();
-                    tile.push((h, read[ja[0]..jb[0] + K].to_vec()));
-                    if tile.len() >= 2 * MAX_READS_PER_TILE as usize {
-                        tile.sort_unstable();
-                        tile.truncate(MAX_READS_PER_TILE as usize);
-                    }
+    let (rx, reader) = read_batches(reads);
+    for batch in rx {
+        let hits: Vec<Vec<(usize, usize, u64, Vec<u8>)>> = batch
+            .par_iter()
+            .map(|r| {
+                let name = r.id.split(|&b| b == b' ' || b == b'\t').next().unwrap_or(&r.id[..]);
+                let h = name_hash(name);
+                let fw = r.seq.to_ascii_uppercase();
+                let rc = revcomp(&fw);
+                let mut found = Vec::new();
+                scan_strand_tiles(&fw, h, &bound_u64, &bound_other, &is_start, &mut found);
+                scan_strand_tiles(&rc, h, &bound_u64, &bound_other, &is_start, &mut found);
+                found
+            })
+            .collect();
+        for per_read in hits {
+            for (mi, a, h, tile_seq) in per_read {
+                let tile = seen[mi].entry(a).or_default();
+                tile.push((h, tile_seq));
+                if tile.len() >= 2 * MAX_READS_PER_TILE as usize {
+                    tile.sort_unstable();
+                    tile.truncate(MAX_READS_PER_TILE as usize);
                 }
             }
-        })?;
+        }
     }
+    reader.join().expect("tile_polish reader panicked")?;
     let tiles: usize = starts.iter().map(Vec::len).sum();
     let mut read = 0;
     let mut out = Vec::new();
