@@ -27,6 +27,7 @@ mod linearize;
 mod low_copy;
 mod longread;
 mod master;
+mod metrics;
 mod methylation;
 mod pan;
 mod pan_external;
@@ -1273,7 +1274,7 @@ fn run(mut args: RunArgs) -> Result<()> {
                 && args.read_source_exclusions.is_none()
                 && args.max_read_methylation.is_none()
                 && !args.reads.iter().any(|r| methylation::is_bam_path(r));
-            let (prebuilt_cache, prebuilt_sketch) = if can_share_cache {
+            let (prebuilt_cache, prebuilt_sketch, cache_stage) = if can_share_cache {
                 std::fs::create_dir_all(&args.out)?;
                 let cache_dir = match &args.recruit_cache {
                     Some(dir) => Some(dir.clone()),
@@ -1284,13 +1285,13 @@ fn run(mut args: RunArgs) -> Result<()> {
                     )?,
                 };
                 if let Some(dir) = cache_dir {
-                    let (r, s) = replay::Replay::build_with_gate_sketch(&dir, &args.reads)?;
-                    (Some(r), Some(s))
+                    let (r, s, st) = replay::Replay::build_with_gate_sketch(&dir, &args.reads)?;
+                    (Some(r), Some(s), Some(st))
                 } else {
-                    (None, None)
+                    (None, None, None)
                 }
             } else {
-                (None, None)
+                (None, None, None)
             };
             let (report, built_gate) = protein_seed::run_with_gate_and_replay(
                 &args.reads,
@@ -1305,6 +1306,7 @@ fn run(mut args: RunArgs) -> Result<()> {
                 },
                 prebuilt_cache.as_ref(),
                 prebuilt_sketch,
+                cache_stage,
             )?;
             if let Some(built_replay) = prebuilt_cache {
                 shared_replay = Some(std::sync::Arc::new(std::sync::Mutex::new(Some(built_replay))));

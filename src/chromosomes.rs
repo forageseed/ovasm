@@ -230,6 +230,10 @@ pub struct ChromosomeReport {
     /// The rule `withhold_subcircles` applied (`SUBCIRCLE_RULE`), when a run asked for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subcircle_rule: Option<&'static str>,
+    pub elapsed_seconds: f64,
+    pub cpu_seconds: Option<f64>,
+    pub stage_peak_rss_mb: Option<f64>,
+    pub peak_rss_mb: Option<f64>,
 }
 
 struct Molecule {
@@ -331,6 +335,7 @@ pub fn call(
     depths: Option<&BTreeMap<String, f64>>,
     seeds: Option<&FxHashSet<u64>>,
 ) -> Result<ChromosomeReport> {
+    let stage_guard = crate::metrics::StageGuard::start("chromosomes");
     crate::repeat_depth::validate_report_graph(gfa, evidence)?;
     let text = fs::read_to_string(gfa).with_context(|| format!("cannot read {}", gfa.display()))?;
     let mut length = BTreeMap::new();
@@ -442,6 +447,10 @@ pub fn call(
         withheld: Vec::new(),
         withhold_rule: None,
         subcircle_rule: None,
+        elapsed_seconds: 0.0,
+        cpu_seconds: None,
+        stage_peak_rss_mb: None,
+        peak_rss_mb: None,
     };
     let (mut lo, mut hi, mut counted_circular_lo) = (0usize, 0usize, 0usize);
     let mut main_seen = false;
@@ -668,6 +677,11 @@ pub fn call(
         report.range = (lo, hi);
         report.count = (lo == hi).then_some(lo);
     }
+    let stage = stage_guard.finish();
+    report.elapsed_seconds = stage.elapsed_seconds;
+    report.cpu_seconds = stage.cpu_seconds;
+    report.stage_peak_rss_mb = stage.stage_peak_rss_mb;
+    report.peak_rss_mb = stage.peak_rss_mb;
     Ok(report)
 }
 

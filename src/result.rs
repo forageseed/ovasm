@@ -87,6 +87,82 @@ fn organelle(out: &Path, dir: &Path, name: &str, summary: Option<&Value>, error:
     })
 }
 
+fn read_optional_json(path: &Path) -> Option<Value> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn summarize_protein_seeds(out: &Path) -> Option<Value> {
+    let v = read_optional_json(&out.join("protein-seeds/protein_seeds.json"))?;
+    Some(json!({
+        "elapsed_seconds": v["elapsed_seconds"],
+        "cpu_seconds": v["cpu_seconds"],
+        "stage_peak_rss_mb": v["stage_peak_rss_mb"],
+        "peak_rss_mb": v["peak_rss_mb"],
+        "stages": v["stages"],
+    }))
+}
+
+fn summarize_recruit(out: &Path) -> Option<Value> {
+    let v = read_optional_json(&out.join("recruit/recruit.json"))?;
+    Some(json!({
+        "elapsed_seconds": v["elapsed_seconds"],
+        "cpu_seconds": v["cpu_seconds"],
+        "stage_peak_rss_mb": v["stage_peak_rss_mb"],
+        "peak_rss_mb": v["peak_rss_mb"],
+        "input_replay": v["input_replay"],
+        "stages": v["stages"],
+    }))
+}
+
+fn summarize_organelle_profile(v: &Value) -> Value {
+    json!({
+        "elapsed_seconds": v["elapsed_seconds"],
+        "cpu_seconds": v["cpu_seconds"],
+        "stage_peak_rss_mb": v["stage_peak_rss_mb"],
+        "peak_rss_mb": v["peak_rss_mb"],
+        "k_tried": v["k_tried"],
+        "stages": v["stage_profiles"],
+        "attempt_profiles": v["attempt_profiles"],
+    })
+}
+
+fn build_profile(out: &Path, report: &Result<Value>, total_seconds: f64, total_cpu_seconds: Option<f64>, peak_memory_mb: f64) -> Value {
+    let mut profile = serde_json::Map::new();
+    profile.insert("total_seconds".into(), json!((total_seconds * 1000.0).round() / 1000.0));
+    profile.insert("total_cpu_seconds".into(), json!(total_cpu_seconds));
+    profile.insert("peak_memory_mb".into(), json!(peak_memory_mb.round()));
+    if let Some(ps) = summarize_protein_seeds(out) {
+        if let Some(shared) = ps["stages"].as_array().and_then(|arr| {
+            arr.iter().find(|s| s["stage"] == "shared_cache_and_sketch").cloned()
+        }) {
+            profile.insert("shared_cache_and_sketch".into(), shared);
+        }
+        profile.insert("protein_seeds".into(), ps);
+    }
+    if let Some(rec) = summarize_recruit(out) {
+        profile.insert("recruit".into(), rec);
+    }
+    match report {
+        Ok(v) if v["organelles"].is_object() => {
+            if let Some(map) = v["organelles"].as_object() {
+                for (name, s) in map {
+                    profile.insert(name.clone(), summarize_organelle_profile(s));
+                }
+            }
+            if !v["cross_organelle_profile"].is_null() {
+                profile.insert("cross_organelle".into(), v["cross_organelle_profile"].clone());
+            }
+        }
+        Ok(v) => {
+            let name = v["organelle"].as_str().unwrap_or("organelle");
+            profile.insert(name.to_string(), summarize_organelle_profile(v));
+        }
+        Err(_) => {}
+    }
+    Value::Object(profile)
+}
+
 /// Write `<out>/result.json` from the pipeline's outcome; returns what was written.
 pub fn write(out: &Path, report: &Result<Value>, seconds: f64) -> Result<Value> {
     fs::create_dir_all(out)?;
@@ -123,6 +199,7 @@ pub fn write(out: &Path, report: &Result<Value>, seconds: f64) -> Result<Value> 
             .max_by_key(|s| rank(s))
             .unwrap_or("failed")
     };
+    let profile = build_profile(out, report, seconds, crate::metrics::cpu_seconds(), peak);
     let result = json!({
         "schema": "ovasm.result.v1",
         "version": env!("CARGO_PKG_VERSION"),
@@ -132,6 +209,7 @@ pub fn write(out: &Path, report: &Result<Value>, seconds: f64) -> Result<Value> 
         "organelles": organelles,
         "seconds": (seconds * 10.0).round() / 10.0,
         "peak_memory_mb": peak.round(),
+        "profile": profile,
     });
     fs::write(out.join("result.json"), serde_json::to_string_pretty(&result)? + "\n")?;
     Ok(result)

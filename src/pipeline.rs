@@ -31,6 +31,7 @@ use serde_json::{json, Map, Value};
 use crate::assemble::K_LADDER;
 use crate::components::{self, ComponentParams, ComponentsReport};
 use crate::evidence::{flip, parse_gfa, Oriented};
+use crate::metrics::{StageGuard, StageRecord};
 use crate::panel::Panel;
 use crate::recruit::peak_rss_mb;
 use crate::replicate::{self, Reproduced};
@@ -667,6 +668,17 @@ impl ComponentFilter {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+struct AttemptProfile {
+    k: usize,
+    elapsed_seconds: f64,
+    assemble_seconds: f64,
+    filter_seconds: f64,
+    evidence_seconds: f64,
+    linearize_seconds: f64,
+    stage_peak_rss_mb: Option<f64>,
+}
+
 struct GraphAttempts<'a> {
     reads: &'a [PathBuf],
     read_context: Option<&'a Path>,
@@ -687,6 +699,7 @@ struct GraphAttempts<'a> {
     /// The finished plastid's 21-mers (`FinishedPlastid::words`): the component filter's
     /// plastid-copy rule needs most of a component to be plastid (`components::run_with_other`).
     plastid_words: Option<&'a crate::graph_end_addback::Words>,
+    profiles: &'a std::cell::RefCell<Vec<AttemptProfile>>,
 }
 
 /// The plant mitochondrion output rule (`master` module, `linearize::promote_master_circle`):
@@ -818,6 +831,7 @@ pub(crate) fn evidence_argv(gfa: &Path, reads: &[PathBuf], out: &Path, read_type
 
 impl Attempts for GraphAttempts<'_> {
     fn attempt(&mut self, k: Option<usize>) -> Result<Outcome> {
+        let attempt_guard = StageGuard::start("k_attempt");
         let d = self.dir;
         let (graph, fasta) = (d.join("assembly.gfa"), d.join("molecules.fasta"));
         let (filtered, components_json) =
@@ -829,6 +843,7 @@ impl Attempts for GraphAttempts<'_> {
             Some(k) => format!("assembling the read graph at k={k}"),
             None => "assembling the read graph".into(),
         });
+        let t_asm = Instant::now();
         let mut asm = Argv::new("assemble graph")
             .opt("--out", &graph)
             .opt("--out-json", d.join("assembly.json"))
@@ -855,8 +870,10 @@ impl Attempts for GraphAttempts<'_> {
             asm = asm.arg("--high-error");
         }
         asm.run()?;
+        let assemble_seconds = t_asm.elapsed().as_secs_f64();
         let assembly = read_json(&d.join("assembly.json"))?;
         // reads found by depth: the stages go on with the target's components only
+        let t_flt = Instant::now();
         let (graph, total_length, unitigs) = match self.filter {
             Some(f) => {
                 let kept = f.keep_target(&graph, &filtered, &components_json, self.plastid_words)?;
@@ -868,11 +885,22 @@ impl Attempts for GraphAttempts<'_> {
                 assembly["unitigs"].as_u64().unwrap_or(0) as usize,
             ),
         };
+        let filter_seconds = t_flt.elapsed().as_secs_f64();
         let open_ends = crate::assemble::open_ends(&graph);
         if total_length == 0 {
             // nothing over the node threshold at this k: no molecule, and the ladder goes on
             // (`solve linearize` refuses an empty graph)
             let k = assembly["k"].as_u64().context("assembly.json has no k")? as usize;
+            let rec = attempt_guard.finish();
+            self.profiles.borrow_mut().push(AttemptProfile {
+                k,
+                elapsed_seconds: rec.elapsed_seconds,
+                assemble_seconds,
+                filter_seconds,
+                evidence_seconds: 0.0,
+                linearize_seconds: 0.0,
+                stage_peak_rss_mb: rec.stage_peak_rss_mb,
+            });
             log(&format!("k={k} gave an empty graph"));
             return Ok(Outcome {
                 k,
@@ -886,8 +914,11 @@ impl Attempts for GraphAttempts<'_> {
             });
         }
         log("evaluating read support and repeat pairings");
+        let t_ev = Instant::now();
         evidence_argv(&graph, self.reads, &d.join("evidence.json"), self.read_type).run()?;
+        let evidence_seconds = t_ev.elapsed().as_secs_f64();
         log("generating representative sequences and retaining configuration uncertainty");
+        let t_lin = Instant::now();
         let mut linearize = Argv::new("solve linearize")
             .opt("--gfa", &graph)
             .opt("--evidence", d.join("evidence.json"))
@@ -901,10 +932,22 @@ impl Attempts for GraphAttempts<'_> {
             linearize = linearize.arg("--rescued-repeat-copies");
         }
         linearize.run()?;
+        let linearize_seconds = t_lin.elapsed().as_secs_f64();
         let linearization = read_json(&d.join("linearization.json"))?;
         let molecules = molecules_of(&linearization);
+        let k_val = assembly["k"].as_u64().context("assembly.json has no k")? as usize;
+        let rec = attempt_guard.finish();
+        self.profiles.borrow_mut().push(AttemptProfile {
+            k: k_val,
+            elapsed_seconds: rec.elapsed_seconds,
+            assemble_seconds,
+            filter_seconds,
+            evidence_seconds,
+            linearize_seconds,
+            stage_peak_rss_mb: rec.stage_peak_rss_mb,
+        });
         let o = Outcome {
-            k: assembly["k"].as_u64().context("assembly.json has no k")? as usize,
+            k: k_val,
             molecules: molecules.len(),
             molecule_bases: molecules.iter().filter_map(|m| m["length"].as_u64()).sum(),
             circular_bases: molecules
@@ -2824,6 +2867,7 @@ fn try_local_k_stepdown_close(
     for &k_try in &[1001usize, 701, 501, 351, 201] {
         let k_dir = work_dir.join(format!("k{k_try}"));
         fs::create_dir_all(&k_dir)?;
+        let ga_profiles = std::cell::RefCell::new(Vec::new());
         let mut ga = GraphAttempts {
             high_error,
             reads: comp_reads,
@@ -2837,6 +2881,7 @@ fn try_local_k_stepdown_close(
             master_circle: false,
             rescued_repeat_copies: false,
             plastid_words: None,
+            profiles: &ga_profiles,
         };
         let Ok(o) = ga.attempt(Some(k_try)) else {
             continue;
@@ -3045,6 +3090,7 @@ fn rescue_autonomous_closed_circles(
     let asm_dir = sub_dir.join("asm");
     fs::create_dir_all(&asm_dir)?;
     let cand_slice = std::slice::from_ref(&cand_fq);
+    let sub_profiles = std::cell::RefCell::new(Vec::new());
     let mut sub_attempts = GraphAttempts {
         high_error: cfg.high_error,
         reads: cand_slice,
@@ -3058,6 +3104,7 @@ fn rescue_autonomous_closed_circles(
         master_circle: false,
         rescued_repeat_copies: false,
         plastid_words: None,
+        profiles: &sub_profiles,
     };
     let sub_ladder = k_ladder(&mut sub_attempts, true, None)?;
     let mol_path = asm_dir.join("molecules.fasta");
@@ -4210,6 +4257,18 @@ fn finalize_graph_end_addback(dir: &Path, status: &str) -> Result<()> {
     write_json(&audit_path, &audit)
 }
 
+fn protein_seeds_profile(out: &Path) -> Option<Value> {
+    let text = fs::read_to_string(out.join("protein-seeds/protein_seeds.json")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    Some(json!({
+        "elapsed_seconds": v["elapsed_seconds"],
+        "cpu_seconds": v["cpu_seconds"],
+        "stage_peak_rss_mb": v["stage_peak_rss_mb"],
+        "peak_rss_mb": v["peak_rss_mb"],
+        "stages": v["stages"],
+    }))
+}
+
 fn add_back_at_graph_ends(
     cfg: &RunConfig,
     attempts: &GraphAttempts<'_>,
@@ -4330,6 +4389,9 @@ fn assemble_organelle(
     finished_plastid: Option<&FinishedPlastid<'_>>,
 ) -> Result<Value> {
     let t0 = Instant::now();
+    let overall_guard = StageGuard::start(format!("assemble_{organelle}"));
+    let mut stage_profiles: Vec<StageRecord> = Vec::new();
+    let attempt_profiles = std::cell::RefCell::new(Vec::new());
     fs::create_dir_all(dir)?;
     let filter = if recruited.discovered {
         log(&format!(
@@ -4371,11 +4433,15 @@ fn assemble_organelle(
         master_circle: master_circle_rule(cfg, organelle),
         rescued_repeat_copies: false,
         plastid_words: finished_plastid.map(|pt| &pt.words),
+        profiles: &attempt_profiles,
     };
+    let k_ladder_guard = StageGuard::start("k_ladder");
     let mut ladder = match cfg.read_type {
         ReadType::Hifi => k_ladder(&mut attempts, true, start)?,
         ReadType::Sr => sr_ladder_with_evidence_floor(&mut attempts, sr_min_graph_bases, organelle == "plastid")?,
     };
+    stage_profiles.push(k_ladder_guard.finish());
+    let primary_k_profiles = attempt_profiles.borrow().clone();
     // reads the open ends of the mitochondrion's graph left among the NUMT candidates
     // (`tip_rescue`): assembled again with them, kept when that closes open ends
     let mut reads_used = recruited.reads.clone();
@@ -4393,6 +4459,7 @@ fn assemble_organelle(
     {
         let open = ladder.result().open_ends;
         if open > 0 {
+            let tip_guard = StageGuard::start("tip_rescue");
             let graph = if filter.is_some() {
                 dir.join("assembly.filtered.gfa")
             } else {
@@ -4464,11 +4531,13 @@ fn assemble_organelle(
             if !kept {
                 fs::remove_dir_all(&sub)?;
             }
+            stage_profiles.push(tip_guard.finish());
         }
     }
     if let (false, "mitochondrion", true, Some(plastid), Some((_, bases))) =
         (narrow_rescue_kept, organelle, ladder.accepted, finished_plastid, recruited.kept)
     {
+        let addback_guard = StageGuard::start("graph_end_addback");
         if let Some((outcome, with)) = add_back_at_graph_ends(
             cfg, &attempts, ladder.result(), plastid, pool.as_deref(), bases,
         )? {
@@ -4477,6 +4546,7 @@ fn assemble_organelle(
             reads_used = with;
             graph_end_retry_accepted = true;
         }
+        stage_profiles.push(addback_guard.finish());
     }
     let is_mt_hifi_landplant = cfg.read_type == ReadType::Hifi
         && organelle == "mitochondrion"
@@ -4544,6 +4614,7 @@ fn assemble_organelle(
             mt_gc,
         };
         if run_auto_rescue {
+        let auto_guard = StageGuard::start("autonomous_circle_rescue");
         let sub_auto = dir.join(AUTONOMOUS_CIRCLE_RESCUE_DIR);
         if let Some((verified_fq, n_circ, bp_circ)) = rescue_autonomous_closed_circles(
             cfg,
@@ -4646,7 +4717,9 @@ fn assemble_organelle(
                 }
             }
         }
+        stage_profiles.push(auto_guard.finish());
         }
+        let prune_guard = StageGuard::start("prune_contaminant_mt_components");
         let _ = prune_contaminant_mt_components(
             cfg,
             &reads_used,
@@ -4655,12 +4728,14 @@ fn assemble_organelle(
             &vet,
             &mut ladder,
         )?;
+        stage_profiles.push(prune_guard.finish());
     }
     if cfg.read_type == ReadType::Hifi
         && organelle == "mitochondrion"
         && ladder.accepted
         && ladder.result().open_ends > 0
     {
+        let close_guard = StageGuard::start("close_open_mt_components");
         let vet_ref = mt_vet_storage.as_ref().map(|(gate, other_bait, d_mt, d_nuc, mt_gc)| {
             MtVetContext {
                 gate,
@@ -4679,6 +4754,7 @@ fn assemble_organelle(
             filter.is_some(),
             vet_ref.as_ref(),
         )?;
+        stage_profiles.push(close_guard.finish());
     }
     drop(mt_vet_storage);
     // the rescues' read files (Carex laevigata v3 kept 1.36 GB) are deleted when this function
@@ -4713,6 +4789,7 @@ fn assemble_organelle(
         None => None,
     };
     log("exporting the unified organelle graph");
+    let unify_guard = StageGuard::start("unify");
     Argv::new("assemble unify")
         .opt("--gfa", &graph)
         .opt("--sample", &cfg.sample)
@@ -4724,6 +4801,7 @@ fn assemble_organelle(
         .opt("--evidence", dir.join("evidence.json"))
         .opt("--linearization", dir.join("linearization.json"))
         .run()?;
+    stage_profiles.push(unify_guard.finish());
     // chromosomes and their conformations among the molecules (`ovasm solve chromosomes`); the
     // depth is that of the kept reads, so a shallow component is only to be checked
     // HiFi reads too shallow to self-correct were assembled as they are: at about 5x the k-mers
@@ -4740,10 +4818,11 @@ fn assemble_organelle(
     // a single molecule's gap between the ends of its longest anchor, from the reads across it
     // where the graph laid it otherwise (`span_fill`); before the polish, which then sees it
     let span_fill = if cfg.read_type == ReadType::Hifi && dir.join("molecules.fasta").exists() {
+        let span_guard = StageGuard::start("span_fill");
         let anchors = crate::span_fill::anchors_of(&graph, &linear)?;
         let molecules_fa = dir.join("molecules.fasta");
         let filled = dir.join("molecules.span_fill.fasta");
-        match crate::span_fill::fill(&molecules_fa, &anchors, &reads_used, &filled)? {
+        let res = match crate::span_fill::fill(&molecules_fa, &anchors, &reads_used, &filled)? {
             Some(rep) => {
                 if rep.filled {
                     let prefill = dir.join("molecules.prefill.fasta");
@@ -4765,7 +4844,9 @@ fn assemble_organelle(
                 Some(serde_json::to_value(&rep)?)
             }
             None => None,
-        }
+        };
+        stage_profiles.push(span_guard.finish());
+        res
     } else {
         None
     };
@@ -4775,6 +4856,7 @@ fn assemble_organelle(
                 && assembly["node_depth"].as_f64().is_some_and(|d| d < SHALLOW_CORRECTED_MAX_DEPTH)))
         && dir.join("molecules.fasta").exists()
     {
+        let hp_guard = StageGuard::start("hp_polish");
         let molecules_fa = dir.join("molecules.fasta");
         let unpolished = dir.join("molecules.unpolished.fasta");
         log(&format!("polishing the homopolymer runs of the {organelle} molecules with the recruited reads (assembled uncorrected at low depth)"));
@@ -4807,6 +4889,7 @@ fn assemble_organelle(
         if let Some(r) = iso_rep {
             v["isoforms"] = serde_json::to_value(&r)?;
         }
+        stage_profiles.push(hp_guard.finish());
         Some(v)
     } else {
         None
@@ -4814,6 +4897,7 @@ fn assemble_organelle(
     // stretches most of the reads hold otherwise (`tile_polish`): a low-count path through a short
     // repeat at a fallback k or node threshold, which neither of the above sees
     let tile_polish = if cfg.read_type == ReadType::Hifi && dir.join("molecules.fasta").exists() {
+        let tile_guard = StageGuard::start("tile_polish");
         let molecules_fa = dir.join("molecules.fasta");
         let before = dir.join("molecules.pretile.fasta");
         fs::rename(&molecules_fa, &before)?;
@@ -4830,6 +4914,7 @@ fn assemble_organelle(
         } else {
             files.insert("pretile_molecules".into(), path_str(&before));
         }
+        stage_profiles.push(tile_guard.finish());
         Some(serde_json::to_value(&rep)?)
     } else {
         None
@@ -4840,6 +4925,7 @@ fn assemble_organelle(
         write_json(&dir.join("linearization.json"), &linear)?;
     }
     log("calling chromosomes and conformations");
+    let chrom_guard = StageGuard::start("chromosomes");
     // a short-read run does not deliver free fragments without seed sequence
     // (`chromosomes::WITHHOLD_READS` read lengths)
     let median_read = median_read_length(&reads_used);
@@ -4860,6 +4946,7 @@ fn assemble_organelle(
         .each("--min-subcircle", min_subcircle.as_slice())
         .opt("--out-json", dir.join("chromosomes.json"))
         .run()?;
+    stage_profiles.push(chrom_guard.finish());
     let chromosomes = read_json(&dir.join("chromosomes.json"))?;
     let withheld: BTreeSet<u64> = chromosomes["withheld"]
         .as_array()
@@ -4870,6 +4957,7 @@ fn assemble_organelle(
     // low-copy components beside the organelle: where their reads go past their ends
     // (`low_copy::judge`); a NUMT-like one without genes leaves molecules.fasta
     let low_copy = if cfg.read_type == ReadType::Hifi {
+        let low_guard = StageGuard::start("low_copy");
         let t = Instant::now();
         let judged = crate::low_copy::judge(dir, &graph, &reads_used, &recruited.recruitment)?;
         if let Some(j) = &judged {
@@ -4883,12 +4971,14 @@ fn assemble_organelle(
                 t.elapsed().as_secs_f64()
             ));
         }
+        stage_profiles.push(low_guard.finish());
         judged
     } else {
         None
     };
     // what the run's own files say about the result, no other tool (`ovasm check assess`)
     log("assessing the assembly from its own evidence");
+    let assess_guard = StageGuard::start("assess");
     Argv::new("check assess")
         .opt("--gfa", &graph)
         .opt("--evidence", dir.join("evidence.json"))
@@ -4898,21 +4988,28 @@ fn assemble_organelle(
         .opt("--organelle", organelle)
         .opt("--out-json", dir.join("assessment.json"))
         .run()?;
+    stage_profiles.push(assess_guard.finish());
     let assessment = assessment_summary(&read_json(&dir.join("assessment.json"))?);
     // circular plastid molecules in the conventional layout (`plastid_layout`) before methylation
     // coordinate projection so `methylation.bed` uses the final LSC-IRb-SSC-IRa coordinates.
     let fasta = dir.join("molecules.fasta");
     let plastid_layout_summary = if organelle == "plastid" && fasta.exists() {
+        let g = StageGuard::start("plastid_layout");
         let panel = Panel::embedded(6, &[])?;
-        Some(json!(crate::plastid_layout::rewrite_fasta(&fasta, &panel)?))
+        let res = Some(json!(crate::plastid_layout::rewrite_fasta(&fasta, &panel)?));
+        stage_profiles.push(g.finish());
+        res
     } else {
         None
     };
     // plant mitochondrion: the master circle from its anchor gene, isoforms appended (`master`);
     // like the plastid layout, before methylation projects coordinates onto molecules.fasta
     let master_circle_summary = if master_circle_rule(cfg, organelle) {
+        let g = StageGuard::start("master_circle");
         let panel = Panel::embedded(6, &[])?;
-        Some(crate::master::finish(dir, &panel)?)
+        let res = Some(crate::master::finish(dir, &panel)?);
+        stage_profiles.push(g.finish());
+        res
     } else {
         fs::remove_file(crate::linearize::isoform_fasta_path(&fasta)).ok();
         None
@@ -4924,6 +5021,7 @@ fn assemble_organelle(
     };
     let methylation_summary = if cfg.methylation && !meth_bams.is_empty() && dir.join("molecules.fasta").exists() {
         log("profiling organelle base modifications and NUMT/NUPT separation");
+        let meth_guard = StageGuard::start("methylation");
         let meth_dir = dir.join("methylation");
         let mut cmd = Argv::new("check methylation")
             .opt("--target", dir.join("molecules.fasta"))
@@ -4938,7 +5036,9 @@ fn assemble_organelle(
         files.insert("methylation_bed".into(), path_str(&meth_dir.join("methylation.bed")));
         files.insert("methylation_json".into(), path_str(&meth_dir.join("methylation.json")));
         files.insert("methylation_gfa".into(), path_str(&meth_dir.join("organelle.methyl.gfa")));
-        Some(read_json(&meth_dir.join("methylation.json"))?)
+        let res = Some(read_json(&meth_dir.join("methylation.json"))?);
+        stage_profiles.push(meth_guard.finish());
+        res
     } else {
         None
     };
@@ -4947,8 +5047,9 @@ fn assemble_organelle(
         Mode::Standard => {
             // the result came from below the automatic k, or from a given start: start the
             // replicates there
+            let rep_guard = StageGuard::start("replicates");
             let k = ladder.result().k;
-            run_replicates(
+            let res = run_replicates(
                 cfg,
                 &reads_used,
                 dir,
@@ -4956,7 +5057,9 @@ fn assemble_organelle(
                 (ladder.chosen > 0 || start.is_some()).then_some(k),
                 &graph,
                 filter.as_ref(),
-            )?
+            )?;
+            stage_profiles.push(rep_guard.finish());
+            res
         }
     };
     let mode = match (cfg.mode, replicates["status"].as_str()) {
@@ -5013,6 +5116,7 @@ fn assemble_organelle(
     if low_copy.as_ref().is_some_and(|j| j.summary["low_confidence"]["count"].as_u64() > Some(0)) {
         files.insert("low_confidence_fasta".into(), path_str(&dir.join(crate::low_copy::LOW_CONFIDENCE_FASTA)));
     }
+    let overall = overall_guard.finish();
     let mut report = json!({
         "backend": "ovasm",
         "organelle": organelle,
@@ -5032,14 +5136,27 @@ fn assemble_organelle(
         "k_tried": ladder
             .tried
             .iter()
-            .map(|o| json!({
-                "k": o.k,
-                "molecules": o.molecules,
-                "molecule_bases": o.molecule_bases,
-                "total_length": o.total_length,
-                "explained": o.explained(),
-                "accepted": o.accepted(),
-            }))
+            .enumerate()
+            .map(|(i, o)| {
+                let ap = primary_k_profiles.get(i).filter(|p| p.k == o.k);
+                let mut item = json!({
+                    "k": o.k,
+                    "molecules": o.molecules,
+                    "molecule_bases": o.molecule_bases,
+                    "total_length": o.total_length,
+                    "explained": o.explained(),
+                    "accepted": o.accepted(),
+                });
+                if let Some(p) = ap {
+                    item["elapsed_seconds"] = json!(p.elapsed_seconds);
+                    item["assemble_seconds"] = json!(p.assemble_seconds);
+                    item["filter_seconds"] = json!(p.filter_seconds);
+                    item["evidence_seconds"] = json!(p.evidence_seconds);
+                    item["linearize_seconds"] = json!(p.linearize_seconds);
+                    item["stage_peak_rss_mb"] = json!(p.stage_peak_rss_mb);
+                }
+                item
+            })
             .collect::<Vec<_>>(),
         // false: no k explained MIN_EXPLAINED of its graph with molecules; the files are those
         // of the attempt that came closest and the molecules are not to be trusted
@@ -5083,6 +5200,15 @@ fn assemble_organelle(
         "elapsed_seconds": t0.elapsed().as_secs_f64(),
         "peak_rss_mb": peak_rss_mb(),
     });
+    report["cpu_seconds"] = json!(overall.cpu_seconds);
+    report["stage_peak_rss_mb"] = json!(overall.stage_peak_rss_mb);
+    report["stage_profiles"] = json!(stage_profiles);
+    report["attempt_profiles"] = json!(*attempt_profiles.borrow());
+    if dir == cfg.out {
+        if let Some(ps) = protein_seeds_profile(&cfg.out) {
+            report["protein_seeds"] = ps;
+        }
+    }
     if let Some(pl) = plastid_layout_summary {
         report["plastid_layout"] = pl;
     }
@@ -5356,6 +5482,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
         if cfg.read_type != ReadType::Sr || !(f > 0.0 && f <= 1.0) { bail!("experimental deep bubble fraction requires short reads and a value in (0, 1]"); }
     }
     let t0 = Instant::now();
+    let pipeline_guard = StageGuard::start("pipeline");
     validate(cfg)?;
     fs::create_dir_all(&cfg.out)?;
     let organelles: &[&'static str] = match cfg.organelle {
@@ -5375,6 +5502,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
     let mut files = BTreeMap::new();
     let mut shared_gate = cfg.shared_depth_gate.clone();
     let mut plastid_bait = crate::graph_end_addback::Words::default();
+    let mut recruit_profile: Option<StageRecord> = None;
     let mut recruited: BTreeMap<&'static str, Result<Recruited>> = match cfg.read_set {
         ReadSet::Target => {
             log("using the supplied target reads; whole-genome recruitment was not run");
@@ -5401,7 +5529,10 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
             if cfg.recruit == RecruitBy::Discover && !cfg.seeds.is_empty() {
                 log("note: --seeds are not used with --recruit discover");
             }
-            recruit_all(cfg, organelles, &mut files, &mut shared_gate, &mut plastid_bait)?
+            let rec_guard = StageGuard::start("recruit");
+            let r = recruit_all(cfg, organelles, &mut files, &mut shared_gate, &mut plastid_bait)?;
+            recruit_profile = Some(rec_guard.finish());
+            r
         }
     };
     if let [organelle] = organelles {
@@ -5460,14 +5591,25 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
             }
         }
     }
-    let report = json!({
+    let cross_guard = StageGuard::start("cross_organelle");
+    let cross_organelle = crate::retained::cross_organelle(&cfg.out, &cfg.out, crate::kmer::MAX_K)?;
+    let cross_organelle_profile = cross_guard.finish();
+    let overall = pipeline_guard.finish();
+    let mut report = json!({
         "backend": "ovasm",
         "organelles": results,
-        "cross_organelle_candidates": crate::retained::cross_organelle(&cfg.out, &cfg.out, crate::kmer::MAX_K)?,
+        "cross_organelle_candidates": cross_organelle,
         "failed": failed,
         "elapsed_seconds": t0.elapsed().as_secs_f64(),
+        "cpu_seconds": overall.cpu_seconds,
+        "stage_peak_rss_mb": overall.stage_peak_rss_mb,
         "peak_rss_mb": peak_rss_mb(),
+        "recruit_profile": recruit_profile,
+        "cross_organelle_profile": cross_organelle_profile,
     });
+    if let Some(ps) = protein_seeds_profile(&cfg.out) {
+        report["protein_seeds"] = ps;
+    }
     write_json(&cfg.out.join("summary.json"), &report)?;
     if !failed.is_empty() {
         bail!(
@@ -6085,9 +6227,10 @@ mod tests {
     fn retry_restore_keeps_the_isoforms_of_the_chosen_molecules() {
         let dir = tmpdir("isoform-restore");
         let reads = Vec::new();
+        let test_profiles = std::cell::RefCell::new(Vec::new());
         let mut attempts = GraphAttempts {reads: &reads, read_context: None, dir: &dir,
             read_type: ReadType::Hifi, filter: None, nuclear_share: None, depth_reference: None,
-            experimental_deep_bubble_fraction: None, master_circle: true, rescued_repeat_copies: false, high_error: false, plastid_words: None};
+            experimental_deep_bubble_fraction: None, master_circle: true, rescued_repeat_copies: false, high_error: false, plastid_words: None, profiles: &test_profiles};
         let mol = dir.join("molecules.fasta");
         let iso = crate::linearize::isoform_fasta_path(&mol);
         assert!(ATTEMPT_FILES.contains(&iso.file_name().unwrap().to_str().unwrap()));
@@ -6116,8 +6259,9 @@ mod tests {
     fn retry_restore_keeps_only_the_chosen_configuration_family() {
         let dir=tmpdir("configuration-family-restore");
         let reads=Vec::new();
+        let test_profiles=std::cell::RefCell::new(Vec::new());
         let mut attempts=GraphAttempts {reads:&reads,read_context:None,dir:&dir,
-            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,master_circle:false,rescued_repeat_copies:false,high_error:false,plastid_words:None};
+            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,master_circle:false,rescued_repeat_copies:false,high_error:false,plastid_words:None,profiles:&test_profiles};
         // Restoring a retry must restore its family, including the absence of one.
         let family=dir.join("molecules.configurations.fasta");
         fs::write(&family,"best family").unwrap();

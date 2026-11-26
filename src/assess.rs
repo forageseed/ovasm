@@ -255,6 +255,7 @@ pub struct Inputs<'a> {
 }
 
 pub fn assess(inp: &Inputs, panel: Option<&Panel>) -> Result<Value> {
+    let stage_guard = crate::metrics::StageGuard::start("assess");
     crate::repeat_depth::validate_report_graph(inp.gfa, inp.evidence)?;
     let g = parse_gfa(inp.gfa)?;
     let index: FxHashMap<&str, usize> =
@@ -470,6 +471,7 @@ pub fn assess(inp: &Inputs, panel: Option<&Panel>) -> Result<Value> {
     };
 
     let molecule_bases: u64 = mols.iter().map(|m| step_bases(m, &g, &overlaps).iter().sum::<u64>()).sum();
+    let stage = stage_guard.finish();
     Ok(json!({
         "tool": "ovasm check assess",
         "organelle": inp.organelle,
@@ -515,6 +517,10 @@ pub fn assess(inp: &Inputs, panel: Option<&Panel>) -> Result<Value> {
         },
         "genes": genes,
         "plastid_structure": plastid,
+        "elapsed_seconds": stage.elapsed_seconds,
+        "cpu_seconds": stage.cpu_seconds,
+        "stage_peak_rss_mb": stage.stage_peak_rss_mb,
+        "peak_rss_mb": stage.peak_rss_mb,
     }))
 }
 

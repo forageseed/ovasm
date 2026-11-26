@@ -184,7 +184,8 @@ impl Replay {
     pub fn build_with_gate_sketch(
         dir: &Path,
         inputs: &[PathBuf],
-    ) -> Result<(Self, crate::seedfree::GateSketch)> {
+    ) -> Result<(Self, crate::seedfree::GateSketch, crate::metrics::StageRecord)> {
+        let stage_guard = crate::metrics::StageGuard::start("shared_cache_and_sketch");
         let mut replay = Self::new(dir)?;
         let sketch = crate::seedfree::GateSketch::default();
         let (k, threshold) = sketch.sampling();
@@ -218,7 +219,7 @@ impl Replay {
         let sketch = sketch_thread.join().expect("depth sketch thread panicked");
         replay.finish()?;
         replay.prebuilt = true;
-        Ok((replay, sketch))
+        Ok((replay, sketch, stage_guard.finish()))
     }
 
     /// One batch for `write`, encoded on the worker threads: the scan encodes a batch while it
@@ -446,7 +447,8 @@ mod tests {
         std::fs::write(&fq, fastq).unwrap();
 
         let direct = crate::seedfree::DepthGate::long_reads(std::slice::from_ref(&fq)).unwrap();
-        let (replay, sketch) = Replay::build_with_gate_sketch(&cache_dir, std::slice::from_ref(&fq)).unwrap();
+        let (replay, sketch, stage) = Replay::build_with_gate_sketch(&cache_dir, std::slice::from_ref(&fq)).unwrap();
+        assert_eq!(stage.stage, "shared_cache_and_sketch");
         assert!(replay.prebuilt && replay.ready);
         let from_shared = crate::seedfree::DepthGate::long_reads_from_sketch(
             sketch,

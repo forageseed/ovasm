@@ -1720,7 +1720,10 @@ pub struct RecruitReport {
     /// and how many were measured; null without reads.
     pub read_length: serde_json::Value,
     pub elapsed_seconds: f64,
+    pub cpu_seconds: Option<f64>,
+    pub stage_peak_rss_mb: Option<f64>,
     pub peak_rss_mb: Option<f64>,
+    pub stages: Vec<crate::metrics::StageRecord>,
 }
 
 pub struct RecruitConfig {
@@ -3607,6 +3610,8 @@ pub(crate) fn run_with_options_and_gate(
     use crate::retained::{FrontierAudit, FrontierReason};
 
     let start = Instant::now();
+    let overall_guard = crate::metrics::StageGuard::start("recruit");
+    let mut stages: Vec<crate::metrics::StageRecord> = Vec::new();
     let mut admission = admission_manifest
         .map(|path| crate::read_admission::Admission::load(path, &bait))
         .transpose()?;
@@ -3779,6 +3784,7 @@ pub(crate) fn run_with_options_and_gate(
             floor: &kmer_floor,
         });
         let pt_targets_mask: u8 = plastid_targets_mask(&bait);
+        let scan_guard = crate::metrics::StageGuard::start(format!("pass_{}_scan", it + 1));
         let mut res = scan(
             &cfg.inputs,
             &bait,
@@ -3802,6 +3808,7 @@ pub(crate) fn run_with_options_and_gate(
             tandem.as_ref(),
             ScanPolicies { admission: admission.as_mut(), exclusions: exclusions.as_mut(), pass: Some(it + 1) },
         )?;
+        stages.push(scan_guard.finish());
 
         // Inspect the trial before letting it change depth, seed the frontier, or
         // bootstrap another round. An enlarged bait is not independent evidence.
@@ -3866,7 +3873,9 @@ pub(crate) fn run_with_options_and_gate(
         let tandem_unjudged = tandem.is_none() && res.tandem > 0;
         let last = it + 1 == cfg.iterations.max(1);
         if gate.is_none() && wants_gate && (!last || cfg.max_read_depth.is_some()) {
+            let gate_guard = crate::metrics::StageGuard::start("depth_gate");
             gate = Some(build_gate(&mut cfg, replay.as_ref(), gate_sketch.take(), &mut warnings)?);
+            stages.push(gate_guard.finish());
         }
         // The rollback point exists only where the growth guard can use it.
         accepted_bait = (!last && anchors.is_some() && growth_guard_active(gate.as_ref())).then(|| AcceptedBait {
@@ -3879,6 +3888,7 @@ pub(crate) fn run_with_options_and_gate(
         // whose walk this pass had fewer ends than its last one (`runaway_growth`)
         let mut closing = vec![false; n_targets];
         if cfg.kmer_gate && kmer_table.is_none() && !last {
+            let kmer_guard = crate::metrics::StageGuard::start("kmer_gate_table");
             let source = match replay.as_ref().filter(|r| r.ready) {
                 Some(cache) => cache.sequences(),
                 None => read_batches(&cfg.inputs),
@@ -3926,7 +3936,9 @@ pub(crate) fn run_with_options_and_gate(
                 kmer_present
             );
             kmer_table = Some(table);
+            stages.push(kmer_guard.finish());
         }
+        let ext_guard = crate::metrics::StageGuard::start(format!("pass_{}_extend", it + 1));
         // Every pass, not the first alone: from the second on the bait holds the individual's own
         // sequence, the walks rejoin it (`JOIN_RUN`) and their bridges are kept. On the seeds
         // alone, WL354's plastid walks crossed none of its breaks: a relative's seeds differ every
@@ -4877,6 +4889,7 @@ pub(crate) fn run_with_options_and_gate(
             format!("{}: reads={}, bait_added={}, {}", target.name, res.recruited[t].reads,
                 added[t], stopped[t].unwrap_or("active"))
         }).collect::<Vec<_>>().join("; ");
+        stages.push(ext_guard.finish());
         eprintln!("[ovasm] recruit pass {}/{} ({:.1}s): {}",
             it + 1, cfg.iterations.max(1), t0.elapsed().as_secs_f64(), progress);
         iterations.push(IterationStats {
@@ -4993,6 +5006,7 @@ pub(crate) fn run_with_options_and_gate(
                 );
             }
         }
+        let final_guard = crate::metrics::StageGuard::start("final_output_pass");
         let final_tandem = gate.as_ref().filter(|_| cfg.params.min_distinct > 0.0).map(|g| TandemCheck {
             gate: g,
             core: tandem_core.clone(),
@@ -5024,13 +5038,18 @@ pub(crate) fn run_with_options_and_gate(
             final_res.reads == res.reads && final_res.bases == res.bases,
             "original input changed during recruitment replay"
         );
+        stages.push(final_guard.finish_with(serde_json::json!({
+            "source": if restore_qualities { "inputs" } else { "cache" }
+        })));
         res = final_res;
     }
 
+    let source_cand_guard = crate::metrics::StageGuard::start("source_candidates");
     let mut source_candidates =
         crate::retained::recruitment(
             &cfg.out_dir, &numt_path, &bait, &cfg.params, frontier_audit.as_mut(), exclusions.as_ref(),
         )?;
+    stages.push(source_cand_guard.finish());
     // This is a bounded audit, not evidence of nuclear origin. The existing candidate pool
     // excludes reads shorter than numt_min_block, including all ordinary short reads.
     if cfg.params.numt_min_block == usize::MAX {
@@ -5079,6 +5098,7 @@ pub(crate) fn run_with_options_and_gate(
     {
         if let Some(mt) = bait.targets.iter().position(|t| t.name == LEFTOVER_TARGET) {
             if let (Some(pt), Some(gate)) = (pt_kmer_guard(&bait, mt, &core_depth), gate.as_ref()) {
+                let mtpt_guard = crate::metrics::StageGuard::start("mtpt_bridge");
                 let ceiling = 0.5 * core_depth.iter().enumerate().filter_map(|(i, &depth)| {
                     if pt & (1 << i) != 0 { depth } else { None }
                 }).fold(f64::INFINITY, f64::min);
@@ -5090,11 +5110,13 @@ pub(crate) fn run_with_options_and_gate(
                     res.recruited[mt].reads += added.reads;
                     res.recruited[mt].bases += added.bases;
                 }
+                stages.push(mtpt_guard.finish());
             }
         }
     }
     // Final outputs from the last pass's files, downsampled to `target_depth`, `max_read_depth`
     // and `max_bases`, whichever keeps fewest.
+    let downsample_guard = crate::metrics::StageGuard::start("downsample_outputs");
     let mut outputs = Vec::new();
     for (t, counts) in res.recruited.iter().enumerate() {
         let target = &bait.targets[t];
@@ -5196,6 +5218,7 @@ pub(crate) fn run_with_options_and_gate(
             output: path.display().to_string(),
         });
     }
+    stages.push(downsample_guard.finish());
     if let Some(w) = gate.as_ref().and_then(|g| nuclear_depth_doubt(&g.report, &core_depth)) {
         warnings.push(w);
     }
@@ -5213,6 +5236,7 @@ pub(crate) fn run_with_options_and_gate(
             _ => serde_json::Value::Null,
         }
     };
+    let overall = overall_guard.finish();
     let report = RecruitReport {
         tool: "ovasm find recruit",
         version: env!("CARGO_PKG_VERSION"),
@@ -5258,7 +5282,10 @@ pub(crate) fn run_with_options_and_gate(
         warnings,
         read_length,
         elapsed_seconds: start.elapsed().as_secs_f64(),
+        cpu_seconds: overall.cpu_seconds,
+        stage_peak_rss_mb: overall.stage_peak_rss_mb,
         peak_rss_mb: peak_rss_mb(),
+        stages,
     };
     std::fs::write(
         cfg.out_dir.join("recruit.json"),
@@ -8950,7 +8977,7 @@ mod tests {
         for iters in [4usize, 1usize] {
             let base_rep = run(bait.clone(), test_config(&fq_path, dir.join(format!("base-{iters}")), iters, false)).unwrap();
             let cache_dir = dir.join(format!("shared-{iters}"));
-            let (prebuilt, _sketch) =
+            let (prebuilt, _sketch, _stage) =
                 crate::replay::Replay::build_with_gate_sketch(&cache_dir, std::slice::from_ref(&fq_path)).unwrap();
             let fast_cfg = RecruitConfig {
                 prebuilt_replay: Some(prebuilt),
@@ -8967,7 +8994,7 @@ mod tests {
             assert_eq!(ir_keep.final_output_input_passes, 1);
 
             let cache_dir2 = dir.join(format!("shared-noq-{iters}"));
-            let (prebuilt2, _sketch2) =
+            let (prebuilt2, _sketch2, _stage2) =
                 crate::replay::Replay::build_with_gate_sketch(&cache_dir2, std::slice::from_ref(&fq_path)).unwrap();
             let fast_cfg_noq = RecruitConfig {
                 prebuilt_replay: Some(prebuilt2),
@@ -8990,6 +9017,7 @@ mod tests {
             let ir = fast_rep.input_replay.as_ref().expect("input_replay recorded");
             assert_eq!(ir.source_classification_passes, 0);
             assert_eq!(ir.final_output_input_passes, 0);
+            assert!(!fast_rep.stages.is_empty());
         }
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -475,6 +475,10 @@ pub struct UnifyReport {
     pub segments_without_depth: usize,
     pub links_with_evidence: usize,
     pub paths: Vec<String>,
+    pub elapsed_seconds: f64,
+    pub cpu_seconds: Option<f64>,
+    pub stage_peak_rss_mb: Option<f64>,
+    pub peak_rss_mb: Option<f64>,
 }
 
 pub fn run(
@@ -485,6 +489,7 @@ pub fn run(
     out: &Path,
     out_json: &Path,
 ) -> Result<UnifyReport> {
+    let stage_guard = crate::metrics::StageGuard::start("unify");
     for (what, v) in [("sample", p.sample), ("molecule", p.molecule)] {
         if !valid_pansn_field(v) {
             bail!("{what} {v:?} must use only letters, digits, '_', '.' and '-'");
@@ -816,7 +821,17 @@ pub fn run(
         segments_without_depth: without_depth,
         links_with_evidence: support.len(),
         paths,
+        elapsed_seconds: 0.0,
+        cpu_seconds: None,
+        stage_peak_rss_mb: None,
+        peak_rss_mb: None,
     };
+    let stage = stage_guard.finish();
+    let mut report = report;
+    report.elapsed_seconds = stage.elapsed_seconds;
+    report.cpu_seconds = stage.cpu_seconds;
+    report.stage_peak_rss_mb = stage.stage_peak_rss_mb;
+    report.peak_rss_mb = stage.peak_rss_mb;
     fs::create_dir_all(out_json.parent().unwrap_or(Path::new(".")))?;
     fs::write(out_json, serde_json::to_string_pretty(&report)?)?;
     Ok(report)

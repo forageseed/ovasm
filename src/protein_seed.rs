@@ -314,7 +314,10 @@ pub struct ProteinSeedReport {
     /// The scan of every read for the organelles no depth cluster seeded (`whole_read_seeds`).
     pub whole_read_scan: Option<WholeReadScan>,
     pub elapsed_seconds: f64,
+    pub cpu_seconds: Option<f64>,
+    pub stage_peak_rss_mb: Option<f64>,
     pub peak_rss_mb: Option<f64>,
+    pub stages: Vec<crate::metrics::StageRecord>,
 }
 
 /// Seeds found without the depth gate: every read scanned, a read a seed when it holds at least
@@ -1531,11 +1534,11 @@ pub fn run_with_gate(
     out_dir: &Path,
     mode: SeedMode,
 ) -> Result<(ProteinSeedReport, DepthGate)> {
-    run_with_gate_and_replay(inputs, panel, p, want, out_dir, mode, None, None)
+    run_with_gate_and_replay(inputs, panel, p, want, out_dir, mode, None, None, None)
 }
 
 /// Run protein-seed discovery reading from an already-built `Replay` + `GateSketch` when
-/// supplied to avoid redundant `.fastq.gz` decompression passes.
+/// supplied to avoid redundant `.fastq.gz` decompression passes, recording stage timings.
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_gate_and_replay(
     inputs: &[PathBuf],
@@ -1546,8 +1549,14 @@ pub fn run_with_gate_and_replay(
     mode: SeedMode,
     replay: Option<&crate::replay::Replay>,
     prebuilt_sketch: Option<crate::seedfree::GateSketch>,
+    pre_stage: Option<crate::metrics::StageRecord>,
 ) -> Result<(ProteinSeedReport, DepthGate)> {
     let t0 = Instant::now();
+    let overall_guard = crate::metrics::StageGuard::start("protein_seeds");
+    let mut stages: Vec<crate::metrics::StageRecord> = Vec::new();
+    if let Some(st) = pre_stage {
+        stages.push(st);
+    }
     let audit_gene_sets = mode != SeedMode::Legacy;
     let paired_candidates = mode == SeedMode::PairedCandidates;
     anyhow::ensure!(!paired_candidates || p.panel.min_genes > 0,
@@ -1562,6 +1571,7 @@ pub fn run_with_gate_and_replay(
         std::fs::create_dir_all(out_dir)?;
     }
     // passes 1-2: the depth sketch and the nuclear peak (from shared cache/sketch when supplied)
+    let gate_guard = crate::metrics::StageGuard::start("depth_gate");
     let mut gate = match (replay, prebuilt_sketch) {
         (Some(cache), Some(s)) => {
             DepthGate::long_reads_from_sketch(s, || cache.sequences(), "shared cache and sketch")?
@@ -1591,8 +1601,10 @@ pub fn run_with_gate_and_replay(
     if let Some(f) = p.depth_fold {
         gate.set_depth_fold(f);
     }
+    stages.push(gate_guard.finish());
     // pass 3: organelle-like reads, their median depths, and (for land plants) Pillar 2 conserved
     // mitochondrial RNA/non-coding 21-mer reservoir in a single pass over the cache or inputs.
+    let pass3_guard = crate::metrics::StageGuard::start("pass3_organelle_like");
     let collect_p2 = panel.organelle_gene_count("plastid") > 0
         && !paired_candidates
         && want.contains(&"mitochondrion");
@@ -1654,7 +1666,9 @@ pub fn run_with_gate_and_replay(
         cluster_reads[c] += 1;
         cluster_bases[c] += len;
     }
+    stages.push(pass3_guard.finish());
     // Pass 4: sample eligible records and scan their gene stretches.
+    let pass4_guard = crate::metrics::StageGuard::start("pass4_sample_and_scan");
     let mut scanned: Vec<Scanned> = Vec::new();
     let mut stable_reports = Vec::new();
     if p.sample_order == SampleOrder::StableRecord {
@@ -1701,6 +1715,8 @@ pub fn run_with_gate_and_replay(
             }
         }
     }
+    stages.push(pass4_guard.finish());
+    let judge_guard = crate::metrics::StageGuard::start("cluster_judge_and_emit");
     let mut stable_reports = stable_reports.into_iter();
 
     // calls and seeds
@@ -1975,6 +1991,7 @@ pub fn run_with_gate_and_replay(
         }
     }
     // organelles no cluster seeded: every read, without the depth gate
+    stages.push(judge_guard.finish());
     let missing: Vec<&'static str> = want
         .iter()
         .copied()
@@ -1983,6 +2000,7 @@ pub fn run_with_gate_and_replay(
     let whole_read_scan = if missing.is_empty() || paired_candidates {
         None
     } else {
+        let wr_guard = crate::metrics::StageGuard::start("whole_read_scan");
         let w = whole_read_seeds(inputs, replay, panel, p, &missing, out_dir, &gate, audit_gene_sets)?;
         for (&o, &n) in &w.0.seed_reads {
             if n > 0 {
@@ -1991,6 +2009,7 @@ pub fn run_with_gate_and_replay(
                 seed_bases.insert(o, w.1.get(o).copied().unwrap_or(0));
             }
         }
+        stages.push(wr_guard.finish());
         Some(w.0)
     };
     let candidate_crops = paired_candidates.then(|| CandidateCrops {
@@ -2000,6 +2019,7 @@ pub fn run_with_gate_and_replay(
         files: std::mem::take(&mut seeds),
     });
     let (panel_proteins, panel_genes) = panel.sizes();
+    let overall = overall_guard.finish();
     let report = ProteinSeedReport {
         tool: "ovasm find protein-seeds",
         version: env!("CARGO_PKG_VERSION"),
@@ -2025,7 +2045,10 @@ pub fn run_with_gate_and_replay(
         candidate_crops,
         whole_read_scan,
         elapsed_seconds: t0.elapsed().as_secs_f64(),
+        cpu_seconds: overall.cpu_seconds,
+        stage_peak_rss_mb: overall.stage_peak_rss_mb,
         peak_rss_mb: peak_rss_mb(),
+        stages,
     };
     let report_path = out_dir.join(format!("{file_prefix}.json"));
     let text = serde_json::to_string_pretty(&report)?;

@@ -3160,6 +3160,10 @@ pub struct LinearizeReport {
     pub alternatives: Vec<Linearization>,
     /// Repeats no molecule lays down (no read-supported path crosses them).
     pub repeats_not_placed: Vec<String>,
+    pub elapsed_seconds: f64,
+    pub cpu_seconds: Option<f64>,
+    pub stage_peak_rss_mb: Option<f64>,
+    pub peak_rss_mb: Option<f64>,
 }
 
 /// FASTA records `{prefix}` (one record) or `{prefix}.N`, each with its topology, length and
@@ -3389,6 +3393,7 @@ fn run_inner(
     prior: Option<&BridgePrior>,
     rescued_repeats: bool,
 ) -> Result<LinearizeReport> {
+    let stage_guard = crate::metrics::StageGuard::start("linearize");
     let partial_fasta = out_partial.map_or_else(|| partial_fasta_path(out_fasta), Path::to_path_buf);
     let configuration_path = configuration_fasta_path(out_fasta);
     if let Some(candidate) = out_candidate {
@@ -4482,10 +4487,19 @@ fn run_inner(
             .unwrap_or_default(),
         components: comps,
         repeats_not_placed,
+        elapsed_seconds: 0.0,
+        cpu_seconds: None,
+        stage_peak_rss_mb: None,
+        peak_rss_mb: None,
     };
     fs::create_dir_all(out_json.parent().unwrap_or(Path::new(".")))?;
     let mut out = out;
     name_molecule_entries(&mut out, &chosen);
+    let stage = stage_guard.finish();
+    out.elapsed_seconds = stage.elapsed_seconds;
+    out.cpu_seconds = stage.cpu_seconds;
+    out.stage_peak_rss_mb = stage.stage_peak_rss_mb;
+    out.peak_rss_mb = stage.peak_rss_mb;
     fs::write(out_json, serde_json::to_string_pretty(&out)?)?;
     Ok(out)
 }

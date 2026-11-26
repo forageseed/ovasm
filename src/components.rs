@@ -445,6 +445,10 @@ pub struct ComponentsReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excluded_gfa: Option<String>,
     pub components: Vec<ComponentReport>,
+    pub elapsed_seconds: f64,
+    pub cpu_seconds: Option<f64>,
+    pub stage_peak_rss_mb: Option<f64>,
+    pub peak_rss_mb: Option<f64>,
 }
 
 /// Connected components of the graph: for each, its segments in graph order; components in
@@ -536,6 +540,7 @@ pub fn run_with_other(
     out_json: &Path,
     other_words: Option<&FxHashSet<u64>>,
 ) -> Result<ComponentsReport> {
+    let stage_guard = crate::metrics::StageGuard::start("components");
     let target_is_mito = match organelle {
         "mitochondrion" => true,
         "plastid" => false,
@@ -802,7 +807,17 @@ pub fn run_with_other(
         removed_lines,
         excluded_gfa,
         components,
+        elapsed_seconds: 0.0,
+        cpu_seconds: None,
+        stage_peak_rss_mb: None,
+        peak_rss_mb: None,
     };
+    let stage = stage_guard.finish();
+    let mut report = report;
+    report.elapsed_seconds = stage.elapsed_seconds;
+    report.cpu_seconds = stage.cpu_seconds;
+    report.stage_peak_rss_mb = stage.stage_peak_rss_mb;
+    report.peak_rss_mb = stage.peak_rss_mb;
     fs::write(out_json, serde_json::to_string_pretty(&report)?)?;
     Ok(report)
 }
