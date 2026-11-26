@@ -19,12 +19,19 @@ pub(crate) const K: usize = 21;
 const TIP_BP: usize = crate::tip_rescue::TIP_WINDOW;
 const ANCHOR_BP: usize = 1_000;
 const MIN_EXTENSION_BP: usize = 200;
-// Independent original records, an absolute count as in open-end rescue (`tip_rescue`).
-// It is not scaled with depth: a record counts only when it holds the whole exact seam (or
-// MTPT suffix with its mitochondrial variants), which a nuclear or plastid copy does not; the
-// MTPT rounds are also capped by the shared add-back budget and accepted only through the
-// retry checks (extended ends, no lost adjacency, retained mitochondrial words).
+// Independent original records. Legacy (mt-specific anchor) junctions keep the absolute floor
+// of open-end rescue. MTPT junctions rest on a plastid-like suffix that a recent NUMT can also
+// hold exactly, so they need `mtpt_min_reads` as well: `mtpt_min_reads(nuclear_depth)`, the
+// rule of `tip_rescue::collect` (more reads than `SUPPORT_NUCLEAR_FOLD` times the nuclear depth).
 const MIN_READS: usize = crate::tip_rescue::MIN_SUPPORT as usize;
+
+/// Reads an MTPT junction needs: `MIN_READS`, and with a known nuclear depth more than
+/// `tip_rescue::SUPPORT_NUCLEAR_FOLD` times it, as open-end rescue asks of a new k-mer.
+pub(crate) fn mtpt_min_reads(nuclear_depth: Option<f64>) -> usize {
+    nuclear_depth.map_or(MIN_READS, |d| {
+        MIN_READS.max((crate::tip_rescue::SUPPORT_NUCLEAR_FOLD * d).floor() as usize + 1)
+    })
+}
 // Bridge small HiFi errors; longer interruptions cannot count as one exclusive block.
 const MAX_ANCHOR_GAP: usize = 50;
 const END_SLOP: usize = 50;
@@ -120,6 +127,12 @@ pub(crate) fn pool_calibration(molecules: &[(String, Vec<u8>)]) -> Words {
 
 /// Only physical graph ends. A linear representative can stop at an existing
 /// continuation because of phasing or copy choice; that is not an absent flank.
+/// Whether any open end is an MTPT candidate (a plastid-like tip with spaced mitochondrial
+/// variants): without one an MTPT-only round has nothing to collect.
+pub(crate) fn has_mtpt_tips(g: &Graph, open_ends: &[Oriented], plastid: &Words) -> bool {
+    !Tips::with_mode(g, open_ends, plastid, false).mtpt.is_empty()
+}
+
 pub(crate) fn ends(g: &Graph) -> Vec<Oriented> {
     let mut outgoing = vec![[false; 2]; g.seqs.len()];
     for &(from, to) in &g.links {
@@ -366,6 +379,8 @@ pub(crate) struct Report {
     #[serde(skip)]
     mtpt_only: bool,
     #[serde(skip)]
+    mtpt_min_reads: usize,
+    #[serde(skip)]
     supported_junctions: FxHashSet<Junction>,
 }
 
@@ -408,7 +423,24 @@ fn select<'a>(candidates: &'a [Candidate], depth: f64, recruited_bases: u64, rep
             votes.entry(k).or_default().push(i);
         }
     }
-    votes.retain(|_, ids| ids.len() >= MIN_READS);
+    // A junction stands on MIN_READS reads anchored in mt-specific sequence, or, when its reads
+    // are anchored by an MTPT suffix only, on `mtpt_min_reads` of them.
+    let mtpt_floor = report.mtpt_min_reads.max(MIN_READS);
+    let mut anchored = FxHashMap::<Junction, usize>::default();
+    for c in candidates {
+        for k in c.crossings.iter().filter(|hit| !hit.mtpt).map(|hit| hit.key).collect::<FxHashSet<_>>() {
+            *anchored.entry(k).or_default() += 1;
+        }
+    }
+    votes.retain(|k, ids| {
+        anchored.get(k).is_some_and(|&n| n >= MIN_READS) || ids.len() >= mtpt_floor
+    });
+    let mut mtpt_pool_votes = FxHashMap::<Junction, usize>::default();
+    for c in candidates {
+        for k in c.crossings.iter().filter(|hit| hit.mtpt).map(|hit| hit.key).collect::<FxHashSet<_>>() {
+            *mtpt_pool_votes.entry(k).or_default() += 1;
+        }
+    }
     let mut by_end = (0..report.open_ends).map(|_| Vec::new()).collect::<Vec<_>>();
     let mut extensions = vec![BTreeMap::<usize, usize>::new(); report.open_ends];
     let mut supported = FxHashSet::default();
@@ -461,7 +493,8 @@ fn select<'a>(candidates: &'a [Candidate], depth: f64, recruited_bases: u64, rep
         }
     }
     report.mtpt_supported_ends = mtpt_votes.into_iter().filter_map(|(key, count)| {
-        (count >= MIN_READS).then_some(key.0)
+        // the pool holds `mtpt_floor` such reads; the budget may have taken fewer of them
+        (count >= MIN_READS && mtpt_pool_votes.get(&key).is_some_and(|&n| n >= mtpt_floor)).then_some(key.0)
     }).collect::<FxHashSet<_>>().len();
     report.reads = selected.len();
     report.bases = selected.iter().map(|c| c.len as u64).sum();
@@ -471,8 +504,9 @@ fn select<'a>(candidates: &'a [Candidate], depth: f64, recruited_bases: u64, rep
 pub(crate) fn collect(
     graph: &Graph, open_ends: &[Oriented], plastid: &Words, pools: &[PathBuf],
     baseline: &[PathBuf], depth: f64, recruited_bases: u64, out: &Path, mtpt_only: bool,
+    mtpt_min_reads: usize,
 ) -> Result<Report> {
-    let mut report = Report { open_ends: open_ends.len(), mtpt_only, ..Report::default() };
+    let mut report = Report { open_ends: open_ends.len(), mtpt_only, mtpt_min_reads, ..Report::default() };
     let tips = Tips::with_mode(graph, open_ends, plastid, !mtpt_only);
     if tips.words.is_empty() && tips.mtpt.is_empty() { return Ok(report); }
     let mut seen = FxHashSet::default();
@@ -790,6 +824,35 @@ mod tests {
     }
 
     #[test]
+    fn mtpt_junctions_need_more_reads_than_the_nuclear_depth_explains() {
+        assert_eq!(mtpt_min_reads(None), MIN_READS);
+        assert_eq!(mtpt_min_reads(Some(1.0)), MIN_READS);
+        assert_eq!(mtpt_min_reads(Some(48.0)), 73);
+        let donor = dna(ANCHOR_BP + 600, 443);
+        let mut mt = donor.clone();
+        for i in [140, 390, 670] { mt[i] = if mt[i] == b'A' { b'C' } else { b'A' }; }
+        let pt = plastid_words(&[record(donor)]);
+        let g = graph(mt[..ANCHOR_BP].to_vec());
+        assert!(has_mtpt_tips(&g, &[(0, true)], &pt));
+        assert!(!has_mtpt_tips(&graph(dna(ANCHOR_BP, 7)), &[(0, true)], &pt));
+        let dir = std::env::temp_dir().join(format!("ovasm-mtpt-floor-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pool = dir.join("pool.fasta");
+        let mut file = File::create(&pool).unwrap();
+        for i in 0..5 {
+            write_rec(&mut file, &Rec { id: format!("r{i}").into_bytes(), seq: mt.clone(), qual: None }).unwrap();
+        }
+        drop(file);
+        let run = |floor| collect(&g, &[(0, true)], &pt, &[pool.clone()], &[], 100.0, 10_000_000,
+            &dir.join("out.fastq"), true, floor).unwrap();
+        let low = run(MIN_READS);
+        assert_eq!((low.reads, low.mtpt_supported_ends), (5, 1));
+        let high = run(6);
+        assert_eq!((high.reads, high.mtpt_supported_ends), (0, 0));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn markers_count_differing_sites_not_words() {
         let donor = dna(ANCHOR_BP, 445);
         let pt = plastid_words(&[record(donor.clone())]);
@@ -903,7 +966,7 @@ mod tests {
         let _ = fs::remove_file(&output);
         let mut blocked = pt.clone();
         mask_plastid_pool(graph, ends, &mut blocked, &Words::default(), pt, &pt_pool).unwrap();
-        let report = collect(graph, ends, &blocked, &[mt_pool, pt_pool], &[], 100.0, cap * 10, &output, false).unwrap();
+        let report = collect(graph, ends, &blocked, &[mt_pool, pt_pool], &[], 100.0, cap * 10, &output, false, MIN_READS).unwrap();
         let mut names = Vec::new();
         if output.exists() { for_each_rec(&output, |r| names.push(r.id)).unwrap(); }
         names.sort();
@@ -1076,7 +1139,7 @@ mod tests {
         write(&p("mt.fastq"), &["one", "duplicate another copy"]);
         write(&p("pt.fastq"), &["one repeated", "two"]);
         let run = |depth| collect(&g, &[(0, true)], &pt, &[p("mt.fastq"), p("pt.fastq")],
-            &[p("base.fastq")], depth, 1_000_000, &p("add.fastq"), false).unwrap();
+            &[p("base.fastq")], depth, 1_000_000, &p("add.fastq"), false, MIN_READS).unwrap();
         let report = run(100.0);
         assert_eq!(report.anchored_reads, 2);
         assert_eq!(report.reads, 0);

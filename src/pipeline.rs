@@ -4154,6 +4154,12 @@ fn lower_gate_cache(cache: &Path) -> PathBuf {
 }
 
 const GRAPH_END_ADDBACK_DIR: &str = "graph-end-addback";
+
+/// The files whose sequence counts as represented when unplaced graph segments are exported:
+/// the representatives and their reported configurations (`linearize` writes both).
+fn represented_fastas(molecules: &Path) -> [PathBuf; 2] {
+    [molecules.to_path_buf(), crate::linearize::configuration_fasta_path(molecules)]
+}
 const MAX_MTPT_ADDBACK_ROUNDS: usize = 4;
 
 fn addback_walks(dir: &Path, g: &crate::evidence::Graph) -> Result<Vec<(Vec<crate::evidence::Oriented>, bool)>> {
@@ -4208,9 +4214,10 @@ fn add_back_at_graph_ends(
     partial: Option<&Path>,
     bases: u64,
     mtpt_only: bool,
+    mtpt_min_reads: usize,
 ) -> Result<Option<(Outcome, Vec<PathBuf>)>> {
     let sub = attempts.dir.join(GRAPH_END_ADDBACK_DIR);
-    let mut chosen = add_back_graph_end_round(cfg, attempts, initial, plastid, partial, bases, bases, &sub, mtpt_only)?;
+    let mut chosen = add_back_graph_end_round(cfg, attempts, initial, plastid, partial, bases, bases, &sub, mtpt_only, mtpt_min_reads)?;
     let mut used = 0;
     let mut rounds = 1;
     while let Some((outcome, reads, mtpt, added)) = chosen.as_ref() {
@@ -4223,7 +4230,7 @@ fn add_back_at_graph_ends(
         let next = sub.join(format!("round-{}", rounds + 1));
         let next_attempt = GraphAttempts { reads, ..*attempts };
         let Some(retry) = add_back_graph_end_round(
-            cfg, &next_attempt, outcome, plastid, partial, bases, remaining, &next, true,
+            cfg, &next_attempt, outcome, plastid, partial, bases, remaining, &next, true, mtpt_min_reads,
         )? else { break; };
         let mut summary = read_json(&sub.join("rescue.json"))?;
         let accepted = read_json(&next.join("rescue.json"))?;
@@ -4249,6 +4256,7 @@ fn add_back_graph_end_round(
     budget_basis: u64,
     sub: &Path,
     mtpt_only: bool,
+    mtpt_min_reads: usize,
 ) -> Result<Option<(Outcome, Vec<PathBuf>, bool, u64)>> {
     let graph_name = if attempts.filter.is_some() { "assembly.filtered.gfa" } else { "assembly.gfa" };
     let graph = parse_gfa(&attempts.dir.join(graph_name))?;
@@ -4268,10 +4276,16 @@ fn add_back_graph_end_round(
     let depth = (bases as f64 / initial.total_length.max(1) as f64)
         .min(cfg.recruit_max_depth.unwrap_or(f64::INFINITY))
         .min(cfg.recruit_depth.unwrap_or(f64::INFINITY));
+    // An MTPT-only round (narrow rescue kept, or a later round) without an MTPT end has nothing
+    // to collect: leave no audit directory, so such runs keep the files they had before.
+    if mtpt_only && !crate::graph_end_addback::has_mtpt_tips(&graph, &ends, &blocked) {
+        return Ok(None);
+    }
     fs::create_dir_all(sub)?;
     let rescued = sub.join("reads.fastq");
     let report = crate::graph_end_addback::collect(
         &graph, &ends, &blocked, &pools, attempts.reads, depth, budget_basis, &rescued, mtpt_only,
+        mtpt_min_reads,
     )?;
     let mut audit = json!({"selection": report, "target_depth": depth, "rounds": 0, "kept": false});
     log(&format!(
@@ -4513,6 +4527,7 @@ fn assemble_organelle(
         let current = GraphAttempts { reads: &reads_used, ..attempts };
         if let Some((outcome, with)) = add_back_at_graph_ends(
             cfg, &current, ladder.result(), plastid, pool.as_deref(), bases, narrow_rescue_kept,
+            crate::graph_end_addback::mtpt_min_reads(effective_mt_nuclear_depths(recruited).map(|(_, nuclear)| nuclear)),
         )? {
             ladder.chosen = ladder.tried.len();
             ladder.tried.push(outcome);
@@ -5175,10 +5190,7 @@ fn assemble_organelle(
         let walks = addback_walks(dir, &g)?;
         // The representatives and every reported configuration: a minor configuration's
         // junction is represented even when no representative passes through it.
-        let represented = crate::graph_end_addback::represented_words(&[
-            fasta.clone(),
-            crate::linearize::isoform_fasta_path(&fasta),
-        ])?;
+        let represented = crate::graph_end_addback::represented_words(&represented_fastas(&fasta))?;
         let unplaced = crate::graph_end_addback::unplaced_segments(&g, &walks, &evidence, &pt.words, &represented);
         if !unplaced.is_empty() {
             // These are real graph segments, not inferred configurations or extra chromosomes.
@@ -6644,6 +6656,25 @@ mod tests {
         assert!(!cache_fits(0, Some(16 * GB)), "a small input still needs 20 GB besides it");
         assert!(cache_fits(29 * GB, Some(58 * GB)), "a large one its size again");
         assert!(!cache_fits(29 * GB, Some(57 * GB)));
+    }
+
+    #[test]
+    fn unplaced_export_reads_the_configurations_linearize_writes() {
+        let dir = tmpdir("represented-fastas");
+        let molecules = dir.join("molecules.fasta");
+        let [first, second] = represented_fastas(&molecules);
+        assert_eq!(first, molecules);
+        // the name `linearize` writes and an attempt carries, not the master-circle isoforms
+        assert_eq!(second, dir.join("molecules.configurations.fasta"));
+        assert!(ATTEMPT_FILES.contains(&second.file_name().unwrap().to_str().unwrap()));
+        assert_ne!(second, crate::linearize::isoform_fasta_path(&molecules));
+        let unit = "ACGTTGCAAGCTTAGGCTAACGTCGATCGGATCCATGCAGT";
+        fs::write(&first, format!(">a circular=false\n{}\n", &unit[..25])).unwrap();
+        let only = crate::graph_end_addback::represented_words(&represented_fastas(&molecules)).unwrap();
+        fs::write(&second, format!(">c circular=false\n{unit}\n")).unwrap();
+        let both = crate::graph_end_addback::represented_words(&represented_fastas(&molecules)).unwrap();
+        assert!(both.len() > only.len() && only.iter().all(|k| both.contains(k)));
+        fs::remove_dir_all(dir).ok();
     }
 
     fn tmpdir(name: &str) -> PathBuf {
