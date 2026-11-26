@@ -17,8 +17,8 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    forward_is_canonical, junction_pieces, revcomp, BestChain, Crossing, EvidenceParams, Graph,
-    Junction, Oriented,
+    forward_is_canonical, junction_pieces_from_slices, revcomp, BestChain, Crossing, EvidenceParams,
+    Graph, Junction, Oriented,
 };
 use crate::kmer::CanonicalKmers;
 
@@ -27,6 +27,39 @@ use crate::kmer::CanonicalKmers;
 pub(crate) struct SliceSource {
     pub segment: usize,
     pub start: usize,
+}
+
+/// Zero-copy slice specification of one hypothesis-graph segment into `backbone`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SliceSpec {
+    pub segment: usize,
+    pub start: usize,
+    pub len: usize,
+}
+
+/// Hypothesis graph represented purely as slices into `backbone` without cloning sequences.
+pub(crate) struct SliceGraph<'a> {
+    pub backbone: &'a Graph,
+    pub slices: Vec<SliceSpec>,
+    pub links: Vec<(Oriented, Oriented)>,
+    pub overlaps: Vec<usize>,
+}
+
+impl<'a> SliceGraph<'a> {
+    #[inline]
+    pub(crate) fn seg_slice(&self, idx: usize) -> &'a [u8] {
+        let s = self.slices[idx];
+        &self.backbone.seqs[s.segment][s.start..s.start + s.len]
+    }
+
+    pub(crate) fn materialize(&self) -> Graph {
+        Graph {
+            names: (0..self.slices.len()).map(|i| format!("s{i}")).collect(),
+            seqs: (0..self.slices.len()).map(|i| self.seg_slice(i).to_vec()).collect(),
+            links: self.links.clone(),
+            overlaps: self.overlaps.clone(),
+        }
+    }
 }
 
 /// Junction k-mer starts q in [q0, q1] that are the backbone k-mers of `segment` starting at
@@ -85,6 +118,14 @@ struct Window {
     junction: u32,
 }
 
+/// A junction of one split/reversed slice indexed by its left run's backbone coordinates.
+#[derive(Clone, Copy)]
+struct SplitWindow {
+    first: i64,
+    last: i64,
+    junction: u32,
+}
+
 pub(crate) struct Layout {
     k: usize,
     junctions: Vec<Junction>,
@@ -94,17 +135,19 @@ pub(crate) struct Layout {
     /// junctions of one forward slice, per backbone segment, by `first`
     windows: FxHashMap<usize, Vec<Window>>,
     longest: FxHashMap<usize, i64>,
-    /// the other junctions
-    split: Vec<u32>,
+    /// split/reversed junctions indexed by their first run's `(segment, forward)` and backbone `[first, last]`
+    split_windows: FxHashMap<(usize, bool), Vec<SplitWindow>>,
+    split_longest: FxHashMap<(usize, bool), i64>,
+    /// fallback for any degenerate split junction without a left run covering `r0.q0 == 0`
+    split_always: Vec<u32>,
 }
 
-/// Bases [from, to) of oriented segment `o` of `g`.
-fn oriented_slice(g: &Graph, o: Oriented, from: usize, to: usize) -> Vec<u8> {
-    let s = &g.seqs[o.0];
-    if o.1 {
-        s[from..to].to_vec()
+/// Bases [from, to) of oriented segment slice `seq`.
+fn oriented_slice_bytes(seq: &[u8], forward: bool, from: usize, to: usize) -> Vec<u8> {
+    if forward {
+        seq[from..to].to_vec()
     } else {
-        revcomp(&s[s.len() - to..s.len() - from])
+        revcomp(&seq[seq.len() - to..seq.len() - from])
     }
 }
 
@@ -120,9 +163,15 @@ fn same_kmer_bases(x: &[u8], y: &[u8]) -> bool {
 }
 
 /// Junction k-mer starts [q0, q1] whose bases are oriented segment `o` from index q + `offset`.
-fn run(g: &Graph, sources: &[SliceSource], o: Oriented, offset: i64, q0: i64, q1: i64, k: usize) -> Run {
-    let src = sources[o.0];
-    let (start, len) = (src.start as i64, g.seqs[o.0].len() as i64);
+fn run_from_slice(
+    src: SliceSpec,
+    o: Oriented,
+    offset: i64,
+    q0: i64,
+    q1: i64,
+    k: usize,
+) -> Run {
+    let (start, len) = (src.start as i64, src.len as i64);
     // forward: k-mer [i, i + k) of the segment starts at backbone start + i; reverse: the
     // segment's reverse strand from i is the backbone k-mer ending at start + len - i
     let (forward, shift) = if o.1 {
@@ -145,22 +194,54 @@ impl Layout {
         Self::build(g, backbone, sources, p).ok()
     }
 
+    pub(crate) fn new_from_slices(sg: &SliceGraph<'_>, p: &EvidenceParams) -> Option<Self> {
+        Self::build_from_slices(sg, p).ok()
+    }
+
     /// `new`, or why not.
     fn build(g: &Graph, backbone: &Graph, sources: &[SliceSource], p: &EvidenceParams) -> Result<Self, String> {
-        let k = p.k;
-        // odd k: no k-mer is its own reverse complement, so a reversed slice flips the strand
-        if k % 2 == 0 || sources.len() != g.seqs.len() {
-            return Err(format!("k {k}, {} sources for {} segments", sources.len(), g.seqs.len()));
+        if sources.len() != g.seqs.len() {
+            return Err(format!("{} sources for {} segments", sources.len(), g.seqs.len()));
         }
+        let mut specs = Vec::with_capacity(sources.len());
         for (i, (seq, s)) in g.seqs.iter().zip(sources).enumerate() {
             let slice = backbone.seqs.get(s.segment).and_then(|b| b.get(s.start..s.start + seq.len()));
             if slice != Some(&seq[..]) {
                 return Err(format!("segment {i} is not backbone {}:{}", s.segment, s.start));
             }
+            specs.push(SliceSpec { segment: s.segment, start: s.start, len: seq.len() });
+        }
+        let sg = SliceGraph {
+            backbone,
+            slices: specs,
+            links: g.links.clone(),
+            overlaps: g.overlaps.clone(),
+        };
+        Self::build_from_slices(&sg, p)
+    }
+
+    fn build_from_slices(sg: &SliceGraph<'_>, p: &EvidenceParams) -> Result<Self, String> {
+        let k = p.k;
+        // odd k: no k-mer is its own reverse complement, so a reversed slice flips the strand
+        if k % 2 == 0 {
+            return Err(format!("k {k} must be odd"));
+        }
+        for (i, s) in sg.slices.iter().enumerate() {
+            if sg
+                .backbone
+                .seqs
+                .get(s.segment)
+                .and_then(|b| b.get(s.start..s.start + s.len))
+                .is_none()
+            {
+                return Err(format!("segment {i} is out of bounds for backbone {}", s.segment));
+            }
         }
         let ki = k as i64;
         let (mut junctions, mut runs) = (Vec::new(), Vec::new());
-        for (junction, piece) in junction_pieces(g, p) {
+        for (junction, piece) in
+            junction_pieces_from_slices(|i| sg.seg_slice(i), &sg.links, &sg.overlaps, p)
+        {
             // a side shorter than `min_anchor` goes on into the segments beyond it (`onward` in
             // `build_index`): several junctions per link, which only the index path builds
             if (piece.left_len - piece.overlap).min(piece.right_len) < p.min_anchor {
@@ -170,9 +251,9 @@ impl Layout {
             let last = left_len + piece.right_len as i64 - ki;
             // k-mers inside the left part, and the rest: right of the joint or across it,
             // where the left part ends in the overlap, i.e. the right segment's beginning
-            let a = run(g, sources, piece.a, piece.left_skip as i64, 0, left_len - ki, k);
+            let a = run_from_slice(sg.slices[piece.a.0], piece.a, piece.left_skip as i64, 0, left_len - ki, k);
             let b_first = (left_len - ki + 1).max(0);
-            let b = run(g, sources, piece.b, ov - left_len, b_first, last, k);
+            let b = run_from_slice(sg.slices[piece.b.0], piece.b, ov - left_len, b_first, last, k);
             let mut list = Vec::new();
             if a.q0 <= a.q1 {
                 list.push(a);
@@ -183,9 +264,10 @@ impl Layout {
                     return Err(format!("link {}: overlap {ov} shorter than k - 1", junction.link));
                 }
                 if across > 0 {
-                    let la = g.seqs[piece.a.0].len();
-                    let tail = oriented_slice(g, piece.a, la - across as usize, la);
-                    let head = oriented_slice(g, piece.b, (ov - across) as usize, ov as usize);
+                    let seq_a = sg.seg_slice(piece.a.0);
+                    let seq_b = sg.seg_slice(piece.b.0);
+                    let tail = oriented_slice_bytes(seq_a, piece.a.1, seq_a.len() - across as usize, seq_a.len());
+                    let head = oriented_slice_bytes(seq_b, piece.b.1, (ov - across) as usize, ov as usize);
                     if !same_kmer_bases(&tail, &head) {
                         return Err(format!(
                             "link {}: {} then {} differ in the overlap",
@@ -210,16 +292,20 @@ impl Layout {
             junctions.push(junction);
             runs.push(list);
         }
-        let used: FxHashSet<usize> = sources.iter().map(|s| s.segment).collect();
+        let used: FxHashSet<usize> = sg.slices.iter().map(|s| s.segment).collect();
         let mut index: FxHashMap<u64, Vec<(u32, u32, bool)>> = FxHashMap::default();
         for &segment in &used {
-            let seq = &backbone.seqs[segment];
+            let seq = &sg.backbone.seqs[segment];
             for (pos, kmer) in CanonicalKmers::new(seq, k) {
                 let fwd = forward_is_canonical(&seq[pos..pos + k], kmer);
                 index.entry(kmer).or_default().push((segment as u32, pos as u32, fwd));
             }
         }
-        let (mut windows, mut split): (FxHashMap<usize, Vec<Window>>, Vec<u32>) = Default::default();
+        let (mut windows, mut split_windows, mut split_always): (
+            FxHashMap<usize, Vec<Window>>,
+            FxHashMap<(usize, bool), Vec<SplitWindow>>,
+            Vec<u32>,
+        ) = Default::default();
         for (ji, list) in runs.iter().enumerate() {
             match list.as_slice() {
                 [] => {}
@@ -229,7 +315,24 @@ impl Layout {
                     shift: r.shift,
                     junction: ji as u32,
                 }),
-                _ => split.push(ji as u32),
+                _ => {
+                    let unique_left_end =
+                        junctions[ji].left_len as i64 - junctions[ji].overlap as i64;
+                    let r0 = list[0];
+                    if r0.q0 == 0 && r0.q1 >= unique_left_end - ki {
+                        if let Some((first, last)) = r0.p_range(0, unique_left_end - ki) {
+                            split_windows.entry((r0.segment, r0.forward)).or_default().push(
+                                SplitWindow {
+                                    first,
+                                    last,
+                                    junction: ji as u32,
+                                },
+                            );
+                        }
+                    } else if unique_left_end >= ki {
+                        split_always.push(ji as u32);
+                    }
+                }
             }
         }
         let mut longest = FxHashMap::default();
@@ -237,7 +340,22 @@ impl Layout {
             w.sort_unstable_by_key(|w| (w.first, w.junction));
             longest.insert(segment, w.iter().map(|w| w.last - w.first).max().unwrap_or(0));
         }
-        Ok(Layout { k, junctions, runs, index, windows, longest, split })
+        let mut split_longest = FxHashMap::default();
+        for (&key, sw) in split_windows.iter_mut() {
+            sw.sort_unstable_by_key(|w| (w.first, w.junction));
+            split_longest.insert(key, sw.iter().map(|w| w.last - w.first).max().unwrap_or(0));
+        }
+        Ok(Layout {
+            k,
+            junctions,
+            runs,
+            index,
+            windows,
+            longest,
+            split_windows,
+            split_longest,
+            split_always,
+        })
     }
 
     /// The crossings of `super::crossings` on the per-junction index of the same graph, by
@@ -270,16 +388,43 @@ impl Layout {
         }
         let mut best: FxHashMap<(u32, bool), BestChain> = FxHashMap::default();
         let mut scratch = Scratch::default();
+        let mut split_candidates: Vec<(u32, bool)> = Vec::new();
         for (&(segment, same), c) in &chains {
             if let Some(windows) = self.windows.get(&segment) {
                 self.forward_windows(c, same, windows, self.longest[&segment], k, p, &mut best, &mut scratch);
             }
-        }
-        let mut out = Vec::new();
-        for &ji in &self.split {
-            for along in [true, false] {
-                out.extend(self.split_junction(ji, along, &chains, k, p, &mut scratch));
+            for r0_forward in [true, false] {
+                let Some(sws) = self.split_windows.get(&(segment, r0_forward)) else {
+                    continue;
+                };
+                let longest = self.split_longest[&(segment, r0_forward)];
+                let along = same == r0_forward;
+                for chain in &c.chains {
+                    if chain.range.len() < p.min_side_hits {
+                        continue;
+                    }
+                    let from = sws.partition_point(|w| w.first < chain.pmin - longest);
+                    for w in &sws[from..] {
+                        if w.first > chain.pmax {
+                            break;
+                        }
+                        if w.last < chain.pmin {
+                            continue;
+                        }
+                        split_candidates.push((w.junction, along));
+                    }
+                }
             }
+        }
+        for &ji in &self.split_always {
+            split_candidates.push((ji, true));
+            split_candidates.push((ji, false));
+        }
+        split_candidates.sort_unstable();
+        split_candidates.dedup();
+        let mut out = Vec::new();
+        for (ji, along) in split_candidates {
+            out.extend(self.split_junction(ji, along, &chains, k, p, &mut scratch));
         }
         for ((ji, along), b) in &best {
             out.extend(b.crossing(&self.junctions[*ji as usize], *along));
@@ -699,7 +844,9 @@ mod tests {
             let (h, sources) = crate::junctions::hypothesis_graph(&backbone, &repeats, p.flank);
             let layout = Layout::build(&h, &backbone, &sources, &p)
                 .unwrap_or_else(|e| panic!("trial {trial}: {e}; {:?}", &repeats[..repeats.len().min(3)]));
-            assert!(!layout.split.is_empty() && !layout.windows.is_empty());
+            assert!(!layout.split_windows.is_empty() && !layout.windows.is_empty());
+            let slice_graph = crate::junctions::hypothesis_slices(&backbone, &repeats, p.flank);
+            let slice_layout = Layout::build_from_slices(&slice_graph, &p).unwrap();
             let idx = build_index(&h, &p);
             // reads of the backbone and of each repeat's inverted form
             let mut templates = vec![seq.clone()];
@@ -715,7 +862,9 @@ mod tests {
                     let mut want: Vec<_> = crossings(&read, &idx, &p).iter().map(key).collect();
                     want.sort_unstable();
                     let got: Vec<_> = layout.crossings(&read, &p).iter().map(key).collect();
+                    let slice_got: Vec<_> = slice_layout.crossings(&read, &p).iter().map(key).collect();
                     assert_eq!(got, want, "trial {trial} template {t} read {i}");
+                    assert_eq!(slice_got, want, "slice trial {trial} template {t} read {i}");
                     checked += want.len();
                 }
             }
@@ -737,5 +886,42 @@ mod tests {
         assert!(Layout::new(&g, &backbone, &[SliceSource { segment: 0, start: 100 }], &p).is_some());
         let even = EvidenceParams { k: 20, ..p };
         assert!(Layout::new(&g, &backbone, &[SliceSource { segment: 0, start: 100 }], &even).is_none());
+    }
+
+    #[test]
+    fn hypothesis_slices_and_long_shared_flank_windows_match_index() {
+        let p = crate::junctions::hifi_evidence();
+        let mut seed = 0x51a7_33c9_1234_5678;
+        let mut seq = random_seq(12_000, &mut seed);
+        // Two repeats sharing an identical 2300 bp prefix between their right flanks (> flank = 2000)
+        // so `shared_beginning_slices` extends junction windows past `flank`.
+        let r1 = random_seq(60, &mut seed);
+        let r2 = random_seq(60, &mut seed);
+        let shared = random_seq(2300, &mut seed);
+        seq[1000..1060].copy_from_slice(&r1);
+        seq[1060..3360].copy_from_slice(&shared);
+        seq[5000..5060].copy_from_slice(&revcomp(&r1));
+        seq[5200..5260].copy_from_slice(&r2);
+        seq[5260..7560].copy_from_slice(&shared);
+        seq[10000..10060].copy_from_slice(&revcomp(&r2));
+        let backbone = Graph {
+            names: vec!["u0".into()],
+            seqs: vec![seq.clone()],
+            links: Vec::new(),
+            overlaps: Vec::new(),
+        };
+        let repeats = crate::junctions::inverted_repeats(&backbone, 1001, 31, p.min_anchor, false);
+        assert!(repeats.len() >= 2);
+        let (h, _) = crate::junctions::hypothesis_graph(&backbone, &repeats, p.flank);
+        let sg = crate::junctions::hypothesis_slices(&backbone, &repeats, p.flank);
+        let layout = Layout::new_from_slices(&sg, &p).unwrap();
+        let idx = build_index(&h, &p);
+        for i in 0..40 {
+            let read = read_from(&seq, 5_000, i % 5, &mut seed);
+            let mut want: Vec<_> = crossings(&read, &idx, &p).iter().map(key).collect();
+            want.sort_unstable();
+            let got: Vec<_> = layout.crossings(&read, &p).iter().map(key).collect();
+            assert_eq!(got, want, "read {i}");
+        }
     }
 }

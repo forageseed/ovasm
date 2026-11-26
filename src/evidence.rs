@@ -35,27 +35,29 @@ pub struct Graph {
     pub overlaps: Vec<usize>,
 }
 
+#[inline]
+fn revcomp_base(b: u8) -> u8 {
+    match b {
+        b'A' | b'a' => b'T',
+        b'C' | b'c' => b'G',
+        b'G' | b'g' => b'C',
+        b'T' | b't' => b'A',
+        b'R' | b'r' => b'Y',
+        b'Y' | b'y' => b'R',
+        b'S' | b's' => b'S',
+        b'W' | b'w' => b'W',
+        b'K' | b'k' => b'M',
+        b'M' | b'm' => b'K',
+        b'B' | b'b' => b'V',
+        b'D' | b'd' => b'H',
+        b'H' | b'h' => b'D',
+        b'V' | b'v' => b'B',
+        _ => b'N',
+    }
+}
+
 pub fn revcomp(s: &[u8]) -> Vec<u8> {
-    s.iter()
-        .rev()
-        .map(|b| match b {
-            b'A' | b'a' => b'T',
-            b'C' | b'c' => b'G',
-            b'G' | b'g' => b'C',
-            b'T' | b't' => b'A',
-            b'R' | b'r' => b'Y',
-            b'Y' | b'y' => b'R',
-            b'S' | b's' => b'S',
-            b'W' | b'w' => b'W',
-            b'K' | b'k' => b'M',
-            b'M' | b'm' => b'K',
-            b'B' | b'b' => b'V',
-            b'D' | b'd' => b'H',
-            b'H' | b'h' => b'D',
-            b'V' | b'v' => b'B',
-            _ => b'N',
-        })
-        .collect()
+    s.iter().rev().copied().map(revcomp_base).collect()
 }
 
 pub(crate) fn flip(o: Oriented) -> Oriented {
@@ -165,7 +167,7 @@ pub struct EvidenceParams {
     pub max_repeat_len: usize,
 }
 
-struct Junction {
+pub(crate) struct Junction {
     link: usize,
     /// Joint = end of the left segment in junction coordinates (the overlap lies just before it).
     left_len: usize,
@@ -319,13 +321,41 @@ const SHARED_GAP: usize = 100;
 /// Near-identical beginning of `x` and `y`: exact k-mer matches along one diagonal, which may
 /// drift by `tol` bp (small indels), until none for `SHARED_GAP` bp. Returns where it ends in
 /// `x` and in `y` (0 when they begin differently).
-fn shared_beginning(x: &[u8], y: &[u8], k: usize, tol: i64) -> (usize, usize) {
+#[derive(Clone, Copy)]
+struct OrientedSlice<'a> {
+    seq: &'a [u8],
+    forward: bool,
+    skip: usize,
+}
+
+impl<'a> OrientedSlice<'a> {
+    fn new(seq: &'a [u8], forward: bool, skip: usize) -> Self {
+        Self { seq, forward, skip }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.seq.len().saturating_sub(self.skip)
+    }
+
+    #[inline]
+    fn byte_at(&self, i: usize) -> u8 {
+        if self.forward {
+            self.seq[self.skip + i]
+        } else {
+            revcomp_base(self.seq[self.seq.len() - 1 - self.skip - i])
+        }
+    }
+}
+
+fn shared_beginning_slices(x: OrientedSlice<'_>, y: OrientedSlice<'_>, k: usize, tol: i64) -> (usize, usize) {
     let (mut diag, mut end, mut i) = (0i64, 0usize, 0usize);
     while i + k <= x.len() && i <= end + SHARED_GAP {
-        let word = &x[i..i + k];
         let hit = (0..=tol).flat_map(|t| [t, -t]).find(|&t| {
             let q = i as i64 + diag + t;
-            q >= 0 && q as usize + k <= y.len() && &y[q as usize..q as usize + k] == word
+            q >= 0
+                && q as usize + k <= y.len()
+                && (0..k).all(|j| x.byte_at(i + j) == y.byte_at(q as usize + j))
         });
         if let Some(t) = hit {
             diag += t;
@@ -336,25 +366,42 @@ fn shared_beginning(x: &[u8], y: &[u8], k: usize, tol: i64) -> (usize, usize) {
     (end, (end as i64 + diag).max(0) as usize)
 }
 
+#[cfg(test)]
+fn shared_beginning(x: &[u8], y: &[u8], k: usize, tol: i64) -> (usize, usize) {
+    shared_beginning_slices(
+        OrientedSlice::new(x, true, 0),
+        OrientedSlice::new(y, true, 0),
+        k,
+        tol,
+    )
+}
+
 /// Junction window (bp beyond the overlap) on the [left, right] side of every link: `flank`, or
 /// further where links at the same segment end only diverge after a long shared stretch. Their
 /// hits there count for both, so a read must outscore the rival exit on the rest of the window
 /// (`pick_winner`); when even a read through all of it cannot, both windows reach `flank` past
 /// the shared stretch. A17's mitochondrion: a 2.7 kb branch began with the main exit's first
 /// 2,155 bp but for 3 substitutions, and all 152 reads across the circle's join were ambiguous.
-fn windows(g: &Graph, p: &EvidenceParams, flank: usize) -> Vec<[usize; 2]> {
-    let mut win = vec![[flank; 2]; g.links.len()];
+fn windows_from_slices<'a>(
+    seg_seq: impl Fn(usize) -> &'a [u8],
+    links: &[(Oriented, Oriented)],
+    overlaps: &[usize],
+    p: &EvidenceParams,
+    flank: usize,
+) -> Vec<[usize; 2]> {
+    let mut win = vec![[flank; 2]; links.len()];
     // segment end -> (link, its side beyond that end, that side read away from the joint)
-    let mut ends: FxHashMap<(usize, bool), Vec<(usize, usize, Vec<u8>)>> = FxHashMap::default();
-    for (li, &(a, b)) in g.links.iter().enumerate() {
-        let ov = g.overlaps[li];
+    let mut ends: FxHashMap<(usize, bool), Vec<(usize, usize, OrientedSlice<'a>)>> =
+        FxHashMap::default();
+    for (li, &(a, b)) in links.iter().enumerate() {
+        let ov = overlaps[li];
         // leaves a's right end if a is forward; enters b's left end if b is forward
         ends.entry((a.0, a.1))
             .or_default()
-            .push((li, 1, g.oriented_seq(b)[ov..].to_vec()));
+            .push((li, 1, OrientedSlice::new(seg_seq(b.0), b.1, ov)));
         ends.entry((b.0, !b.1))
             .or_default()
-            .push((li, 0, g.oriented_seq(flip(a))[ov..].to_vec()));
+            .push((li, 0, OrientedSlice::new(seg_seq(a.0), !a.1, ov)));
     }
     // a read through the whole window: `flank` hits on each side of its own exit, the shared
     // ones on the other's far side
@@ -363,20 +410,24 @@ fn windows(g: &Graph, p: &EvidenceParams, flank: usize) -> Vec<[usize; 2]> {
         pick_winner(&[2 * w, w + shared.min(flank) as u32]).is_some()
     };
     for rivals in ends.values() {
-        for (i, (li, si, x)) in rivals.iter().enumerate() {
-            for (lj, sj, y) in &rivals[i + 1..] {
+        for (i, &(li, si, x)) in rivals.iter().enumerate() {
+            for &(lj, sj, y) in &rivals[i + 1..] {
                 if li == lj {
                     continue;
                 }
-                let (ex, ey) = shared_beginning(x, y, p.k, p.diag_tol);
+                let (ex, ey) = shared_beginning_slices(x, y, p.k, p.diag_tol);
                 if !decided(ex.min(ey)) {
-                    win[*li][*si] = win[*li][*si].max(ex + flank);
-                    win[*lj][*sj] = win[*lj][*sj].max(ey + flank);
+                    win[li][si] = win[li][si].max(ex + flank);
+                    win[lj][sj] = win[lj][sj].max(ey + flank);
                 }
             }
         }
     }
     win
+}
+
+fn windows(g: &Graph, p: &EvidenceParams, flank: usize) -> Vec<[usize; 2]> {
+    windows_from_slices(|i| &g.seqs[i], &g.links, &g.overlaps, p, flank)
 }
 
 /// Most ways a short junction side goes on into the graph (`onward`); a side with more keeps its
@@ -430,7 +481,7 @@ fn onward(
 /// Where the junction sequence of one link comes from: the last `left_len` bases of oriented `a`
 /// (from `left_skip` on) followed by `right_len` bases of oriented `b` after their overlap.
 #[derive(Clone, Copy)]
-struct JunctionPiece {
+pub(crate) struct JunctionPiece {
     a: Oriented,
     b: Oriented,
     left_skip: usize,
@@ -440,17 +491,22 @@ struct JunctionPiece {
 }
 
 /// The junction of every link, in link order (`build_index`, `backbone_hits::Layout`).
-fn junction_pieces(g: &Graph, p: &EvidenceParams) -> Vec<(Junction, JunctionPiece)> {
+pub(crate) fn junction_pieces_from_slices<'a>(
+    seg_seq: impl Fn(usize) -> &'a [u8],
+    links: &[(Oriented, Oriented)],
+    overlaps: &[usize],
+    p: &EvidenceParams,
+) -> Vec<(Junction, JunctionPiece)> {
     // keep room beyond the anchor so one error at the flank edge cannot veto support
-    let win = windows(g, p, p.flank.max(p.min_anchor + 500));
-    g.links
+    let win = windows_from_slices(&seg_seq, links, overlaps, p, p.flank.max(p.min_anchor + 500));
+    links
         .iter()
         .enumerate()
         .map(|(li, &(a, b))| {
-            let (la, lb) = (g.seqs[a.0].len(), g.seqs[b.0].len());
+            let (la, lb) = (seg_seq(a.0).len(), seg_seq(b.0).len());
             // Left keeps the overlap at its end; right starts after it. Support must reach the
             // unique sequence on both sides of the overlap.
-            let ov = g.overlaps[li];
+            let ov = overlaps[li];
             let [wl, wr] = win[li];
             let left_skip = la.saturating_sub(wl + ov);
             let left_len = la - left_skip;
@@ -754,8 +810,8 @@ fn pick_winner(scores: &[u32]) -> Option<usize> {
 }
 
 /// Oriented (from, to) of a crossing in read direction.
-fn crossing_ends(g: &Graph, c: &Crossing) -> (Oriented, Oriented) {
-    let (a, b) = g.links[c.link];
+fn crossing_ends_links(links: &[(Oriented, Oriented)], c: &Crossing) -> (Oriented, Oriented) {
+    let (a, b) = links[c.link];
     if c.along {
         (a, b)
     } else {
@@ -766,12 +822,19 @@ fn crossing_ends(g: &Graph, c: &Crossing) -> (Oriented, Oriented) {
 /// Whether the read shows `m`'s `to` segment in full: another crossing leaves that segment about
 /// its length after `m` enters it (or, with `backward`, enters `m`'s `from` about its length
 /// before `m` leaves it).
-fn walked_through(g: &Graph, cs: &[Crossing], m: &Crossing, backward: bool, tol: f64) -> bool {
-    let (mf, mt) = crossing_ends(g, m);
+fn walked_through_lens(
+    links: &[(Oriented, Oriented)],
+    seg_lens: &[usize],
+    cs: &[Crossing],
+    m: &Crossing,
+    backward: bool,
+    tol: f64,
+) -> bool {
+    let (mf, mt) = crossing_ends_links(links, m);
     let seg = if backward { mf } else { mt };
-    let len = g.seqs[seg.0].len() as f64;
+    let len = seg_lens[seg.0] as f64;
     cs.iter().any(|c| {
-        let (cf, ct) = crossing_ends(g, c);
+        let (cf, ct) = crossing_ends_links(links, c);
         let span = if backward {
             (ct == seg).then(|| (m.from_end - c.to_start) as f64)
         } else {
@@ -789,8 +852,18 @@ fn walked_through(g: &Graph, cs: &[Crossing], m: &Crossing, backward: bool, tol:
 /// (or previous) crossing decides: the rival whose segment the read demonstrably walks through
 /// wins, if exactly one does.
 pub(crate) fn assign(g: &Graph, cs: Vec<Crossing>, tol: f64) -> (Vec<Crossing>, Vec<usize>) {
+    let seg_lens: Vec<usize> = g.seqs.iter().map(Vec::len).collect();
+    assign_with_lens(&g.links, &seg_lens, cs, tol)
+}
+
+fn assign_with_lens(
+    links: &[(Oriented, Oriented)],
+    seg_lens: &[usize],
+    cs: Vec<Crossing>,
+    tol: f64,
+) -> (Vec<Crossing>, Vec<usize>) {
     const SAME_PLACE: i64 = 100;
-    let ends = |c: &Crossing| crossing_ends(g, c);
+    let ends = |c: &Crossing| crossing_ends_links(links, c);
     let n = cs.len();
     let mut group: Vec<usize> = (0..n).collect();
     for i in 0..n {
@@ -820,7 +893,7 @@ pub(crate) fn assign(g: &Graph, cs: Vec<Crossing>, tol: f64) -> (Vec<Crossing>, 
             // rivals sharing their `from` differ in where the read goes next, else where it came from
             let backward = ends(members[0]).0 != ends(members[1]).0;
             let through: Vec<usize> = (0..members.len())
-                .filter(|&i| walked_through(g, &cs, members[i], backward, tol))
+                .filter(|&i| walked_through_lens(links, seg_lens, &cs, members[i], backward, tol))
                 .collect();
             (through.len() == 1).then(|| through[0])
         };
@@ -868,26 +941,21 @@ const JUNCTION_MIN_SHARE: f32 = 0.5;
 /// `backbone`: the graph `g`'s segments are cut from, as (backbone, where each segment of `g`
 /// starts in it); the reads are then looked up on the backbone once (`backbone_hits`), with the
 /// same crossings. `OVASM_JUNCTION_INDEX=1` uses the per-junction index regardless.
-pub(crate) fn junction_support<F>(
-    g: &Graph,
-    backbone: Option<(&Graph, &[backbone_hits::SliceSource])>,
+fn collect_junction_support<F, C>(
+    links: &[(Oriented, Oriented)],
+    seg_lens: &[usize],
     inputs: &[PathBuf],
     p: &EvidenceParams,
+    find_crossings: C,
     nuclear_flanked: F,
 ) -> Result<JunctionSupport>
 where
+    C: Fn(&[u8]) -> Vec<Crossing> + Sync,
     F: Fn(&crate::recruit::Rec, i64, i64) -> Result<bool> + Sync,
 {
     use std::hash::Hasher;
-    let layout = backbone
-        .filter(|_| std::env::var_os("OVASM_JUNCTION_INDEX").is_none())
-        .and_then(|(b, sources)| backbone_hits::Layout::new(g, b, sources, p));
-    let idx = match layout {
-        Some(_) => None,
-        None => Some(build_index(g, p)),
-    };
-    let mut witnesses = vec![Vec::new(); g.links.len()];
-    let mut ambiguous_reads = vec![0; g.links.len()];
+    let mut witnesses = vec![Vec::new(); links.len()];
+    let mut ambiguous_reads = vec![0; links.len()];
     let mut seen: FxHashMap<Vec<u8>, (usize, u64)> = FxHashMap::default();
     let mut records_scanned = 0;
     let (rx, reader) = read_batches(inputs);
@@ -906,16 +974,12 @@ where
                 let name = std::str::from_utf8(id)?.to_string();
                 let mut hash = rustc_hash::FxHasher::default();
                 hash.write(&r.seq.to_ascii_uppercase());
-                let mut close: Vec<Crossing> = match (&layout, &idx) {
-                    (Some(layout), _) => layout.crossings(&r.seq, p),
-                    (None, Some(idx)) => crossings(&r.seq, idx, p),
-                    (None, None) => unreachable!("an index is built without a backbone layout"),
-                };
+                let mut close: Vec<Crossing> = find_crossings(&r.seq);
                 close.retain(|c| c.share >= JUNCTION_MIN_SHARE);
                 // `crossings` comes in hash order; the order decides which of a read's two
                 // crossings of one link (both orientations) is its witness there
                 close.sort_unstable_by_key(|c| (c.link, c.along));
-                let (cs, ambiguous) = assign(g, close, p.spacing_tol);
+                let (cs, ambiguous) = assign_with_lens(links, seg_lens, close, p.spacing_tol);
                 let mut rows = Vec::new();
                 for c in cs {
                     let source = nuclear_flanked(r, c.to_start, c.from_end)?;
@@ -963,6 +1027,76 @@ where
         witnesses,
         ambiguous_reads,
     })
+}
+
+pub(crate) fn junction_support_slices<F>(
+    sg: &backbone_hits::SliceGraph<'_>,
+    inputs: &[PathBuf],
+    p: &EvidenceParams,
+    nuclear_flanked: F,
+) -> Result<JunctionSupport>
+where
+    F: Fn(&crate::recruit::Rec, i64, i64) -> Result<bool> + Sync,
+{
+    let layout = std::env::var_os("OVASM_JUNCTION_INDEX")
+        .is_none()
+        .then(|| backbone_hits::Layout::new_from_slices(sg, p))
+        .flatten();
+    if let Some(layout) = layout {
+        let seg_lens: Vec<usize> = sg.slices.iter().map(|s| s.len).collect();
+        return collect_junction_support(
+            &sg.links,
+            &seg_lens,
+            inputs,
+            p,
+            |seq| layout.crossings(seq, p),
+            nuclear_flanked,
+        );
+    }
+    let mat = sg.materialize();
+    let idx = build_index(&mat, p);
+    let seg_lens: Vec<usize> = mat.seqs.iter().map(Vec::len).collect();
+    collect_junction_support(
+        &mat.links,
+        &seg_lens,
+        inputs,
+        p,
+        |seq| crossings(seq, &idx, p),
+        nuclear_flanked,
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn junction_support<F>(
+    g: &Graph,
+    backbone: Option<(&Graph, &[backbone_hits::SliceSource])>,
+    inputs: &[PathBuf],
+    p: &EvidenceParams,
+    nuclear_flanked: F,
+) -> Result<JunctionSupport>
+where
+    F: Fn(&crate::recruit::Rec, i64, i64) -> Result<bool> + Sync,
+{
+    let layout = backbone
+        .filter(|_| std::env::var_os("OVASM_JUNCTION_INDEX").is_none())
+        .and_then(|(b, sources)| backbone_hits::Layout::new(g, b, sources, p));
+    let idx = match layout {
+        Some(_) => None,
+        None => Some(build_index(g, p)),
+    };
+    let seg_lens: Vec<usize> = g.seqs.iter().map(Vec::len).collect();
+    collect_junction_support(
+        &g.links,
+        &seg_lens,
+        inputs,
+        p,
+        |seq| match (&layout, &idx) {
+            (Some(layout), _) => layout.crossings(seq, p),
+            (None, Some(idx)) => crossings(seq, idx, p),
+            (None, None) => unreachable!("an index is built without a backbone layout"),
+        },
+        nuclear_flanked,
+    )
 }
 
 /// Directed step in read order: (from, to, read start of `to`, read end of `from`).
