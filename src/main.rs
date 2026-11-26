@@ -1597,6 +1597,10 @@ struct AssembleArgs {
     /// Complete original-read nuclear context; shared local matches do not establish source.
     #[arg(long)]
     read_context: Option<PathBuf>,
+    /// Diagnostic replay of `ovasm run`: the finished plastid molecules (FASTA) whose 21-mers
+    /// mark MTPT tips that cleaning keeps when original reads thread them from a mitochondrial flank.
+    #[arg(long, hide = true)]
+    mtpt_plastid: Vec<PathBuf>,
     /// Legacy name of `--rust-hpc` kept for existing callers; not a chromosome-count setting.
     #[arg(long, hide = true, conflicts_with = "auto_k_depth")]
     multichrom_graph: bool,
@@ -1621,6 +1625,22 @@ struct AssembleArgs {
 }
 
 fn assemble(args: AssembleArgs) -> Result<()> {
+    if args.mtpt_plastid.is_empty() {
+        return assemble_with_mtpt(args, None);
+    }
+    let mut molecules = Vec::new();
+    for path in &args.mtpt_plastid {
+        recruit::for_each_rec(path, |r| {
+            molecules.push((String::from_utf8_lossy(&r.id).into_owned(), r.seq));
+        })?;
+    }
+    let words = graph_end_addback::plastid_words(&molecules);
+    let reads = args.reads.clone();
+    let support = graph_end_addback::MtptReadSupport::new(&words, &reads);
+    assemble_with_mtpt(args, Some(&support))
+}
+
+fn assemble_with_mtpt(args: AssembleArgs, mtpt: Option<&graph_end_addback::MtptReadSupport<'_>>) -> Result<()> {
     if let Some(n) = args.threads {
         rayon::ThreadPoolBuilder::new()
             .num_threads(n)
@@ -1637,6 +1657,7 @@ fn assemble(args: AssembleArgs) -> Result<()> {
         assemble::EngineParams {
             cleaning_audit_only: args.cleaning_audit_only,
             experimental_deep_bubble_fraction: args.experimental_deep_bubble_fraction,
+            mtpt,
             coordinates,
             k: args.k,
             s: args.s,
