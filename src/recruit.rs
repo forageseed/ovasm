@@ -1112,6 +1112,7 @@ fn scan(
     mut replay: Option<&mut crate::replay::Replay>,
     delta: Option<&BaitSet>,
     final_outputs: bool,
+    restore_qualities: bool,
     gate_sketch: Option<&mut crate::seedfree::GateSketch>,
     gpu: Option<&mut crate::gpu::Gpu>,
     tandem: Option<&TandemCheck>,
@@ -1121,6 +1122,11 @@ fn scan(
     let read_from_cache = replay.as_ref().is_some_and(|r| r.ready);
     let incremental = replay.as_ref().is_some_and(|r| !r.calls.is_empty());
     let storing = !read_from_cache && replay.is_some();
+    let reading_cache = if final_outputs {
+        read_from_cache && !restore_qualities
+    } else {
+        read_from_cache
+    };
     if let Some(plan) = &mut policies.admission {
         plan.begin_scan();
     }
@@ -1149,7 +1155,7 @@ fn scan(
         });
         (s, tx, thread)
     });
-    let (rx, reader) = if read_from_cache && !final_outputs {
+    let (rx, reader) = if reading_cache {
         replay.as_ref().unwrap().batches_lazy()
     } else {
         crate::replay::source_batches(inputs)
@@ -1165,7 +1171,7 @@ fn scan(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut numt_w = BufWriter::with_capacity(1 << 20, File::create(numt_path)?);
-    let expected_input = if final_outputs {
+    let expected_input = if final_outputs && !reading_cache {
         replay.as_ref().map(|cache| cache.batches())
     } else {
         None
@@ -1378,7 +1384,7 @@ fn scan(
             }
             // Cache the ordinary classifier result. Apply the source constraint
             // before any target counts, samples, output or extension input.
-            let original_input = !read_from_cache || final_outputs;
+            let original_input = !reading_cache;
             let excluded = if let Some(plan) = &mut policies.exclusions {
                 entry.ensure_seq();
                 plan.observe(&entry.rec, call, original_input, policies.pass)?
@@ -1532,7 +1538,7 @@ fn scan(
     }
     if profiling() { eprintln!(
         "[ovasm] profile scan kind={} delta_kmers={} batches={} reads={} reclassified={} wall={:.1}s wait={:.1}s check={:.1}s gpu={:.1}s par={:.1}s serial={:.1}s | thread-summed delta={:.1}s classify={:.1}s | reader work={:.1}s send_blocked={:.1}s gz_parse={:.1}s | serial mates={:.1}s targets={:.1}s",
-        if final_outputs { "final" } else if incremental { "replay" } else if read_from_cache { "cache-init" } else { "source" },
+        if final_outputs { if reading_cache { "final-cache" } else { "final" } } else if incremental { "replay" } else if read_from_cache { "cache-init" } else { "source" },
         delta.map_or(0, BaitSet::len), n_batches, out.reads, out.reclassified, scan_start.elapsed().as_secs_f64(), t_wait, t_check, t_gpu, t_par, t_serial,
         prof_take(&PROF_DELTA_NS), prof_take(&PROF_CLASSIFY_NS),
         prof_take(&PROF_READER_WORK_NS), prof_take(&PROF_READER_SEND_NS), prof_take(&PROF_PARSE_NS),
@@ -1790,6 +1796,8 @@ pub struct RecruitConfig {
     pub precomputed_gate: Option<DepthGate>,
     /// Pre-built sequence cache (`Replay::build_with_gate_sketch`) shared from an earlier stage.
     pub prebuilt_replay: Option<crate::replay::Replay>,
+    /// Restore original input Phred qualities in a final input pass when caching.
+    pub restore_qualities: bool,
 }
 
 /// Counters of the k-mer gate's table: 2^31 of 16 bits, 4 GiB (4 MiB in tests).
@@ -3618,6 +3626,8 @@ pub(crate) fn run_with_options_and_gate(
             .map(crate::replay::Replay::new)
             .transpose()?
     };
+    let prebuilt_replay_used = replay.as_ref().is_some_and(|r| r.prebuilt);
+    let restore_qualities = cfg.restore_qualities || admission.is_some() || exclusions.is_some();
     if replay.is_some() {
         bait.track_changes();
     }
@@ -3625,7 +3635,7 @@ pub(crate) fn run_with_options_and_gate(
     let anchors = (cfg.iterations > 1).then(|| bait.snapshot());
     let mut accepted_bait: Option<AcceptedBait> = None;
     let mut growth_rollback = false;
-    let input_metadata = if replay.is_some() {
+    let input_metadata = if replay.is_some() && restore_qualities {
         cfg.inputs
             .iter()
             .map(|path| {
@@ -3785,6 +3795,7 @@ pub(crate) fn run_with_options_and_gate(
             replay.as_mut(),
             delta.as_ref(),
             false,
+            restore_qualities,
             // only the first pass: without a cache every pass reads the inputs
             if it == 0 { gate_sketch.as_mut() } else { None },
             gpu.as_mut(),
@@ -3834,7 +3845,7 @@ pub(crate) fn run_with_options_and_gate(
                         keep: None, mates: None, pt_targets_mask,
                         anchors: None,
                     },
-                    None, None, false, None, None, restored_tandem.as_ref(),
+                    None, None, false, true, None, None, restored_tandem.as_ref(),
                     ScanPolicies { admission: admission.as_mut(), exclusions: exclusions.as_mut(), pass: None },
                 )?;
                 anyhow::ensure!(restored.reads == prior.reads && restored.bases == prior.bases
@@ -4965,16 +4976,22 @@ pub(crate) fn run_with_options_and_gate(
         }
     }
     let mut res = result.expect("at least one iteration");
-    // All intermediate bait operations use only identifiers and sequence. Restore
-    // actual qualities in one original-input pass after the final calls are known.
-    if !growth_rollback && replay.is_some() && (iterations.len() > 1 || replay.as_ref().is_some_and(|r| r.prebuilt)) {
-        for (path, &(size, modified)) in cfg.inputs.iter().zip(&input_metadata) {
-            let meta = std::fs::metadata(path)?;
-            anyhow::ensure!(
-                meta.len() == size && meta.modified()? == modified,
-                "original input metadata changed during recruitment replay: {}",
-                path.display()
-            );
+    // Emit final outputs after the final calls are known. Unless qualities must be restored
+    // from original inputs, stream directly from the sequence cache without another .fastq.gz pass.
+    let need_final_pass = !growth_rollback
+        && replay.is_some()
+        && (iterations.len() > 1 || (restore_qualities && prebuilt_replay_used));
+    let final_output_input_passes = usize::from(need_final_pass && restore_qualities);
+    if need_final_pass {
+        if restore_qualities {
+            for (path, &(size, modified)) in cfg.inputs.iter().zip(&input_metadata) {
+                let meta = std::fs::metadata(path)?;
+                anyhow::ensure!(
+                    meta.len() == size && meta.modified()? == modified,
+                    "original input metadata changed during recruitment replay: {}",
+                    path.display()
+                );
+            }
         }
         let final_tandem = gate.as_ref().filter(|_| cfg.params.min_distinct > 0.0).map(|g| TandemCheck {
             gate: g,
@@ -4997,6 +5014,7 @@ pub(crate) fn run_with_options_and_gate(
             replay.as_mut(),
             None,
             true,
+            restore_qualities,
             None,
             None,
             final_tandem.as_ref(),
@@ -5202,7 +5220,7 @@ pub(crate) fn run_with_options_and_gate(
         params: cfg.params.clone(),
         input_replay: replay
             .as_ref()
-            .map(|r| r.stats(iterations.len()))
+            .map(|r| r.stats(iterations.len(), final_output_input_passes))
             .transpose()?,
         iterations_requested: cfg.iterations,
         iterations_run: iterations.len(),
@@ -5611,7 +5629,7 @@ mod tests {
             params:ClassifyParams {min_cover:0.8,min_hit_frac:0.2,numt_min_block:usize::MAX,block_gap:40,min_distinct:0.0},
             iterations,extend_min_count:3,auto_shallow_edge_support:false,extend_depth:200.0,saturation:0.05,
             target_depth:None,salt:0,out_dir:dir.join(label),bootstrap:false,extend_gate:false,max_read_depth:None,
-            max_bases:None,mates_together:false,kmer_gate:false,gate_fold:None,nuclear_depth:None,genome_size:None,growth_bound:None,precomputed_gate:None,prebuilt_replay:None
+            max_bases:None,mates_together:false,kmer_gate:false,gate_fold:None,nuclear_depth:None,genome_size:None,growth_bound:None,precomputed_gate:None,prebuilt_replay:None,restore_qualities:true
         };
         let report = run(bait.clone(), make_cfg("one",1,false)).unwrap();
         assert_eq!(report.outputs[0].recruited_reads,6); assert_eq!(report.outputs[1].recruited_reads,1);
@@ -6257,6 +6275,7 @@ mod tests {
             growth_bound: None,
             precomputed_gate: None,
             prebuilt_replay: None,
+            restore_qualities: true,
         };
         let ids = |path: &str| {
             let mut v = Vec::new();
@@ -6772,6 +6791,7 @@ mod tests {
             growth_bound: None,
             precomputed_gate: None,
             prebuilt_replay: None,
+            restore_qualities: true,
         };
         let nuclear_reads = |r: &RecruitReport| {
             let mut n = 0;
@@ -6941,6 +6961,7 @@ mod tests {
             growth_bound: None,
             precomputed_gate: None,
             prebuilt_replay: None,
+            restore_qualities: true,
         };
         let one = run(bait.clone(), cfg(1)).unwrap();
         let mut single_cfg = cfg(1);
@@ -7202,6 +7223,7 @@ mod tests {
             growth_bound: None,
             precomputed_gate: None,
             prebuilt_replay: None,
+            restore_qualities: true,
         }
     }
 
@@ -8707,6 +8729,7 @@ mod tests {
             growth_bound: None,
             precomputed_gate: None,
             prebuilt_replay: None,
+            restore_qualities: true,
         };
         let e2e_rep = run(e2e_bait, e2e_cfg).unwrap();
         let mt_fq = std::fs::read_to_string(run_dir.join("out/mitochondrion.fastq")).unwrap();
@@ -8771,7 +8794,7 @@ mod tests {
             pt_targets_mask: plastid_targets_mask(&bait),
             anchors: None,
         };
-        let res = scan(&[fa], &bait, &p, &w, None, None, false, None, None, None, ScanPolicies { admission: None, exclusions: None, pass: None }).unwrap();
+        let res = scan(&[fa], &bait, &p, &w, None, None, false, true, None, None, None, ScanPolicies { admission: None, exclusions: None, pass: None }).unwrap();
         assert_eq!(res.recruited[mt].reads, 1);
         assert_eq!(res.recruited[pt].reads, 0);
         assert!(res.frontier[pt].reads().is_empty(), "plastid frontier must never pull mt reads carrying an MTPT");
@@ -8933,17 +8956,40 @@ mod tests {
                 prebuilt_replay: Some(prebuilt),
                 ..test_config(&fq_path, dir.join(format!("fast-{iters}")), iters, false)
             };
-            let fast_rep = run(bait.clone(), fast_cfg).unwrap();
+            let fast_rep_keep = run(bait.clone(), fast_cfg).unwrap();
             assert_eq!(
                 std::fs::read(&base_rep.outputs[0].output).unwrap(),
-                std::fs::read(&fast_rep.outputs[0].output).unwrap(),
+                std::fs::read(&fast_rep_keep.outputs[0].output).unwrap(),
                 "byte-identical FASTQ (including qualities) for iterations={iters}"
+            );
+            let ir_keep = fast_rep_keep.input_replay.as_ref().expect("input_replay recorded");
+            assert_eq!(ir_keep.source_classification_passes, 0);
+            assert_eq!(ir_keep.final_output_input_passes, 1);
+
+            let cache_dir2 = dir.join(format!("shared-noq-{iters}"));
+            let (prebuilt2, _sketch2) =
+                crate::replay::Replay::build_with_gate_sketch(&cache_dir2, std::slice::from_ref(&fq_path)).unwrap();
+            let fast_cfg_noq = RecruitConfig {
+                prebuilt_replay: Some(prebuilt2),
+                restore_qualities: false,
+                ..test_config(&fq_path, dir.join(format!("fast-noq-{iters}")), iters, false)
+            };
+            let fast_rep = run(bait.clone(), fast_cfg_noq).unwrap();
+            let collect_id_seq = |path: &str| {
+                let mut v = Vec::new();
+                for_each_rec(Path::new(path), |r| v.push((r.id, r.seq))).unwrap();
+                v
+            };
+            assert_eq!(
+                collect_id_seq(&base_rep.outputs[0].output),
+                collect_id_seq(&fast_rep.outputs[0].output),
+                "identical ids and sequences without quality restore for iterations={iters}"
             );
             assert_eq!(base_rep.numt_candidates, fast_rep.numt_candidates);
             assert_eq!(base_rep.outputs[0].recruited_reads, fast_rep.outputs[0].recruited_reads);
             let ir = fast_rep.input_replay.as_ref().expect("input_replay recorded");
             assert_eq!(ir.source_classification_passes, 0);
-            assert_eq!(ir.final_output_input_passes, 1);
+            assert_eq!(ir.final_output_input_passes, 0);
         }
         std::fs::remove_dir_all(&dir).ok();
     }

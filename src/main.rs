@@ -908,6 +908,9 @@ struct RunArgs {
     /// Never cache the reads for recruitment (see --recruit-cache).
     #[arg(long, conflicts_with = "recruit_cache", hide_short_help = true)]
     no_recruit_cache: bool,
+    /// Restore original Phred qualities in the final recruitment output pass (extra .fastq.gz pass).
+    #[arg(long, hide_short_help = true)]
+    keep_recruit_qualities: bool,
     /// Downsample each organelle's recruited reads to about this read depth before assembly
     /// (HiFi: their median depth in the depth sketch; short reads: the organelle's k-mer depth
     /// as a read depth); 0 keeps every read.
@@ -1445,6 +1448,7 @@ fn run(mut args: RunArgs) -> Result<()> {
         max_read_methylation: args.max_read_methylation,
         shared_depth_gate,
         shared_replay: shared_replay.clone(),
+        keep_recruit_qualities: args.keep_recruit_qualities,
     });
     if report.is_ok() {
         if let Some(cell) = &shared_replay {
@@ -2845,6 +2849,9 @@ struct RecruitArgs {
     /// New scratch directory: classify original inputs once, replay sequences, then restore original qualities in one final input pass.
     #[arg(long)]
     recruit_cache: Option<PathBuf>,
+    /// Do not restore original input qualities in a final input pass; emit dummy FASTQ qualities from the cache.
+    #[arg(long, hide_short_help = true)]
+    no_restore_qualities: bool,
     /// Salt for deterministic downsampling; change it to draw an independent replicate.
     #[arg(long, default_value_t = 0)]
     salt: u64,
@@ -3136,6 +3143,7 @@ fn recruit_with_gate(
             growth_bound: None,
             precomputed_gate,
             prebuilt_replay,
+            restore_qualities: !args.no_restore_qualities,
         },
         args.frontier_audit,
         args.read_admission_manifest.as_deref(),

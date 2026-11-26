@@ -360,7 +360,7 @@ impl Replay {
         (rx, thread)
     }
 
-    pub fn stats(&self, passes: usize) -> Result<ReplayStats> {
+    pub fn stats(&self, passes: usize, final_output_input_passes: usize) -> Result<ReplayStats> {
         Ok(ReplayStats {
             source_classification_passes: usize::from(!self.prebuilt),
             replay_classification_passes: if self.prebuilt {
@@ -369,7 +369,7 @@ impl Replay {
                 passes.saturating_sub(1)
             },
             sequence_bytes: std::fs::metadata(self.dir.join("sequence.bin"))?.len(),
-            final_output_input_passes: usize::from(passes > 1 || self.prebuilt),
+            final_output_input_passes,
             reclassified_reads: self.reclassified_reads.clone(),
         })
     }
@@ -461,10 +461,10 @@ mod tests {
         assert_eq!(from_shared.report.sampled_kmers, direct.report.sampled_kmers);
         assert_eq!(from_shared.report.sketch_bases, direct.report.sketch_bases);
         assert_eq!(from_shared.report.read_depth_histogram, direct.report.read_depth_histogram);
-        let stats = replay.stats(3).unwrap();
+        let stats = replay.stats(3, 0).unwrap();
         assert_eq!(stats.source_classification_passes, 0);
         assert_eq!(stats.replay_classification_passes, 3);
-        assert_eq!(stats.final_output_input_passes, 1);
+        assert_eq!(stats.final_output_input_passes, 0);
         replay.remove().unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
