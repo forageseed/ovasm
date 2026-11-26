@@ -2789,6 +2789,7 @@ pub fn run(cfg: &Config) -> Result<Value> {
                 genome_size: None,
                 growth_bound: cfg.one_shot_recruitment.then_some(PAN_GROWTH_BOUND),
                 precomputed_gate: None,
+                prebuilt_replay: None,
             },
         )?)?
     };
@@ -2869,6 +2870,7 @@ pub fn run(cfg: &Config) -> Result<Value> {
             methylation_bam: Vec::new(),
             max_read_methylation: None,
             shared_depth_gate: None,
+            shared_replay: None,
         }, retry_floor, cfg.experimental_deep_bubble_fraction.get(o).copied());
         let denovo_path = dir.join("de-novo/organelle.gfa");
         let integration = export_individual(

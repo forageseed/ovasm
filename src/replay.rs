@@ -47,6 +47,7 @@ pub struct Replay {
     sequence: Option<BufWriter<File>>,
 
     pub ready: bool,
+    pub prebuilt: bool,
     pub calls: Vec<crate::recruit::Call>,
     /// Per read, an upper bound on its coverage by any target since it was last classified
     /// (`recruit::still_other`).
@@ -144,7 +145,7 @@ impl Replay {
         ensure!(file.metadata()?.len() >= 8, "incomplete audit cache");
         file.seek(SeekFrom::End(-8))?;
         ensure!(next_number(&mut file)? == 0, "audit cache has no terminal batch marker");
-        Ok(Self { dir: dir.to_path_buf(), sequence: None, ready: true,
+        Ok(Self { dir: dir.to_path_buf(), sequence: None, ready: true, prebuilt: false,
             calls: Vec::new(), cover_bounds: Vec::new(), extra_partial: Vec::new(), reclassified_reads: Vec::new() })
     }
 
@@ -170,11 +171,54 @@ impl Replay {
             dir: dir.into(),
             sequence: Some(create("sequence.bin")?),
             ready: false,
+            prebuilt: false,
             calls: Vec::new(),
             cover_bounds: Vec::new(),
             extra_partial: Vec::new(),
             reclassified_reads: Vec::new(),
         })
+    }
+
+    /// Build the shared sequence cache (`sequence.bin`) and `GateSketch` in a single pass
+    /// over `inputs`, encoding batches and sampling k-mers concurrently.
+    pub fn build_with_gate_sketch(
+        dir: &Path,
+        inputs: &[PathBuf],
+    ) -> Result<(Self, crate::seedfree::GateSketch)> {
+        let mut replay = Self::new(dir)?;
+        let sketch = crate::seedfree::GateSketch::default();
+        let (k, threshold) = sketch.sampling();
+        let (tx_sk, rx_sk) = crossbeam_channel::bounded::<(Vec<Vec<u64>>, u64)>(4);
+        let mut owned_sketch = sketch;
+        let sketch_thread = std::thread::spawn(move || {
+            for (reads, bases) in rx_sk {
+                owned_sketch.add(reads, bases);
+            }
+            owned_sketch
+        });
+        let (rx, reader) = source_batches(inputs);
+        for batch in rx {
+            let bases: u64 = batch.iter().map(|r| r.len as u64).sum();
+            let (encoded, sampled_kmers) = rayon::join(
+                || Self::encode(&batch),
+                || {
+                    batch
+                        .par_iter()
+                        .map(|r| crate::seedfree::GateSketch::sample(k, threshold, &r.rec.seq))
+                        .collect::<Vec<_>>()
+                },
+            );
+            tx_sk
+                .send((sampled_kmers, bases))
+                .context("depth sketch thread stopped")?;
+            replay.write(encoded)?;
+        }
+        reader.join().expect("input reader panicked")?;
+        drop(tx_sk);
+        let sketch = sketch_thread.join().expect("depth sketch thread panicked");
+        replay.finish()?;
+        replay.prebuilt = true;
+        Ok((replay, sketch))
     }
 
     /// One batch for `write`, encoded on the worker threads: the scan encodes a batch while it
@@ -318,10 +362,14 @@ impl Replay {
 
     pub fn stats(&self, passes: usize) -> Result<ReplayStats> {
         Ok(ReplayStats {
-            source_classification_passes: 1,
-            replay_classification_passes: passes - 1,
+            source_classification_passes: usize::from(!self.prebuilt),
+            replay_classification_passes: if self.prebuilt {
+                passes
+            } else {
+                passes.saturating_sub(1)
+            },
             sequence_bytes: std::fs::metadata(self.dir.join("sequence.bin"))?.len(),
-            final_output_input_passes: usize::from(passes > 1),
+            final_output_input_passes: usize::from(passes > 1 || self.prebuilt),
             reclassified_reads: self.reclassified_reads.clone(),
         })
     }
@@ -372,6 +420,53 @@ mod tests {
         drop(handle);
         assert!(dir.join("sequence.bin").exists(), "audit must not remove its source");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shared_cache_and_sketch_matches_depth_gate_long_reads() {
+        let dir = std::env::temp_dir().join(format!("ovasm-shared-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fq = dir.join("reads.fastq");
+        let cache_dir = dir.join("cache");
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let nuc_len = 2500usize;
+        let mut template = Vec::with_capacity(nuc_len);
+        for _ in 0..nuc_len {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            template.push(b"ACGT"[((s >> 60) & 3) as usize]);
+        }
+        let mut fastq = String::new();
+        for i in 0..240 {
+            let off = (i * 7) % 100;
+            let read_seq = std::str::from_utf8(&template[off..off + 1200]).unwrap();
+            let qual = "I".repeat(1200);
+            fastq.push_str(&format!("@r{i}\n{read_seq}\n+\n{qual}\n"));
+        }
+        std::fs::write(&fq, fastq).unwrap();
+
+        let direct = crate::seedfree::DepthGate::long_reads(std::slice::from_ref(&fq)).unwrap();
+        let (replay, sketch) = Replay::build_with_gate_sketch(&cache_dir, std::slice::from_ref(&fq)).unwrap();
+        assert!(replay.prebuilt && replay.ready);
+        let from_shared = crate::seedfree::DepthGate::long_reads_from_sketch(
+            sketch,
+            || replay.sequences(),
+            "shared cache and sketch",
+        )
+        .unwrap();
+
+        assert_eq!(from_shared.nuclear_peak_depth, direct.nuclear_peak_depth);
+        assert_eq!(from_shared.organelle_min_depth, direct.organelle_min_depth);
+        assert_eq!(from_shared.report.kmer_peak_depth, direct.report.kmer_peak_depth);
+        assert_eq!(from_shared.report.sampled_kmers, direct.report.sampled_kmers);
+        assert_eq!(from_shared.report.sketch_bases, direct.report.sketch_bases);
+        assert_eq!(from_shared.report.read_depth_histogram, direct.report.read_depth_histogram);
+        let stats = replay.stats(3).unwrap();
+        assert_eq!(stats.source_classification_passes, 0);
+        assert_eq!(stats.replay_classification_passes, 3);
+        assert_eq!(stats.final_output_input_passes, 1);
+        replay.remove().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -198,6 +198,8 @@ pub struct RunConfig {
     pub max_read_methylation: Option<f64>,
     /// Optional shared HiFi depth gate built by `protein_seed` or `recruit` to avoid re-reading inputs.
     pub shared_depth_gate: Option<std::sync::Arc<crate::seedfree::DepthGate>>,
+    /// Optional shared sequence replay cache pre-built before `protein_seed`.
+    pub shared_replay: Option<std::sync::Arc<std::sync::Mutex<Option<crate::replay::Replay>>>>,
 }
 
 fn log(message: &str) {
@@ -985,9 +987,9 @@ struct Recruited {
     recruitment: Value,
 }
 
-/// Room the recruitment cache may take, at most, per byte of input: two bits a base plus the
-/// read name, against a gzip FASTQ of up to about three bases a byte (Revio HiFi with binned
-/// qualities: 2.8) or a plain FASTA/FASTQ of at most a base a byte.
+/// Room the recruitment cache may take, at most, per byte of input: measured `sequence.bin`
+/// is ~0.40-0.45x of gzipped HiFi FASTQ size, so 0.55x leaves generous headroom while plain
+/// FASTA/FASTQ uses 0.50x.
 fn cache_estimate(reads: &[PathBuf]) -> Result<u64> {
     let mut bytes = 0u64;
     for r in reads {
@@ -995,7 +997,7 @@ fn cache_estimate(reads: &[PathBuf]) -> Result<u64> {
             .with_context(|| format!("cannot read {}", r.display()))?
             .len();
         let gz = r.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz"));
-        bytes += if gz { size } else { size / 2 };
+        bytes += if gz { size.saturating_mul(55) / 100 } else { size / 2 };
     }
     Ok(bytes)
 }
@@ -1051,12 +1053,12 @@ fn free_bytes(_: &Path) -> Option<u64> {
 /// saves every pass after the first, and the depth sketch's two, a decompression of the input
 /// (Nipponbare's 28.6 GB, read from a busy disk: 5,462 s for the first pass and the sketch).
 /// Whether a recruitment cache of `need` bytes fits a disk with `free` bytes free
-/// (`default_recruit_cache`): it must leave at least as much again, and 20 GB, besides it.
+/// (`default_recruit_cache`): it must leave at least `max(25% need, 10 GB)` free besides it.
 fn cache_fits(need: u64, free: Option<u64>) -> bool {
-    free.is_some_and(|f| f >= need + need.max(20_000_000_000))
+    free.is_some_and(|f| f >= need.saturating_add((need / 4).max(10_000_000_000)))
 }
 
-fn default_recruit_cache(reads: &[PathBuf], out: &Path, recruit_dir: &Path) -> Result<Option<PathBuf>> {
+pub(crate) fn default_recruit_cache(reads: &[PathBuf], out: &Path, recruit_dir: &Path) -> Result<Option<PathBuf>> {
     let need = cache_estimate(reads)?;
     let free = free_bytes(out);
     let gb = |b: u64| b as f64 / 1e9;
@@ -1413,12 +1415,20 @@ fn recruit_all(
                 argv = argv.opt("--seed", spec);
             }
         }
-        let cache = match &cfg.recruit_cache {
-            Some(dir) => Some(dir.clone()),
-            None if cfg.auto_recruit_cache => {
-                default_recruit_cache(&cfg.reads, &cfg.out, &recruit_dir)?
+        let prebuilt_replay = cfg
+            .shared_replay
+            .as_ref()
+            .and_then(|m| m.lock().ok().and_then(|mut g| g.take()));
+        let cache = if prebuilt_replay.is_some() {
+            None
+        } else {
+            match &cfg.recruit_cache {
+                Some(dir) => Some(dir.clone()),
+                None if cfg.auto_recruit_cache => {
+                    default_recruit_cache(&cfg.reads, &cfg.out, &recruit_dir)?
+                }
+                None => None,
             }
-            None => None,
         };
         if let Some(dir) = &cache {
             argv = argv.opt("--recruit-cache", dir);
@@ -1488,7 +1498,7 @@ fn recruit_all(
             argv = argv.opt("--iterations", n.to_string());
         }
         let evidence = crate::run_recruit_with_gate(
-            &argv.0, shared_gate.as_deref().cloned(), post_plastid_addback(cfg),
+            &argv.0, shared_gate.as_deref().cloned(), post_plastid_addback(cfg), prebuilt_replay,
         )?;
         if shared_gate.is_none() {
             *shared_gate = evidence.gate.map(std::sync::Arc::new);
@@ -6543,13 +6553,26 @@ mod tests {
     }
 
     #[test]
-    fn the_recruitment_cache_leaves_its_size_again_and_20_gb_free() {
+    fn the_recruitment_cache_leaves_quarter_size_and_10_gb_free() {
         const GB: u64 = 1_000_000_000;
         assert!(!cache_fits(0, None), "unknown free space: no cache");
-        assert!(cache_fits(0, Some(20 * GB)));
-        assert!(!cache_fits(0, Some(16 * GB)), "a small input still needs 20 GB besides it");
-        assert!(cache_fits(29 * GB, Some(58 * GB)), "a large one its size again");
-        assert!(!cache_fits(29 * GB, Some(57 * GB)));
+        assert!(cache_fits(0, Some(10 * GB)));
+        assert!(!cache_fits(0, Some(9 * GB)), "a small input still needs 10 GB besides it");
+        assert!(cache_fits(40 * GB, Some(50 * GB)), "need + 25% headroom");
+        assert!(!cache_fits(40 * GB, Some(49 * GB)));
+        assert!(cache_fits(24 * GB, Some(34 * GB)), "max(6 GB, 10 GB) = 10 GB");
+    }
+
+    #[test]
+    fn cache_estimate_uses_55_percent_of_gz_and_50_percent_of_plain() {
+        let dir = tmpdir("cache-est");
+        let gz = dir.join("reads.fastq.gz");
+        let fq = dir.join("reads.fastq");
+        fs::write(&gz, vec![b'a'; 1000]).unwrap();
+        fs::write(&fq, vec![b'a'; 1000]).unwrap();
+        assert_eq!(cache_estimate(&[gz]).unwrap(), 550);
+        assert_eq!(cache_estimate(&[fq]).unwrap(), 500);
+        fs::remove_dir_all(&dir).ok();
     }
 
     fn tmpdir(name: &str) -> PathBuf {
@@ -6658,6 +6681,7 @@ mod tests {
             methylation_bam: Vec::new(),
             max_read_methylation: None,
             shared_depth_gate: None,
+            shared_replay: None,
         }
     }
 

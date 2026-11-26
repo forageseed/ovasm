@@ -1239,6 +1239,7 @@ fn run(mut args: RunArgs) -> Result<()> {
     // is the organelle's in assembly (`assemble graph --depth-reference`)
     let mut depth_reference: std::collections::BTreeMap<String, PathBuf> = Default::default();
     let mut shared_depth_gate: Option<std::sync::Arc<crate::seedfree::DepthGate>> = None;
+    let mut shared_replay: Option<std::sync::Arc<std::sync::Mutex<Option<crate::replay::Replay>>>> = None;
     if args.read_set == pipeline::ReadSet::WholeGenome
         && args.recruit != pipeline::RecruitBy::Discover
     {
@@ -1262,7 +1263,33 @@ fn run(mut args: RunArgs) -> Result<()> {
             let searched: Vec<_> = wanted.iter().copied()
                 .filter(|name| !seed_source_audits.contains_key(*name))
                 .collect();
-            let (report, built_gate) = protein_seed::run_with_gate(
+            let can_share_cache = args.read_type == pipeline::ReadType::Hifi
+                && (args.recruit_cache.is_some() || !args.no_recruit_cache)
+                && args.protein_sample_order != protein_seed::SampleOrder::StableRecord
+                && args.read_admission_manifest.is_none()
+                && args.read_source_exclusions.is_none()
+                && args.max_read_methylation.is_none()
+                && !args.reads.iter().any(|r| methylation::is_bam_path(r));
+            let (prebuilt_cache, prebuilt_sketch) = if can_share_cache {
+                std::fs::create_dir_all(&args.out)?;
+                let cache_dir = match &args.recruit_cache {
+                    Some(dir) => Some(dir.clone()),
+                    None => pipeline::default_recruit_cache(
+                        &args.reads,
+                        &args.out,
+                        &args.out.join("recruit"),
+                    )?,
+                };
+                if let Some(dir) = cache_dir {
+                    let (r, s) = replay::Replay::build_with_gate_sketch(&dir, &args.reads)?;
+                    (Some(r), Some(s))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+            let (report, built_gate) = protein_seed::run_with_gate_and_replay(
                 &args.reads,
                 &panel,
                 &p,
@@ -1273,7 +1300,12 @@ fn run(mut args: RunArgs) -> Result<()> {
                 } else {
                     protein_seed::SeedMode::Legacy
                 },
+                prebuilt_cache.as_ref(),
+                prebuilt_sketch,
             )?;
+            if let Some(built_replay) = prebuilt_cache {
+                shared_replay = Some(std::sync::Arc::new(std::sync::Mutex::new(Some(built_replay))));
+            }
             if args.read_type == pipeline::ReadType::Hifi {
                 shared_depth_gate = Some(std::sync::Arc::new(built_gate));
             }
@@ -1412,7 +1444,17 @@ fn run(mut args: RunArgs) -> Result<()> {
         methylation_bam: args.methylation_bam,
         max_read_methylation: args.max_read_methylation,
         shared_depth_gate,
+        shared_replay: shared_replay.clone(),
     });
+    if report.is_ok() {
+        if let Some(cell) = &shared_replay {
+            if let Ok(mut guard) = cell.lock() {
+                if let Some(unused) = guard.take() {
+                    let _ = unused.remove();
+                }
+            }
+        }
+    }
     let result = result::write(&out, &report, run_started.elapsed().as_secs_f64())?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&result)?);
@@ -2941,6 +2983,7 @@ pub(crate) fn run_recruit_with_gate(
     argv: &[std::ffi::OsString],
     precomputed_gate: Option<crate::seedfree::DepthGate>,
     retain_assembly_pools: bool,
+    prebuilt_replay: Option<crate::replay::Replay>,
 ) -> Result<recruit::RecruitmentEvidence> {
     let name = argv[1..3]
         .iter()
@@ -2950,8 +2993,10 @@ pub(crate) fn run_recruit_with_gate(
     let cli = Cli::try_parse_from(argv)
         .map_err(|e| anyhow::anyhow!("internal: bad arguments for `ovasm {name}`: {e}"))?;
     match cli.command {
-        Command::Find(FindCommand::Recruit(args)) => recruit_with_gate(args, precomputed_gate, retain_assembly_pools)
-            .with_context(|| format!("`ovasm {name}` failed")),
+        Command::Find(FindCommand::Recruit(args)) => {
+            recruit_with_gate(args, precomputed_gate, retain_assembly_pools, prebuilt_replay)
+                .with_context(|| format!("`ovasm {name}` failed"))
+        }
         other => dispatch(other)
             .with_context(|| format!("`ovasm {name}` failed"))
             .map(|()| recruit::RecruitmentEvidence::default()),
@@ -2959,13 +3004,14 @@ pub(crate) fn run_recruit_with_gate(
 }
 
 fn recruit(args: RecruitArgs) -> Result<()> {
-    recruit_with_gate(args, None, false).map(|_| ())
+    recruit_with_gate(args, None, false, None).map(|_| ())
 }
 
 fn recruit_with_gate(
     args: RecruitArgs,
     precomputed_gate: Option<crate::seedfree::DepthGate>,
     retain_assembly_pools: bool,
+    prebuilt_replay: Option<crate::replay::Replay>,
 ) -> Result<recruit::RecruitmentEvidence> {
     if let Some(m) = args.max_read_methylation {
         anyhow::ensure!((0.0..=1.0).contains(&m), "--max-read-methylation must be in [0, 1]");
@@ -3089,6 +3135,7 @@ fn recruit_with_gate(
             genome_size: args.genome_size,
             growth_bound: None,
             precomputed_gate,
+            prebuilt_replay,
         },
         args.frontier_audit,
         args.read_admission_manifest.as_deref(),

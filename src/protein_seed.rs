@@ -1531,6 +1531,22 @@ pub fn run_with_gate(
     out_dir: &Path,
     mode: SeedMode,
 ) -> Result<(ProteinSeedReport, DepthGate)> {
+    run_with_gate_and_replay(inputs, panel, p, want, out_dir, mode, None, None)
+}
+
+/// Run protein-seed discovery reading from an already-built `Replay` + `GateSketch` when
+/// supplied to avoid redundant `.fastq.gz` decompression passes.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_gate_and_replay(
+    inputs: &[PathBuf],
+    panel: &Panel,
+    p: &ProteinSeedParams,
+    want: &[&'static str],
+    out_dir: &Path,
+    mode: SeedMode,
+    replay: Option<&crate::replay::Replay>,
+    prebuilt_sketch: Option<crate::seedfree::GateSketch>,
+) -> Result<(ProteinSeedReport, DepthGate)> {
     let t0 = Instant::now();
     let audit_gene_sets = mode != SeedMode::Legacy;
     let paired_candidates = mode == SeedMode::PairedCandidates;
@@ -1545,8 +1561,15 @@ pub fn run_with_gate(
     } else {
         std::fs::create_dir_all(out_dir)?;
     }
-    // passes 1-2: the depth sketch and the nuclear peak
-    let mut gate = DepthGate::long_reads(inputs)?;
+    // passes 1-2: the depth sketch and the nuclear peak (from shared cache/sketch when supplied)
+    let mut gate = match (replay, prebuilt_sketch) {
+        (Some(cache), Some(s)) => {
+            DepthGate::long_reads_from_sketch(s, || cache.sequences(), "shared cache and sketch")?
+        }
+        (Some(cache), None) => DepthGate::long_reads_from(|| cache.sequences(), "shared cache")?,
+        (None, Some(s)) => DepthGate::long_reads_from_sketch(s, || read_batches(inputs), "inputs and sketch")?,
+        (None, None) => DepthGate::long_reads(inputs)?,
+    };
     match (p.nuclear_depth, p.genome_size) {
         (Some(d), _) => gate.set_nuclear_depth(d, "given"),
         (None, Some(g)) => {
@@ -1569,7 +1592,7 @@ pub fn run_with_gate(
         gate.set_depth_fold(f);
     }
     // pass 3: organelle-like reads, their median depths, and (for land plants) Pillar 2 conserved
-    // mitochondrial RNA/non-coding 21-mer reservoir in a single pass over the inputs.
+    // mitochondrial RNA/non-coding 21-mer reservoir in a single pass over the cache or inputs.
     let collect_p2 = panel.organelle_gene_count("plastid") > 0
         && !paired_candidates
         && want.contains(&"mitochondrion");
@@ -1578,7 +1601,10 @@ pub fn run_with_gate(
     } else {
         (rustc_hash::FxHashSet::default(), rustc_hash::FxHashSet::default())
     };
-    let (rx, reader) = read_batches(inputs);
+    let (rx, reader) = match replay {
+        Some(cache) => cache.sequences(),
+        None => read_batches(inputs),
+    };
     let mut liked: Vec<(u64, f64, u64)> = Vec::new();
     let mut p2_reservoir = ConservedMtReservoir::default();
     let mut reads = 0u64;
@@ -1642,17 +1668,37 @@ pub fn run_with_gate(
         let picked = sample_reads(&candidates, peaks.len(), p.sample);
         drop(candidates);
         if !picked.is_empty() {
-            let (rx, reader) = read_batches(inputs);
-            let mut ordinal = 0u64;
-            for batch in rx {
-                let first = ordinal;
-                ordinal += batch.len() as u64;
-                let mine = batch.into_iter().enumerate()
-                    .filter_map(|(i, r)| picked.get(&(first + i as u64)).map(|&c| (c, r)))
-                    .collect();
-                scanned.extend(scan_records(mine, panel, p));
+            if let Some(cache) = replay {
+                let (rx, reader) = cache.batches_lazy();
+                let mut ordinal = 0u64;
+                for batch in rx {
+                    let first = ordinal;
+                    ordinal += batch.len() as u64;
+                    let mine = batch
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(i, mut entry)| {
+                            let c = *picked.get(&(first + i as u64))?;
+                            entry.ensure_seq();
+                            Some((c, entry.rec))
+                        })
+                        .collect();
+                    scanned.extend(scan_records(mine, panel, p));
+                }
+                reader.join().expect("reader thread panicked")?;
+            } else {
+                let (rx, reader) = read_batches(inputs);
+                let mut ordinal = 0u64;
+                for batch in rx {
+                    let first = ordinal;
+                    ordinal += batch.len() as u64;
+                    let mine = batch.into_iter().enumerate()
+                        .filter_map(|(i, r)| picked.get(&(first + i as u64)).map(|&c| (c, r)))
+                        .collect();
+                    scanned.extend(scan_records(mine, panel, p));
+                }
+                reader.join().expect("reader thread panicked")?;
             }
-            reader.join().expect("reader thread panicked")?;
         }
     }
     let mut stable_reports = stable_reports.into_iter();
@@ -1937,7 +1983,7 @@ pub fn run_with_gate(
     let whole_read_scan = if missing.is_empty() || paired_candidates {
         None
     } else {
-        let w = whole_read_seeds(inputs, panel, p, &missing, out_dir, &gate, audit_gene_sets)?;
+        let w = whole_read_seeds(inputs, replay, panel, p, &missing, out_dir, &gate, audit_gene_sets)?;
         for (&o, &n) in &w.0.seed_reads {
             if n > 0 {
                 seeds.insert(o, out_dir.join(format!("protein_seeds.{o}.fasta")));
@@ -2082,6 +2128,7 @@ impl WholeReadAudit {
 /// Scan each read with the existing fallback qualifier, then handle eligible crops in input order.
 fn scan_whole_read_hits(
     inputs: &[PathBuf],
+    replay: Option<&crate::replay::Replay>,
     panel: &Panel,
     p: &ProteinSeedParams,
     organelles: &[&'static str],
@@ -2094,7 +2141,10 @@ fn scan_whole_read_hits(
         min_hits: p.panel.min_hits.max(WHOLE_READ_MIN_HITS),
         ..p.panel.clone()
     };
-    let (rx, reader) = read_batches(inputs);
+    let (rx, reader) = match replay {
+        Some(cache) => cache.sequences(),
+        None => read_batches(inputs),
+    };
     for batch in rx {
         reads += batch.len() as u64;
         bases += batch.iter().map(|r| r.seq.len() as u64).sum::<u64>();
@@ -2170,6 +2220,7 @@ fn write_seed_crop(
 /// Whole reads as seeds for roles without a called depth cluster.
 fn whole_read_seeds(
     inputs: &[PathBuf],
+    replay: Option<&crate::replay::Replay>,
     panel: &Panel,
     p: &ProteinSeedParams,
     organelles: &[&'static str],
@@ -2200,7 +2251,7 @@ fn whole_read_seeds(
     let path_for = |class| out_dir.join(format!("protein_seeds.{class}.fasta"));
     let draft_for = |class| out_dir.join(format!(".protein_seeds.{class}.cohort.tmp"));
     let (reads, bases, paired_gene_evidence) = scan_whole_read_hits(
-        inputs, panel, p, organelles, audit_gene_sets,
+        inputs, replay, panel, p, organelles, audit_gene_sets,
         |read, WholeReadHit { class, lo, hi }| {
             let (admitted, median) = scan.consider_seed(gate, class, &read.seq[lo..hi]);
             if let Some(d) = median.filter(|&d| floor.is_some_and(|f| d >= f)) {
@@ -2482,7 +2533,7 @@ pub fn run_whole_read_candidates(
             }
         }
         let (reads, bases, paired_gene_evidence) = scan_whole_read_hits(
-            inputs, panel, p, want, true,
+            inputs, None, panel, p, want, true,
             |read, WholeReadHit { class, lo, hi }| {
                 let role = roles.get_mut(class).expect("candidate role was requested");
                 role.eligible_records += 1;
