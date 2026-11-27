@@ -18,7 +18,9 @@ use anyhow::{bail, Context, Result};
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 
-use crate::evidence::backbone_hits::{SliceGraph, SliceSource, SliceSpec};
+#[cfg(test)]
+use crate::evidence::backbone_hits::SliceSource;
+use crate::evidence::backbone_hits::{SliceGraph, SliceSpec};
 use crate::evidence::{self, EvidenceParams, Graph, JunctionWitness, Oriented};
 use crate::kmer::CanonicalKmers;
 
@@ -489,19 +491,18 @@ where
         return Ok(report);
     }
     let sg = hypothesis_slices(&g, &repeats, p.flank);
-    let counts = evidence::junction_support_slices(&sg, inputs, &p, nuclear_flanked)?;
+    let counts = evidence::junction_support_slices(&sg, inputs, &p, nuclear_flanked, |link| {
+        (link & 3) >= 2
+    })?;
     report.records_scanned = counts.records_scanned;
     report.unique_records = counts.unique_records;
-    let eligible = |i: usize| {
-        counts.witnesses[i]
-            .iter()
-            .filter(|r| !r.nuclear_flanked)
-            .count() as u64
-    };
     let mut bridges = Vec::new();
     for (index, r) in repeats.iter().enumerate() {
-        let normal = [eligible(index * 4), eligible(index * 4 + 1)];
-        let alternative = [eligible(index * 4 + 2), eligible(index * 4 + 3)];
+        let normal = [counts.eligible_counts[index * 4], counts.eligible_counts[index * 4 + 1]];
+        let alternative = [
+            counts.eligible_counts[index * 4 + 2],
+            counts.eligible_counts[index * 4 + 3],
+        ];
         let nuclear = [
             counts.witnesses[index * 4 + 2].len() as u64 - alternative[0],
             counts.witnesses[index * 4 + 3].len() as u64 - alternative[1],

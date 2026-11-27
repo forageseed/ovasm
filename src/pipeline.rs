@@ -2989,6 +2989,7 @@ fn rescue_autonomous_closed_circles(
     vet: &MtVetContext<'_>,
     primary_molecules: &Path,
     sub_dir: &Path,
+    retained_replay_dir: Option<&Path>,
 ) -> Result<Option<(PathBuf, usize, u64)>> {
     use rayon::prelude::*;
     let (d_mt, d_nuc) = (vet.d_mt, vet.d_nuc);
@@ -3025,75 +3026,104 @@ fn rescue_autonomous_closed_circles(
     let mut w = BufWriter::with_capacity(1 << 20, fs::File::create(&cand_fq)?);
     let mut pw = BufWriter::with_capacity(1 << 20, fs::File::create(&open_pool_fq)?);
     let (mut cand_reads, mut cand_bases) = (0u64, 0u64);
-    let (rx, reader) = crate::recruit::read_batches(&cfg.reads);
-    for batch in rx {
-        let classified: Vec<(u8, &crate::recruit::Rec)> = batch
-            .par_iter()
-            .filter_map(|r| {
-                if r.seq.len() < 1_000 {
-                    return None;
-                }
-                let prof = vet.gate.profile_detailed_at(&r.seq, eval_min_d)?;
-                let maybe_cand = prof.organelle_like && (lo_d..=hi_d).contains(&prof.median);
-                let maybe_pool = (pool_lo..=3.0 * d_mt).contains(&prof.median)
-                    && (prof.organelle_like || prof.median >= 0.55 * d_mt);
-                if !maybe_cand && !maybe_pool {
-                    return None;
-                }
-                if crate::protein_seed::has_nuclear_rdna_signature(&r.seq) {
-                    return None;
-                }
-                let mut tot = 0usize;
-                let mut hit = 0usize;
-                let mut dist = FxHashSet::default();
-                known_bait.scan_masks(&r.seq, |_, mask| {
-                    tot += 1;
-                    if mask != 0 {
-                        hit += 1;
-                    }
-                });
-                if tot == 0 {
-                    return None;
-                }
-                let known_frac = hit as f64 / tot as f64;
-                if known_frac >= 0.70 {
-                    return None;
-                }
-                for (_, km) in crate::kmer::CanonicalKmers::new(&r.seq, 21) {
-                    dist.insert(km);
-                }
-                let comp_frac = dist.len() as f64 / tot as f64;
-                if comp_frac < 0.80 {
-                    return None;
-                }
-                if known_frac < 0.15 && comp_frac >= 0.82 && maybe_cand {
-                    Some((1u8, r))
-                } else if maybe_pool {
-                    Some((2u8, r))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for (cls, r) in classified {
-            if keep_frac < 1.0 {
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                std::hash::Hash::hash(&r.id, &mut h);
-                let u = (std::hash::Hasher::finish(&h) as f64) / (u64::MAX as f64);
-                if u >= keep_frac {
-                    continue;
-                }
+    let classify_read = |seq: &[u8]| -> Option<u8> {
+        if seq.len() < 1_000 {
+            return None;
+        }
+        let prof = vet.gate.profile_detailed_at(seq, eval_min_d)?;
+        let maybe_cand = prof.organelle_like && (lo_d..=hi_d).contains(&prof.median);
+        let maybe_pool = (pool_lo..=3.0 * d_mt).contains(&prof.median)
+            && (prof.organelle_like || prof.median >= 0.55 * d_mt);
+        if !maybe_cand && !maybe_pool {
+            return None;
+        }
+        if crate::protein_seed::has_nuclear_rdna_signature(seq) {
+            return None;
+        }
+        let mut tot = 0usize;
+        let mut hit = 0usize;
+        let mut dist = FxHashSet::default();
+        known_bait.scan_masks(seq, |_, mask| {
+            tot += 1;
+            if mask != 0 {
+                hit += 1;
             }
-            if cls == 1 {
-                replicate::write_fastq_record(&mut w, &r.id, &r.seq, r.qual.as_deref())?;
-                cand_reads += 1;
-                cand_bases += r.seq.len() as u64;
-            } else {
-                replicate::write_fastq_record(&mut pw, &r.id, &r.seq, r.qual.as_deref())?;
+        });
+        if tot == 0 {
+            return None;
+        }
+        let known_frac = hit as f64 / tot as f64;
+        if known_frac >= 0.70 {
+            return None;
+        }
+        for (_, km) in crate::kmer::CanonicalKmers::new(seq, 21) {
+            dist.insert(km);
+        }
+        let comp_frac = dist.len() as f64 / tot as f64;
+        if comp_frac < 0.80 {
+            return None;
+        }
+        if known_frac < 0.15 && comp_frac >= 0.82 && maybe_cand {
+            Some(1u8)
+        } else if maybe_pool {
+            Some(2u8)
+        } else {
+            None
+        }
+    };
+    let mut emit_classified = |cls: u8, id: &[u8], seq: &[u8], qual: Option<&[u8]>| -> Result<()> {
+        if keep_frac < 1.0 {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(id, &mut h);
+            let u = (std::hash::Hasher::finish(&h) as f64) / (u64::MAX as f64);
+            if u >= keep_frac {
+                return Ok(());
             }
         }
+        if cls == 1 {
+            replicate::write_fastq_record(&mut w, id, seq, qual)?;
+            cand_reads += 1;
+            cand_bases += seq.len() as u64;
+        } else {
+            replicate::write_fastq_record(&mut pw, id, seq, qual)?;
+        }
+        Ok(())
+    };
+    if let Some(replay) = retained_replay_dir.and_then(|dir| crate::replay::Replay::open_ready(dir.to_path_buf()).ok()) {
+        let (rx, reader) = replay.batches_lazy();
+        for batch in rx {
+            let classified: Vec<Option<(u8, Vec<u8>)>> = batch
+                .par_iter()
+                .map(|e| {
+                    if e.len < 1_000 {
+                        return None;
+                    }
+                    let slot = std::cell::OnceCell::new();
+                    let seq = e.seq_or(&slot);
+                    let cls = classify_read(seq)?;
+                    Some((cls, seq.to_vec()))
+                })
+                .collect();
+            for (e, hit) in batch.iter().zip(classified) {
+                if let Some((cls, seq)) = hit {
+                    emit_classified(cls, &e.rec.id, &seq, None)?;
+                }
+            }
+        }
+        reader.join().expect("replay cache reader panicked")?;
+    } else {
+        let (rx, reader) = crate::recruit::read_batches(&cfg.reads);
+        for batch in rx {
+            let classified: Vec<(u8, &crate::recruit::Rec)> = batch
+                .par_iter()
+                .filter_map(|r| classify_read(&r.seq).map(|cls| (cls, r)))
+                .collect();
+            for (cls, r) in classified {
+                emit_classified(cls, &r.id, &r.seq, r.qual.as_deref())?;
+            }
+        }
+        reader.join().expect("reader thread panicked")?;
     }
-    reader.join().expect("reader thread panicked")?;
     w.flush()?;
     pw.flush()?;
 
@@ -4175,7 +4205,7 @@ fn shallow_gate_retry(
         let mut plastid_bait = crate::graph_end_addback::Words::default();
         let mut recruited = recruit_all(&c, &[organelle], &mut files, &mut gate, &mut plastid_bait)?;
         let r = recruited.remove(organelle).expect("one entry per organelle")?;
-        assemble_organelle(&c, organelle, &r, &c.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, &[], gate.as_deref(), None)
+        assemble_organelle(&c, organelle, &r, &c.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, &[], gate.as_deref(), None, None)
     };
     let mut open = 0;
     let (mut report, retry) = staged_run(
@@ -4480,6 +4510,7 @@ fn assemble_organelle(
     other_reads: &[PathBuf],
     shared_gate: Option<&crate::seedfree::DepthGate>,
     finished_plastid: Option<&FinishedPlastid<'_>>,
+    retained_replay_dir: Option<&Path>,
 ) -> Result<Value> {
     let t0 = Instant::now();
     let overall_guard = StageGuard::start(format!("assemble_{organelle}"));
@@ -4721,6 +4752,7 @@ fn assemble_organelle(
             &vet,
             &dir.join("molecules.fasta"),
             &sub_auto,
+            retained_replay_dir,
         )? {
             log(&format!(
                 "tri-seed autonomous rescue: found {n_circ} closed non-coding mitochondrial circle(s) ({bp_circ} bp); merging into assembly"
@@ -5606,6 +5638,16 @@ pub(crate) fn run_with_sr_evidence_floor(cfg: &RunConfig, sr_min_graph_bases: Op
     run_with_experimental_deep_bubble(cfg, sr_min_graph_bases, None)
 }
 
+struct RetainedReplayCache(Option<PathBuf>);
+
+impl Drop for RetainedReplayCache {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = crate::replay::Replay::remove_dir(&dir);
+        }
+    }
+}
+
 pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_bases: Option<u64>, experimental_deep_bubble_fraction: Option<f64>) -> Result<Value> {
     if let Some(f) = experimental_deep_bubble_fraction {
         if cfg.read_type != ReadType::Sr || !(f > 0.0 && f <= 1.0) { bail!("experimental deep bubble fraction requires short reads and a value in (0, 1]"); }
@@ -5614,6 +5656,23 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
     let pipeline_guard = StageGuard::start("pipeline");
     validate(cfg)?;
     fs::create_dir_all(&cfg.out)?;
+    let retained_replay_dir = if cfg.read_type == ReadType::Hifi
+        && cfg.gated_recruit
+        && !cfg.keep_recruit_qualities
+    {
+        cfg.shared_replay
+            .as_ref()
+            .and_then(|m| m.lock().ok())
+            .and_then(|mut g| {
+                g.as_mut().map(|r| {
+                    r.set_defer_remove(true);
+                    r.dir().to_path_buf()
+                })
+            })
+    } else {
+        None
+    };
+    let _retained_replay = RetainedReplayCache(retained_replay_dir.clone());
     let organelles: &[&'static str] = match cfg.organelle {
         OrganelleChoice::Mitochondrion => &["mitochondrion"],
         OrganelleChoice::Plastid => &["plastid"],
@@ -5669,7 +5728,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
         let r = recruited
             .remove(organelle)
             .expect("one entry per organelle")?;
-        return assemble_organelle(cfg, organelle, &r, &cfg.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, &[], shared_gate.as_deref(), None);
+        return assemble_organelle(cfg, organelle, &r, &cfg.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, &[], shared_gate.as_deref(), None, retained_replay_dir.as_deref());
     }
     let mut results = Map::new();
     let mut failed = Vec::new();
@@ -5689,7 +5748,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
             .remove(organelle)
             .expect("one entry per organelle")
             .and_then(|r| {
-                assemble_organelle(cfg, organelle, &r, &cfg.out.join(organelle), files.clone(), sr_min_graph_bases, experimental_deep_bubble_fraction, &other_reads, shared_gate.as_deref(), finished_plastid.as_ref())
+                assemble_organelle(cfg, organelle, &r, &cfg.out.join(organelle), files.clone(), sr_min_graph_bases, experimental_deep_bubble_fraction, &other_reads, shared_gate.as_deref(), finished_plastid.as_ref(), retained_replay_dir.as_deref())
             });
         match result {
             Ok(report) => {
@@ -7366,7 +7425,7 @@ mod tests {
             discovered: true,
             recruitment: Value::Null,
         };
-        let s = assemble_organelle(&cfg, "mitochondrion", &recruited, &cfg.out, BTreeMap::new(), None, None, &[], None, None)
+        let s = assemble_organelle(&cfg, "mitochondrion", &recruited, &cfg.out, BTreeMap::new(), None, None, &[], None, None, None)
             .unwrap();
         let filter = &s["component_filter"];
         assert_eq!(filter["kept_components"], json!(1), "{filter}");

@@ -109,20 +109,24 @@ struct Hit {
     same: bool,
 }
 
-/// A junction of one forward slice: backbone k-mer starts [`first`, `last`], P = q + `shift`.
+/// Deduplicated junctions of one forward slice sharing identical window geometry and coordinates.
 #[derive(Clone, Copy)]
-struct Window {
+struct UniqueWindow {
     first: i64,
     last: i64,
     shift: i64,
-    junction: u32,
+    template: u32,
+    members_start: u32,
+    members_end: u32,
 }
 
-/// A junction of one split/reversed slice indexed by its left run's backbone coordinates.
+/// A junction of two split/reversed runs indexed by both runs' backbone coordinates.
 #[derive(Clone, Copy)]
 struct SplitWindow {
     first: i64,
     last: i64,
+    r1_first: i64,
+    r1_last: i64,
     junction: u32,
 }
 
@@ -132,13 +136,13 @@ pub(crate) struct Layout {
     runs: Vec<Vec<Run>>,
     /// backbone canonical k-mer -> (segment, start, the k-mer's forward strand is canonical)
     index: FxHashMap<u64, Vec<(u32, u32, bool)>>,
-    /// junctions of one forward slice, per backbone segment, by `first`
-    windows: FxHashMap<usize, Vec<Window>>,
+    /// deduplicated junctions of one forward slice, per backbone segment, by `first`
+    windows: FxHashMap<usize, Vec<UniqueWindow>>,
+    window_members: Vec<u32>,
     longest: FxHashMap<usize, i64>,
-    /// split/reversed junctions indexed by their first run's `(segment, forward)` and backbone `[first, last]`
-    split_windows: FxHashMap<(usize, bool), Vec<SplitWindow>>,
-    split_longest: FxHashMap<(usize, bool), i64>,
-    /// fallback for any degenerate split junction without a left run covering `r0.q0 == 0`
+    /// split/reversed 2-run junctions indexed by `(r0_seg, r0_fwd, r1_seg, r1_fwd)` and bounding intervals
+    split_windows: FxHashMap<(usize, bool, usize, bool), (i64, Vec<SplitWindow>)>,
+    /// fallback for any split junction not fitting the 2-run `(r0, r1)` shape
     split_always: Vec<u32>,
 }
 
@@ -301,49 +305,95 @@ impl Layout {
                 index.entry(kmer).or_default().push((segment as u32, pos as u32, fwd));
             }
         }
-        let (mut windows, mut split_windows, mut split_always): (
-            FxHashMap<usize, Vec<Window>>,
-            FxHashMap<(usize, bool), Vec<SplitWindow>>,
+        #[allow(clippy::type_complexity)]
+        let mut raw_windows: FxHashMap<
+            (usize, i64, i64, i64, usize, usize, i64, i64),
             Vec<u32>,
-        ) = Default::default();
+        > = FxHashMap::default();
+        let mut split_bins: FxHashMap<(usize, bool, usize, bool), Vec<SplitWindow>> =
+            FxHashMap::default();
+        let mut split_always: Vec<u32> = Vec::new();
         for (ji, list) in runs.iter().enumerate() {
+            let j = &junctions[ji];
             match list.as_slice() {
                 [] => {}
-                [r] if r.forward => windows.entry(r.segment).or_default().push(Window {
-                    first: r.p(r.q0),
-                    last: r.p(r.q1),
-                    shift: r.shift,
-                    junction: ji as u32,
-                }),
-                _ => {
-                    let unique_left_end =
-                        junctions[ji].left_len as i64 - junctions[ji].overlap as i64;
-                    let r0 = list[0];
-                    if r0.q0 == 0 && r0.q1 >= unique_left_end - ki {
-                        if let Some((first, last)) = r0.p_range(0, unique_left_end - ki) {
-                            split_windows.entry((r0.segment, r0.forward)).or_default().push(
-                                SplitWindow {
+                [r] if r.forward => {
+                    raw_windows
+                        .entry((
+                            r.segment,
+                            r.p(r.q0),
+                            r.p(r.q1),
+                            r.shift,
+                            j.left_len,
+                            j.overlap,
+                            j.anchor_left,
+                            j.anchor_right,
+                        ))
+                        .or_default()
+                        .push(ji as u32);
+                }
+                [r0, r1] => {
+                    let joint = j.left_len as i64;
+                    let unique_left_end = joint - j.overlap as i64;
+                    let last = r0.q1.max(r1.q1);
+                    let mut binned = false;
+                    if r0.q0 == 0 && r0.q1 >= unique_left_end - ki && r0.q1 < joint {
+                        if let (Some((first, last_p0)), Some((r1_first, r1_last))) = (
+                            r0.p_range(0, unique_left_end - ki),
+                            r1.p_range(joint, last),
+                        ) {
+                            split_bins
+                                .entry((r0.segment, r0.forward, r1.segment, r1.forward))
+                                .or_default()
+                                .push(SplitWindow {
                                     first,
-                                    last,
+                                    last: last_p0,
+                                    r1_first,
+                                    r1_last,
                                     junction: ji as u32,
-                                },
-                            );
+                                });
+                            binned = true;
                         }
-                    } else if unique_left_end >= ki {
+                    }
+                    if !binned && unique_left_end >= ki {
+                        split_always.push(ji as u32);
+                    }
+                }
+                _ => {
+                    let unique_left_end = j.left_len as i64 - j.overlap as i64;
+                    if unique_left_end >= ki {
                         split_always.push(ji as u32);
                     }
                 }
             }
         }
+        let mut windows: FxHashMap<usize, Vec<UniqueWindow>> = FxHashMap::default();
+        let mut window_members: Vec<u32> = Vec::new();
+        let mut raw_entries: Vec<_> = raw_windows.into_iter().collect();
+        raw_entries.sort_unstable_by_key(|(k, ms)| (k.0, k.1, ms[0]));
+        for ((segment, first, last, shift, _, _, _, _), members) in raw_entries {
+            let start = window_members.len() as u32;
+            let template = members[0];
+            window_members.extend_from_slice(&members);
+            windows.entry(segment).or_default().push(UniqueWindow {
+                first,
+                last,
+                shift,
+                template,
+                members_start: start,
+                members_end: window_members.len() as u32,
+            });
+        }
         let mut longest = FxHashMap::default();
         for (&segment, w) in windows.iter_mut() {
-            w.sort_unstable_by_key(|w| (w.first, w.junction));
+            w.sort_unstable_by_key(|w| (w.first, w.template));
             longest.insert(segment, w.iter().map(|w| w.last - w.first).max().unwrap_or(0));
         }
-        let mut split_longest = FxHashMap::default();
-        for (&key, sw) in split_windows.iter_mut() {
+        let mut split_windows = FxHashMap::default();
+        for (key, mut sw) in split_bins {
             sw.sort_unstable_by_key(|w| (w.first, w.junction));
-            split_longest.insert(key, sw.iter().map(|w| w.last - w.first).max().unwrap_or(0));
+            let sw_longest = sw.iter().map(|w| w.last - w.first).max().unwrap_or(0);
+            split_windows.insert(key, (sw_longest, sw));
         }
         Ok(Layout {
             k,
@@ -351,9 +401,9 @@ impl Layout {
             runs,
             index,
             windows,
+            window_members,
             longest,
             split_windows,
-            split_longest,
             split_always,
         })
     }
@@ -387,29 +437,36 @@ impl Layout {
                 }
             }
         }
-        let mut best: FxHashMap<(u32, bool), BestChain> = FxHashMap::default();
+        let mut best: FxHashMap<(usize, u32, bool), BestChain> = FxHashMap::default();
         let mut scratch = Scratch::default();
         let mut split_candidates: Vec<(u32, bool)> = Vec::new();
         for (&(segment, same), c) in &chains {
             if let Some(windows) = self.windows.get(&segment) {
-                self.forward_windows(c, same, windows, self.longest[&segment], k, p, &mut best, &mut scratch);
+                self.forward_windows(segment, c, same, windows, self.longest[&segment], k, p, &mut best, &mut scratch);
             }
-            for r0_forward in [true, false] {
-                let Some(sws) = self.split_windows.get(&(segment, r0_forward)) else {
+        }
+        for (&(r0_seg, r0_fwd, r1_seg, r1_fwd), (longest, sws)) in &self.split_windows {
+            for along in [false, true] {
+                let (Some(c0), Some(c1)) = (
+                    chains.get(&(r0_seg, along == r0_fwd)),
+                    chains.get(&(r1_seg, along == r1_fwd)),
+                ) else {
                     continue;
                 };
-                let longest = self.split_longest[&(segment, r0_forward)];
-                let along = same == r0_forward;
-                for chain in &c.chains {
+                for chain in &c0.chains {
                     if chain.range.len() < p.min_side_hits {
                         continue;
                     }
-                    let from = sws.partition_point(|w| w.first < chain.pmin - longest);
+                    let from = sws.partition_point(|w| w.first < chain.pmin - *longest);
                     for w in &sws[from..] {
                         if w.first > chain.pmax {
                             break;
                         }
-                        if w.last < chain.pmin {
+                        if w.last < chain.pmin
+                            || w.r1_last < c1.pmin_all
+                            || w.r1_first > c1.pmax_all
+                            || !c1.has_overlap(w.r1_first, w.r1_last)
+                        {
                             continue;
                         }
                         split_candidates.push((w.junction, along));
@@ -427,8 +484,14 @@ impl Layout {
         for (ji, along) in split_candidates {
             out.extend(self.split_junction(ji, along, &chains, k, p, &mut scratch));
         }
-        for ((ji, along), b) in &best {
-            out.extend(b.crossing(&self.junctions[*ji as usize], *along));
+        for ((segment, uw_idx, along), b) in &best {
+            let uw = &self.windows[segment][*uw_idx as usize];
+            if let Some(mut base) = b.crossing(&self.junctions[uw.template as usize], *along) {
+                for &ji in &self.window_members[uw.members_start as usize..uw.members_end as usize] {
+                    base.link = self.junctions[ji as usize].link;
+                    out.push(base);
+                }
+            }
         }
         out.sort_unstable_by_key(|c| (c.link, c.along));
         out
@@ -444,13 +507,14 @@ impl Layout {
     #[allow(clippy::too_many_arguments)]
     fn forward_windows(
         &self,
+        segment: usize,
         c: &Chains,
         same: bool,
-        windows: &[Window],
+        windows: &[UniqueWindow],
         longest: i64,
         k: i64,
         p: &EvidenceParams,
-        best: &mut FxHashMap<(u32, bool), BestChain>,
+        best: &mut FxHashMap<(usize, u32, bool), BestChain>,
         s: &mut Scratch,
     ) {
         let along = same;
@@ -459,16 +523,19 @@ impl Layout {
                 continue;
             }
             let from = windows.partition_point(|w| w.first < chain.pmin - longest);
-            for w in &windows[from..] {
+            for (rel_idx, w) in windows[from..].iter().enumerate() {
                 if w.first > chain.pmax {
                     break;
                 }
                 if w.last < chain.pmin {
                     continue;
                 }
-                let junction = &self.junctions[w.junction as usize];
+                let junction = &self.junctions[w.template as usize];
                 let joint = junction.left_len as i64;
                 let unique_left_end = joint - junction.overlap as i64;
+                if chain.pmax < w.shift + joint || chain.pmin > w.shift + unique_left_end - k {
+                    continue;
+                }
                 let constant = if along { w.shift } else { k - w.shift };
                 s.items.clear();
                 s.diagonals.clear();
@@ -485,9 +552,16 @@ impl Layout {
                 if s.items.is_empty() {
                     continue;
                 }
-                // the pieces of one chain come in key order
-                let entry = best.entry((w.junction, along)).or_default();
-                offer_groups(s, junction, k, p, entry);
+                let uw_idx = (from + rel_idx) as u32;
+                if let Some(entry) = best.get_mut(&(segment, uw_idx, along)) {
+                    offer_groups(s, junction, k, p, entry);
+                } else {
+                    let mut entry = BestChain::default();
+                    offer_groups(s, junction, k, p, &mut entry);
+                    if entry.left > 0 {
+                        best.insert((segment, uw_idx, along), entry);
+                    }
+                }
             }
         }
     }
@@ -542,10 +616,10 @@ impl Layout {
 /// Offer the chains of one junction and orientation to `best`, in diagonal order: runs of the
 /// items (sorted by lowest diagonal) without a gap over `diag_tol`. Each item is one chain by
 /// itself, so in the sorted hits of the junction these runs are exactly `diagonal_chains`.
-fn offer_groups(s: &Scratch, junction: &Junction, k: i64, p: &EvidenceParams, best: &mut BestChain) {
+fn offer_groups(s: &mut Scratch, junction: &Junction, k: i64, p: &EvidenceParams, best: &mut BestChain) {
     let joint = junction.left_len as i64;
     let unique_left_end = joint - junction.overlap as i64;
-    let items = &s.items;
+    let Scratch { items, diagonals, diag_buf } = s;
     let mut start = 0;
     while start < items.len() {
         let mut end = start + 1;
@@ -569,18 +643,27 @@ fn offer_groups(s: &Scratch, junction: &Junction, k: i64, p: &EvidenceParams, be
         }
         let n: usize = group.iter().map(|x| x.n as usize).sum();
         best.offer(junction, k, (left, right, min_j, max_j), || {
-            let mut d: Vec<(i64, usize)> = group
-                .iter()
-                .flat_map(|x| s.diagonals[x.diagonals.start as usize..x.diagonals.end as usize].iter().copied())
-                .collect();
-            d.sort_unstable();
-            // the diagonal of hit n / 2 of the chain in (diagonal, q) order
             let mut rank = n / 2;
-            for (diag, m) in d {
-                if rank < m {
-                    return diag;
+            if group.len() == 1 {
+                let x = &group[0];
+                for &(diag, m) in &diagonals[x.diagonals.start as usize..x.diagonals.end as usize] {
+                    if rank < m {
+                        return diag;
+                    }
+                    rank -= m;
                 }
-                rank -= m;
+            } else {
+                diag_buf.clear();
+                for x in group {
+                    diag_buf.extend_from_slice(&diagonals[x.diagonals.start as usize..x.diagonals.end as usize]);
+                }
+                diag_buf.sort_unstable();
+                for &(diag, m) in diag_buf.iter() {
+                    if rank < m {
+                        return diag;
+                    }
+                    rank -= m;
+                }
             }
             unreachable!("the middle hit is one of the chain's {n}")
         });
@@ -617,6 +700,8 @@ struct Chains {
     chains: Vec<ChainInfo>,
     short: Vec<(i64, u32)>,
     long: Vec<u32>,
+    pmin_all: i64,
+    pmax_all: i64,
 }
 
 impl Chains {
@@ -656,7 +741,10 @@ impl Chains {
             start = end;
         }
         let (mut short, mut long) = (Vec::new(), Vec::new());
+        let (mut pmin_all, mut pmax_all) = (i64::MAX, i64::MIN);
         for (i, c) in chains.iter().enumerate() {
+            pmin_all = pmin_all.min(c.pmin);
+            pmax_all = pmax_all.max(c.pmax);
             if c.pmax - c.pmin <= SHORT_CHAIN {
                 short.push((c.pmin, i as u32));
             } else {
@@ -664,11 +752,30 @@ impl Chains {
             }
         }
         short.sort_unstable();
-        Chains { e, stretches, pieces, chains, short, long }
+        Chains { e, stretches, pieces, chains, short, long, pmin_all, pmax_all }
+    }
+
+    fn has_overlap(&self, lo: i64, hi: i64) -> bool {
+        if hi < self.pmin_all || lo > self.pmax_all {
+            return false;
+        }
+        let from = self.short.partition_point(|x| x.0 < lo - SHORT_CHAIN);
+        for x in self.short[from..].iter().take_while(|x| x.0 <= hi) {
+            if self.chains[x.1 as usize].pmax >= lo {
+                return true;
+            }
+        }
+        self.long.iter().any(|&i| {
+            let c = &self.chains[i as usize];
+            c.pmin <= hi && c.pmax >= lo
+        })
     }
 
     /// Each chain with starts on both sides of or inside [lo, hi] (in no particular order).
     fn over(&self, lo: i64, hi: i64, mut each: impl FnMut(&ChainInfo)) {
+        if hi < self.pmin_all || lo > self.pmax_all {
+            return;
+        }
         let from = self.short.partition_point(|x| x.0 < lo - SHORT_CHAIN);
         for x in self.short[from..].iter().take_while(|x| x.0 <= hi) {
             let c = &self.chains[x.1 as usize];
@@ -707,17 +814,21 @@ impl Chains {
             let (mut min_p, mut max_p) = (i64::MAX, i64::MIN);
             for st in &self.stretches[piece.stretches.start as usize..piece.stretches.end as usize] {
                 let e = &self.e[st.clone()];
+                if e[e.len() - 1].1 < window.0 || e[0].1 > window.1 {
+                    continue;
+                }
                 let lo = e.partition_point(|x| x.1 < window.0);
                 let hi = e.partition_point(|x| x.1 <= window.1);
                 if lo >= hi {
                     continue;
                 }
-                n += (hi - lo) as u32;
-                min_p = min_p.min(e[lo].1);
-                max_p = max_p.max(e[hi - 1].1);
-                nl += count_starts(e, left) as u32;
-                nr += count_starts(e, right) as u32;
-                s.diagonals.push((e[0].0 + constant, hi - lo));
+                let sub = &e[lo..hi];
+                n += sub.len() as u32;
+                min_p = min_p.min(sub[0].1);
+                max_p = max_p.max(sub[sub.len() - 1].1);
+                nl += count_starts(sub, left) as u32;
+                nr += count_starts(sub, right) as u32;
+                s.diagonals.push((e[0].0 + constant, sub.len()));
             }
             if n == 0 {
                 continue;
@@ -740,6 +851,9 @@ impl Chains {
 
 /// Hits of a key's stretch (sorted by P) with a start in [a, b]; none for a > b.
 fn count_starts(e: &[(i64, i64)], (a, b): (i64, i64)) -> usize {
+    if a > b {
+        return 0;
+    }
     e.partition_point(|x| x.1 <= b).saturating_sub(e.partition_point(|x| x.1 < a))
 }
 
@@ -762,6 +876,7 @@ struct Item {
 struct Scratch {
     items: Vec<Item>,
     diagonals: Vec<(i64, usize)>,
+    diag_buf: Vec<(i64, usize)>,
 }
 
 #[cfg(test)]
@@ -923,6 +1038,43 @@ mod tests {
             want.sort_unstable();
             let got: Vec<_> = layout.crossings(&read, &p).iter().map(key).collect();
             assert_eq!(got, want, "read {i}");
+        }
+    }
+
+    #[test]
+    fn dedup_forward_windows_and_two_run_split_filter_match_index() {
+        let p = crate::junctions::hifi_evidence();
+        let mut seed = 0x1234_abcd_5678_ef01;
+        let mut seq = random_seq(12_000, &mut seed);
+        let rep = revcomp(&seq[3_000..3_050]);
+        seq[8_000..8_050].copy_from_slice(&rep);
+        let backbone = Graph {
+            names: vec!["u0".into()],
+            seqs: vec![seq.clone()],
+            links: Vec::new(),
+            overlaps: Vec::new(),
+        };
+        let r_a = crate::junctions::InvertedRepeat { segment: 0, left: 3_000, right: 8_000, length: 50 };
+        let repeats = vec![r_a.clone(), r_a];
+        let (h, _) = crate::junctions::hypothesis_graph(&backbone, &repeats, p.flank);
+        let sg = crate::junctions::hypothesis_slices(&backbone, &repeats, p.flank);
+        let layout = Layout::new_from_slices(&sg, &p).unwrap();
+        let uws = layout.windows.get(&0).expect("forward windows");
+        assert!(uws.iter().any(|uw| uw.members_end - uw.members_start > 1), "identical forward windows deduplicated");
+        assert!(!layout.split_windows.is_empty(), "two-run split windows populated");
+        assert!(layout.split_always.is_empty(), "two-run split junctions avoid split_always");
+        let idx = build_index(&h, &p);
+        let mut alt = seq[..3_050].to_vec();
+        alt.extend_from_slice(&revcomp(&seq[3_000..8_000]));
+        alt.extend_from_slice(&seq[8_050..]);
+        for tmpl in [&seq, &alt] {
+            for i in 0..20 {
+                let read = read_from(tmpl, 4_500, i % 4, &mut seed);
+                let mut want: Vec<_> = crossings(&read, &idx, &p).iter().map(key).collect();
+                want.sort_unstable();
+                let got: Vec<_> = layout.crossings(&read, &p).iter().map(key).collect();
+                assert_eq!(got, want, "read {i}");
+            }
         }
     }
 }

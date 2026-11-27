@@ -856,6 +856,24 @@ pub(crate) fn assign(g: &Graph, cs: Vec<Crossing>, tol: f64) -> (Vec<Crossing>, 
     assign_with_lens(&g.links, &seg_lens, cs, tol)
 }
 
+fn find_group(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+fn unite_groups(parent: &mut [usize], a: usize, b: usize) {
+    let ra = find_group(parent, a);
+    let rb = find_group(parent, b);
+    if ra < rb {
+        parent[rb] = ra;
+    } else if rb < ra {
+        parent[ra] = rb;
+    }
+}
+
 fn assign_with_lens(
     links: &[(Oriented, Oriented)],
     seg_lens: &[usize],
@@ -865,25 +883,59 @@ fn assign_with_lens(
     const SAME_PLACE: i64 = 100;
     let ends = |c: &Crossing| crossing_ends_links(links, c);
     let n = cs.len();
-    let mut group: Vec<usize> = (0..n).collect();
-    for i in 0..n {
-        for j in i + 1..n {
-            let ((fi, ti), (fj, tj)) = (ends(&cs[i]), ends(&cs[j]));
-            let rival = cs[i].link != cs[j].link
-                && ((fi == fj && (cs[i].from_end - cs[j].from_end).abs() <= SAME_PLACE)
-                    || (ti == tj && (cs[i].to_start - cs[j].to_start).abs() <= SAME_PLACE));
-            if rival {
-                let (gi, gj) = (group[i], group[j]);
-                group.iter_mut().filter(|x| **x == gj).for_each(|x| *x = gi);
+    let mut parent: Vec<usize> = (0..n).collect();
+    if n > 1 {
+        let mut by_from: FxHashMap<Oriented, Vec<usize>> = FxHashMap::default();
+        let mut by_to: FxHashMap<Oriented, Vec<usize>> = FxHashMap::default();
+        for (i, c) in cs.iter().enumerate() {
+            let (fi, ti) = ends(c);
+            by_from.entry(fi).or_default().push(i);
+            by_to.entry(ti).or_default().push(i);
+        }
+        for mut bucket in by_from.into_values() {
+            if bucket.len() < 2 {
+                continue;
+            }
+            bucket.sort_unstable_by_key(|&i| cs[i].from_end);
+            for a in 0..bucket.len() {
+                let ia = bucket[a];
+                let pos_a = cs[ia].from_end;
+                for &ib in &bucket[a + 1..] {
+                    if cs[ib].from_end - pos_a > SAME_PLACE {
+                        break;
+                    }
+                    if cs[ia].link != cs[ib].link {
+                        unite_groups(&mut parent, ia, ib);
+                    }
+                }
+            }
+        }
+        for mut bucket in by_to.into_values() {
+            if bucket.len() < 2 {
+                continue;
+            }
+            bucket.sort_unstable_by_key(|&i| cs[i].to_start);
+            for a in 0..bucket.len() {
+                let ia = bucket[a];
+                let pos_a = cs[ia].to_start;
+                for &ib in &bucket[a + 1..] {
+                    if cs[ib].to_start - pos_a > SAME_PLACE {
+                        break;
+                    }
+                    if cs[ia].link != cs[ib].link {
+                        unite_groups(&mut parent, ia, ib);
+                    }
+                }
             }
         }
     }
+    let mut groups: Vec<Option<Vec<&Crossing>>> = vec![None; n];
+    for i in 0..n {
+        let root = find_group(&mut parent, i);
+        groups[root].get_or_insert_with(Vec::new).push(&cs[i]);
+    }
     let (mut kept, mut ambiguous) = (Vec::new(), Vec::new());
-    let mut ids: Vec<usize> = group.clone();
-    ids.sort_unstable();
-    ids.dedup();
-    for id in ids {
-        let members: Vec<&Crossing> = (0..n).filter(|&i| group[i] == id).map(|i| &cs[i]).collect();
+    for members in groups.into_iter().flatten() {
         if members.len() == 1 {
             kept.push(*members[0]);
             continue;
@@ -921,6 +973,7 @@ pub struct JunctionWitness {
 pub(crate) struct JunctionSupport {
     pub records_scanned: u64,
     pub unique_records: u64,
+    pub eligible_counts: Vec<u64>,
     pub witnesses: Vec<Vec<JunctionWitness>>,
     pub ambiguous_reads: Vec<u64>,
 }
@@ -941,19 +994,22 @@ const JUNCTION_MIN_SHARE: f32 = 0.5;
 /// `backbone`: the graph `g`'s segments are cut from, as (backbone, where each segment of `g`
 /// starts in it); the reads are then looked up on the backbone once (`backbone_hits`), with the
 /// same crossings. `OVASM_JUNCTION_INDEX=1` uses the per-junction index regardless.
-fn collect_junction_support<F, C>(
+fn collect_junction_support<F, C, K>(
     links: &[(Oriented, Oriented)],
     seg_lens: &[usize],
     inputs: &[PathBuf],
     p: &EvidenceParams,
     find_crossings: C,
     nuclear_flanked: F,
+    keep_witness: K,
 ) -> Result<JunctionSupport>
 where
     C: Fn(&[u8]) -> Vec<Crossing> + Sync,
     F: Fn(&crate::recruit::Rec, i64, i64) -> Result<bool> + Sync,
+    K: Fn(usize) -> bool + Sync,
 {
     use std::hash::Hasher;
+    let mut eligible_counts = vec![0u64; links.len()];
     let mut witnesses = vec![Vec::new(); links.len()];
     let mut ambiguous_reads = vec![0; links.len()];
     let mut seen: FxHashMap<Vec<u8>, (usize, u64)> = FxHashMap::default();
@@ -971,7 +1027,6 @@ where
                 if id.is_empty() {
                     bail!("junction evidence requires nonempty original read IDs");
                 }
-                let name = std::str::from_utf8(id)?.to_string();
                 let mut hash = rustc_hash::FxHasher::default();
                 hash.write(&r.seq.to_ascii_uppercase());
                 let mut close: Vec<Crossing> = find_crossings(&r.seq);
@@ -980,21 +1035,36 @@ where
                 // crossings of one link (both orientations) is its witness there
                 close.sort_unstable_by_key(|c| (c.link, c.along));
                 let (cs, ambiguous) = assign_with_lens(links, seg_lens, close, p.spacing_tol);
+                let mut name: Option<String> = None;
+                let mut per_link = rustc_hash::FxHashSet::default();
                 let mut rows = Vec::new();
                 for c in cs {
+                    if !per_link.insert(c.link) {
+                        continue;
+                    }
                     let source = nuclear_flanked(r, c.to_start, c.from_end)?;
-                    rows.push((
-                        c.link,
-                        JunctionWitness {
-                            read_id: name.clone(),
+                    let witness = if keep_witness(c.link) {
+                        let read_id = match &name {
+                            Some(n) => n.clone(),
+                            None => {
+                                let s = std::str::from_utf8(id)?.to_string();
+                                name = Some(s.clone());
+                                s
+                            }
+                        };
+                        Some(JunctionWitness {
+                            read_id,
                             read_length: r.seq.len(),
                             repeat_query_start: c.to_start,
                             repeat_query_end: c.from_end,
                             along: c.along,
                             collinear_hits: c.score,
                             nuclear_flanked: source,
-                        },
-                    ));
+                        })
+                    } else {
+                        None
+                    };
+                    rows.push((c.link, source, witness));
                 }
                 Ok((id.to_vec(), r.seq.len(), hash.finish(), rows, ambiguous))
             })
@@ -1007,9 +1077,11 @@ where
                 }
                 continue;
             }
-            let mut per_link = BTreeSet::new();
-            for (link, row) in rows {
-                if per_link.insert(link) {
+            for (link, source, row) in rows {
+                if !source {
+                    eligible_counts[link] += 1;
+                }
+                if let Some(row) = row {
                     witnesses[link].push(row);
                 }
             }
@@ -1024,19 +1096,22 @@ where
     Ok(JunctionSupport {
         records_scanned,
         unique_records: seen.len() as u64,
+        eligible_counts,
         witnesses,
         ambiguous_reads,
     })
 }
 
-pub(crate) fn junction_support_slices<F>(
+pub(crate) fn junction_support_slices<F, K>(
     sg: &backbone_hits::SliceGraph<'_>,
     inputs: &[PathBuf],
     p: &EvidenceParams,
     nuclear_flanked: F,
+    keep_witness: K,
 ) -> Result<JunctionSupport>
 where
     F: Fn(&crate::recruit::Rec, i64, i64) -> Result<bool> + Sync,
+    K: Fn(usize) -> bool + Sync,
 {
     let layout = std::env::var_os("OVASM_JUNCTION_INDEX")
         .is_none()
@@ -1051,6 +1126,7 @@ where
             p,
             |seq| layout.crossings(seq, p),
             nuclear_flanked,
+            keep_witness,
         );
     }
     let mat = sg.materialize();
@@ -1063,6 +1139,7 @@ where
         p,
         |seq| crossings(seq, &idx, p),
         nuclear_flanked,
+        keep_witness,
     )
 }
 
@@ -1096,6 +1173,7 @@ where
             (None, None) => unreachable!("an index is built without a backbone layout"),
         },
         nuclear_flanked,
+        |_| true,
     )
 }
 

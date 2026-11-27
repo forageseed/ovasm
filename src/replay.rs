@@ -45,6 +45,7 @@ impl Entry {
 pub struct Replay {
     dir: PathBuf,
     sequence: Option<BufWriter<File>>,
+    defer_remove: bool,
 
     pub ready: bool,
     pub prebuilt: bool,
@@ -140,13 +141,37 @@ impl Replay {
     /// This creates no writer, calls no remove method, and Replay has no Drop cleanup.
     #[cfg(test)]
     pub(crate) fn audit_completed_cache(dir: &Path) -> Result<Self> {
+        Self::open_ready(dir.to_path_buf())
+    }
+
+    /// Open a completed sequence cache for read-only lazy replay after `recruit` has finished.
+    pub fn open_ready(dir: PathBuf) -> Result<Self> {
         use std::io::{Seek, SeekFrom};
         let mut file = File::open(dir.join("sequence.bin"))?;
-        ensure!(file.metadata()?.len() >= 8, "incomplete audit cache");
+        ensure!(file.metadata()?.len() >= 8, "incomplete replay cache");
         file.seek(SeekFrom::End(-8))?;
-        ensure!(next_number(&mut file)? == 0, "audit cache has no terminal batch marker");
-        Ok(Self { dir: dir.to_path_buf(), sequence: None, ready: true, prebuilt: false,
+        ensure!(next_number(&mut file)? == 0, "replay cache has no terminal batch marker");
+        Ok(Self { dir, sequence: None, defer_remove: false, ready: true, prebuilt: false,
             calls: Vec::new(), cover_bounds: Vec::new(), extra_partial: Vec::new(), reclassified_reads: Vec::new() })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn set_defer_remove(&mut self, defer: bool) {
+        self.defer_remove = defer;
+    }
+
+    pub fn remove_dir(dir: &Path) -> Result<()> {
+        let seq_bin = dir.join("sequence.bin");
+        if seq_bin.exists() {
+            std::fs::remove_file(&seq_bin)?;
+        }
+        if dir.exists() {
+            std::fs::remove_dir(dir)?;
+        }
+        Ok(())
     }
 
     pub fn new(dir: &Path) -> Result<Self> {
@@ -170,6 +195,7 @@ impl Replay {
         Ok(Self {
             dir: dir.into(),
             sequence: Some(create("sequence.bin")?),
+            defer_remove: false,
             ready: false,
             prebuilt: false,
             calls: Vec::new(),
@@ -377,9 +403,10 @@ impl Replay {
 
     /// Called only after successful final output/report writing. Failed caches remain inspectable.
     pub fn remove(self) -> Result<()> {
-        std::fs::remove_file(self.dir.join("sequence.bin"))?;
-        std::fs::remove_dir(self.dir)?;
-        Ok(())
+        if self.defer_remove {
+            return Ok(());
+        }
+        Self::remove_dir(&self.dir)
     }
 }
 
