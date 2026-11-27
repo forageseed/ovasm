@@ -125,14 +125,14 @@ pub(crate) fn pool_calibration(molecules: &[(String, Vec<u8>)]) -> Words {
         .map(|(_, k)| k).collect()
 }
 
-/// Only physical graph ends. A linear representative can stop at an existing
-/// continuation because of phasing or copy choice; that is not an absent flank.
 /// Whether any open end is an MTPT candidate (a plastid-like tip with spaced mitochondrial
 /// variants): without one an MTPT-only round has nothing to collect.
 pub(crate) fn has_mtpt_tips(g: &Graph, open_ends: &[Oriented], plastid: &Words) -> bool {
     !Tips::with_mode(g, open_ends, plastid, false).mtpt.is_empty()
 }
 
+/// Only physical graph ends. A linear representative can stop at an existing
+/// continuation because of phasing or copy choice; that is not an absent flank.
 pub(crate) fn ends(g: &Graph) -> Vec<Oriented> {
     let mut outgoing = vec![[false; 2]; g.seqs.len()];
     for &(from, to) in &g.links {
@@ -365,6 +365,8 @@ impl Candidate {
 }
 
 
+fn is_zero_ends(n: &usize) -> bool { *n == 0 }
+
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct Report {
     pub open_ends: usize,
@@ -375,7 +377,12 @@ pub(crate) struct Report {
     pub bases: u64,
     pub cap_bases: u64,
     pub missing_bp_estimate: usize,
+    /// Written only for a selection with MTPT ends, so runs without one keep their audit as it was.
+    #[serde(skip_serializing_if = "is_zero_ends")]
     pub mtpt_supported_ends: usize,
+    /// The read floor those MTPT ends had to reach (`mtpt_min_reads`); with MTPT ends only.
+    #[serde(rename = "mtpt_min_reads", skip_serializing_if = "Option::is_none")]
+    pub mtpt_min_reads_used: Option<usize>,
     #[serde(skip)]
     mtpt_only: bool,
     #[serde(skip)]
@@ -496,6 +503,7 @@ fn select<'a>(candidates: &'a [Candidate], depth: f64, recruited_bases: u64, rep
         // the pool holds `mtpt_floor` such reads; the budget may have taken fewer of them
         (count >= MIN_READS && mtpt_pool_votes.get(&key).is_some_and(|&n| n >= mtpt_floor)).then_some(key.0)
     }).collect::<FxHashSet<_>>().len();
+    report.mtpt_min_reads_used = (report.mtpt_supported_ends > 0).then_some(mtpt_floor);
     report.reads = selected.len();
     report.bases = selected.iter().map(|c| c.len as u64).sum();
     selected
@@ -846,8 +854,12 @@ mod tests {
         let run = |floor| collect(&g, &[(0, true)], &pt, &[pool.clone()], &[], 100.0, 10_000_000,
             &dir.join("out.fastq"), true, floor).unwrap();
         let low = run(MIN_READS);
+        let audit = serde_json::to_value(&low).unwrap();
+        assert_eq!((audit["mtpt_supported_ends"].as_u64(), audit["mtpt_min_reads"].as_u64()), (Some(1), Some(MIN_READS as u64)));
         assert_eq!((low.reads, low.mtpt_supported_ends), (5, 1));
         let high = run(6);
+        let audit = serde_json::to_value(&high).unwrap();
+        assert!(audit.get("mtpt_supported_ends").is_none() && audit.get("mtpt_min_reads").is_none());
         assert_eq!((high.reads, high.mtpt_supported_ends), (0, 0));
         fs::remove_dir_all(dir).unwrap();
     }
