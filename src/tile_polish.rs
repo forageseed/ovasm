@@ -25,7 +25,7 @@ use rustc_hash::FxHashMap;
 use serde::Serialize;
 
 use crate::evidence::revcomp;
-use crate::recruit::read_batches;
+use crate::recruit::{for_each_rec, Rec, BATCH_BASES};
 
 const TILE: usize = 500;
 const STEP: usize = 250;
@@ -140,6 +140,47 @@ fn scan_strand_tiles(
     }
 }
 
+/// Stream reads through `for_each_rec` in `BATCH_BASES`-sized batches so empty files are skipped
+/// and reads <= 600 bp keep their raw bases without adapter trimming.
+fn read_tile_batches(
+    reads: &[PathBuf],
+) -> (
+    crossbeam_channel::Receiver<Vec<Rec>>,
+    std::thread::JoinHandle<Result<()>>,
+) {
+    let (tx, rx) = crossbeam_channel::bounded::<Vec<Rec>>(4);
+    let paths = reads.to_vec();
+    let reader = std::thread::spawn(move || -> Result<()> {
+        let mut batch = Vec::new();
+        let mut bases = 0usize;
+        let mut disconnected = false;
+        for path in &paths {
+            if disconnected {
+                break;
+            }
+            for_each_rec(path, |rec| {
+                if disconnected {
+                    return;
+                }
+                bases += rec.seq.len();
+                batch.push(rec);
+                if bases >= BATCH_BASES {
+                    let send = std::mem::take(&mut batch);
+                    bases = 0;
+                    if tx.send(send).is_err() {
+                        disconnected = true;
+                    }
+                }
+            })?;
+        }
+        if !disconnected && !batch.is_empty() {
+            let _ = tx.send(batch);
+        }
+        Ok(())
+    });
+    (rx, reader)
+}
+
 fn judge(mols: &[Mol], reads: &[PathBuf]) -> Result<(usize, usize, Vec<Todo>)> {
     let mut exts = Vec::new();
     let mut starts: Vec<Vec<usize>> = Vec::new();
@@ -196,7 +237,7 @@ fn judge(mols: &[Mol], reads: &[PathBuf]) -> Result<(usize, usize, Vec<Todo>)> {
     // kept (a sample of the reads that does not depend on their order in the files)
     type Sample = Vec<(u64, Vec<u8>)>;
     let mut seen: Vec<FxHashMap<usize, Sample>> = vec![FxHashMap::default(); mols.len()];
-    let (rx, reader) = read_batches(reads);
+    let (rx, reader) = read_tile_batches(reads);
     for batch in rx {
         let hits: Vec<Vec<(usize, usize, u64, Vec<u8>)>> = batch
             .par_iter()
@@ -519,6 +560,69 @@ mod tests {
         std::fs::write(dir.join("m.fa"), format!(">m circular=true length=6000\n{}\n", String::from_utf8(truth.clone()).unwrap())).unwrap();
         let rep = polish(&dir.join("m.fa"), &[dir.join("r.fq")], &dir.join("o.fa")).unwrap();
         assert!(rep.edits.is_empty(), "{rep:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn empty_read_file_before_or_after_non_empty_is_skipped() {
+        let mut seed = 19;
+        let truth = random(4000, &mut seed);
+        let mut wrong = truth.clone();
+        wrong.drain(2010..2014);
+        let dir = std::env::temp_dir().join(format!("ovasm-tile-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = dir.join("m.fa");
+        let r = dir.join("r.fq");
+        let empty = dir.join("empty.fq");
+        std::fs::write(&m, format!(">m circular=false length={}\n{}\n", wrong.len(), String::from_utf8(wrong).unwrap())).unwrap();
+        std::fs::write(&r, circle_reads(&truth, 16, 200, 3500)).unwrap();
+        std::fs::write(&empty, "").unwrap();
+
+        let out_ref = dir.join("ref.fa");
+        let out_before = dir.join("before.fa");
+        let out_after = dir.join("after.fa");
+        let rep_ref = polish(&m, std::slice::from_ref(&r), &out_ref).unwrap();
+        let rep_before = polish(&m, &[empty.clone(), r.clone()], &out_before).unwrap();
+        let rep_after = polish(&m, &[r, empty.clone()], &out_after).unwrap();
+
+        assert_eq!(rep_before.edits.len(), rep_ref.edits.len());
+        assert_eq!(rep_after.edits.len(), rep_ref.edits.len());
+        assert!(!rep_ref.edits.is_empty());
+        assert_eq!(std::fs::read(&out_before).unwrap(), std::fs::read(&out_ref).unwrap());
+        assert_eq!(std::fs::read(&out_after).unwrap(), std::fs::read(&out_ref).unwrap());
+
+        let out_only_empty = dir.join("only_empty.fa");
+        let rep_empty = polish(&m, &[empty], &out_only_empty).unwrap();
+        assert!(rep_empty.edits.is_empty(), "{rep_empty:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn short_reads_under_600bp_polish_tile_without_adapter_trim() {
+        let mut seed = 23;
+        let truth = random(3000, &mut seed);
+        let mut wrong = truth.clone();
+        wrong.drain(1510..1512);
+        let dir = std::env::temp_dir().join(format!("ovasm-tile-540bp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = dir.join("m.fa");
+        let r = dir.join("r.fq");
+        let fq: String = (0..8)
+            .map(|i| {
+                let s = &truth[1230..1770];
+                assert!(s.len() <= 600);
+                let seq = if i % 2 == 0 { s.to_vec() } else { revcomp(s) };
+                format!("@s{i}\n{}\n+\n{}\n", String::from_utf8(seq.clone()).unwrap(), "I".repeat(seq.len()))
+            })
+            .collect();
+        std::fs::write(&m, format!(">m circular=false length={}\n{}\n", wrong.len(), String::from_utf8(wrong).unwrap())).unwrap();
+        std::fs::write(&r, fq).unwrap();
+        let rep = polish(&m, &[r], &dir.join("o.fa")).unwrap();
+        assert_eq!(rep.edits.len(), 1, "{rep:?}");
+        let got: String = std::fs::read_to_string(dir.join("o.fa")).unwrap().lines().skip(1).collect();
+        assert_eq!(got.as_bytes(), truth.as_slice());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -1033,16 +1033,23 @@ struct Recruited {
 }
 
 /// Room the recruitment cache may take, at most, per byte of input: measured `sequence.bin`
-/// is ~0.40-0.45x of gzipped HiFi FASTQ size, so 0.55x leaves generous headroom while plain
-/// FASTA/FASTQ uses 0.50x.
-fn cache_estimate(reads: &[PathBuf]) -> Result<u64> {
+/// reaches 0.97x of gzipped HiFi FASTQ (`Carex distans`) and 1.26x of gzipped short-read FASTQ
+/// (`Arabidopsis ERR1399732`), so HiFi uses v5's 1.0x (0.5x plain) and short reads use 1.4x
+/// (1.0x plain).
+fn cache_estimate(reads: &[PathBuf], read_type: ReadType) -> Result<u64> {
     let mut bytes = 0u64;
     for r in reads {
         let size = fs::metadata(r)
             .with_context(|| format!("cannot read {}", r.display()))?
             .len();
         let gz = r.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz"));
-        bytes += if gz { size.saturating_mul(55) / 100 } else { size / 2 };
+        let est = match (read_type, gz) {
+            (ReadType::Hifi, true) => size,
+            (ReadType::Hifi, false) => size / 2,
+            (ReadType::Sr, true) => size.saturating_mul(14) / 10,
+            (ReadType::Sr, false) => size,
+        };
+        bytes = bytes.saturating_add(est);
     }
     Ok(bytes)
 }
@@ -1098,13 +1105,18 @@ fn free_bytes(_: &Path) -> Option<u64> {
 /// saves every pass after the first, and the depth sketch's two, a decompression of the input
 /// (Nipponbare's 28.6 GB, read from a busy disk: 5,462 s for the first pass and the sketch).
 /// Whether a recruitment cache of `need` bytes fits a disk with `free` bytes free
-/// (`default_recruit_cache`): it must leave at least `max(25% need, 10 GB)` free besides it.
+/// (`default_recruit_cache`): it must leave at least as much again, and 20 GB, besides it.
 fn cache_fits(need: u64, free: Option<u64>) -> bool {
-    free.is_some_and(|f| f >= need.saturating_add((need / 4).max(10_000_000_000)))
+    free.is_some_and(|f| f >= need.saturating_add(need.max(20_000_000_000)))
 }
 
-pub(crate) fn default_recruit_cache(reads: &[PathBuf], out: &Path, recruit_dir: &Path) -> Result<Option<PathBuf>> {
-    let need = cache_estimate(reads)?;
+pub(crate) fn default_recruit_cache(
+    reads: &[PathBuf],
+    read_type: ReadType,
+    out: &Path,
+    recruit_dir: &Path,
+) -> Result<Option<PathBuf>> {
+    let need = cache_estimate(reads, read_type)?;
     let free = free_bytes(out);
     let gb = |b: u64| b as f64 / 1e9;
     if !cache_fits(need, free) {
@@ -1470,7 +1482,7 @@ fn recruit_all(
             match &cfg.recruit_cache {
                 Some(dir) => Some(dir.clone()),
                 None if cfg.auto_recruit_cache => {
-                    default_recruit_cache(&cfg.reads, &cfg.out, &recruit_dir)?
+                    default_recruit_cache(&cfg.reads, cfg.read_type, &cfg.out, &recruit_dir)?
                 }
                 None => None,
             }
@@ -6713,25 +6725,51 @@ mod tests {
     }
 
     #[test]
-    fn the_recruitment_cache_leaves_quarter_size_and_10_gb_free() {
+    fn the_recruitment_cache_leaves_its_size_again_and_20_gb_free() {
         const GB: u64 = 1_000_000_000;
         assert!(!cache_fits(0, None), "unknown free space: no cache");
-        assert!(cache_fits(0, Some(10 * GB)));
-        assert!(!cache_fits(0, Some(9 * GB)), "a small input still needs 10 GB besides it");
-        assert!(cache_fits(40 * GB, Some(50 * GB)), "need + 25% headroom");
-        assert!(!cache_fits(40 * GB, Some(49 * GB)));
-        assert!(cache_fits(24 * GB, Some(34 * GB)), "max(6 GB, 10 GB) = 10 GB");
+        assert!(cache_fits(0, Some(20 * GB)));
+        assert!(!cache_fits(0, Some(19 * GB)), "a small input still needs 20 GB besides it");
+        assert!(cache_fits(30 * GB, Some(60 * GB)), "as much again");
+        assert!(!cache_fits(30 * GB, Some(59 * GB)));
+        assert!(cache_fits(10 * GB, Some(30 * GB)), "and 20 GB besides it");
+        assert!(!cache_fits(10 * GB, Some(29 * GB)));
     }
 
     #[test]
-    fn cache_estimate_uses_55_percent_of_gz_and_50_percent_of_plain() {
+    fn cache_estimate_covers_measured_hifi_and_short_read_ratios() {
         let dir = tmpdir("cache-est");
         let gz = dir.join("reads.fastq.gz");
         let fq = dir.join("reads.fastq");
-        fs::write(&gz, vec![b'a'; 1000]).unwrap();
-        fs::write(&fq, vec![b'a'; 1000]).unwrap();
-        assert_eq!(cache_estimate(&[gz]).unwrap(), 550);
-        assert_eq!(cache_estimate(&[fq]).unwrap(), 500);
+        fs::write(&gz, vec![b'a'; 10_000]).unwrap();
+        fs::write(&fq, vec![b'a'; 10_000]).unwrap();
+
+        // Measured Carex distans HiFi sequence.bin / gz = 0.97x.
+        let hifi_gz = cache_estimate(std::slice::from_ref(&gz), ReadType::Hifi).unwrap();
+        assert_eq!(hifi_gz, 10_000);
+        assert!(hifi_gz >= 9_700, "must cover 0.97x HiFi gz ratio");
+        assert_eq!(cache_estimate(std::slice::from_ref(&fq), ReadType::Hifi).unwrap(), 5_000);
+
+        // Measured Arabidopsis ERR1399732 short-read sequence.bin / gz = 1.26x.
+        let sr_gz = cache_estimate(std::slice::from_ref(&gz), ReadType::Sr).unwrap();
+        assert_eq!(sr_gz, 14_000);
+        assert!(sr_gz >= 12_600, "must cover 1.26x short-read gz ratio");
+        assert_eq!(cache_estimate(std::slice::from_ref(&fq), ReadType::Sr).unwrap(), 10_000);
+
+        // With 1.0x (HiFi) and 1.4x (SR) plus cache_fits (need + max(need, 20 GB)),
+        // an accepted run never falls short of actual peak cache + 20 GB headroom.
+        const GB: u64 = 1_000_000_000;
+        let hifi_actual = 19_400_000_000u64; // 0.97x of 20.0 GB gz
+        let hifi_est = 20 * GB;
+        assert!(cache_fits(hifi_est, Some(2 * hifi_est)));
+        assert!(2 * hifi_est - hifi_actual >= 20 * GB);
+
+        let sr_actual = 3_760_000_000u64; // 1.26x of 2.98 GB gz
+        let sr_est = 2_980_000_000u64 * 14 / 10;
+        let min_free_sr = sr_est + sr_est.max(20 * GB);
+        assert!(cache_fits(sr_est, Some(min_free_sr)));
+        assert!(min_free_sr - sr_actual >= 20 * GB);
+
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -6890,7 +6928,7 @@ mod tests {
         // whether this host's temporary disk has room for the default cache (`cache_fits`: 20 GB
         // besides it); forageseed-235's root disk had 16 GB free on 11-15 and the run read the
         // input files, as it should
-        let cached = cache_fits(cache_estimate(&[wgs]).unwrap(), free_bytes(&dir));
+        let cached = cache_fits(cache_estimate(&[wgs], cfg.read_type).unwrap(), free_bytes(&dir));
         let report = run(&cfg).unwrap();
         assert_eq!(report["failed"], json!([]));
         for (organelle, genome, n_reads) in

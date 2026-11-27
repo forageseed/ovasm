@@ -1280,6 +1280,7 @@ fn run(mut args: RunArgs) -> Result<()> {
                     Some(dir) => Some(dir.clone()),
                     None => pipeline::default_recruit_cache(
                         &args.reads,
+                        args.read_type,
                         &args.out,
                         &args.out.join("recruit"),
                     )?,

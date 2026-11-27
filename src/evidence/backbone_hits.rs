@@ -361,6 +361,7 @@ impl Layout {
     /// The crossings of `super::crossings` on the per-junction index of the same graph, by
     /// (link, orientation).
     pub(crate) fn crossings(&self, read: &[u8], p: &EvidenceParams) -> Vec<Crossing> {
+        assert!(p.min_side_hits > 0, "backbone_hits::Layout::crossings requires min_side_hits > 0");
         let k = self.k as i64;
         let mut hits: FxHashMap<usize, Vec<Hit>> = FxHashMap::default();
         for (rpos, kmer) in CanonicalKmers::new(read, self.k) {
