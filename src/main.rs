@@ -909,7 +909,14 @@ struct RunArgs {
     /// Never cache the reads for recruitment (see --recruit-cache).
     #[arg(long, conflicts_with = "recruit_cache", hide_short_help = true)]
     no_recruit_cache: bool,
-    /// Restore original Phred qualities in the final recruitment output pass (extra .fastq.gz pass).
+    /// Write placeholder FASTQ qualities ('I', Phred Q40) for the recruited reads instead of
+    /// restoring the input qualities, which saves the final .fastq.gz pass when HiFi recruitment
+    /// reads its cache. The qualities are placeholder values (Q40): do not use the recruited
+    /// FASTQ for any downstream quality-aware analysis. Off by default.
+    #[arg(long, conflicts_with = "keep_recruit_qualities", hide_short_help = true)]
+    placeholder_qualities: bool,
+    /// Restore the original Phred qualities in the recruited FASTQ. This is the default; the
+    /// flag is kept for compatibility.
     #[arg(long, hide_short_help = true)]
     keep_recruit_qualities: bool,
     /// Downsample each organelle's recruited reads to about this read depth before assembly
@@ -1451,7 +1458,7 @@ fn run(mut args: RunArgs) -> Result<()> {
         max_read_methylation: args.max_read_methylation,
         shared_depth_gate,
         shared_replay: shared_replay.clone(),
-        keep_recruit_qualities: args.keep_recruit_qualities,
+        placeholder_recruit_qualities: args.placeholder_qualities && !args.keep_recruit_qualities,
     });
     if report.is_ok() {
         if let Some(cell) = &shared_replay {
@@ -2852,7 +2859,9 @@ struct RecruitArgs {
     /// New scratch directory: classify original inputs once, replay sequences, then restore original qualities in one final input pass.
     #[arg(long)]
     recruit_cache: Option<PathBuf>,
-    /// Do not restore original input qualities in a final input pass; emit dummy FASTQ qualities from the cache.
+    /// Do not restore original input qualities in a final input pass; emit placeholder FASTQ
+    /// qualities ('I', Phred Q40) from the cache. The qualities are placeholder values (Q40): do
+    /// not use the output for any downstream quality-aware analysis. Off by default.
     #[arg(long, hide_short_help = true)]
     no_restore_qualities: bool,
     /// Salt for deterministic downsampling; change it to draw an independent replicate.
@@ -3313,6 +3322,45 @@ mod tests {
         } else { panic!("wrong command"); }
     }
 
+
+    #[test]
+    fn recruited_fastq_keeps_input_qualities_unless_placeholders_are_asked_for() {
+        use clap::{CommandFactory, Parser};
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["ovasm", "run", "hifi", "-i", "reads.fq.gz", "-o", "out"];
+            argv.extend_from_slice(extra);
+            super::Cli::try_parse_from(argv)
+        };
+        let hifi = |extra: &[&str]| match parse(extra).unwrap().command {
+            super::Command::Run(super::RunCommand::Hifi(args)) => args,
+            _ => panic!("wrong command"),
+        };
+        // default (v5 behaviour): real qualities are restored
+        assert!(!hifi(&[]).placeholder_qualities);
+        // the old opt-in flag still parses and changes nothing
+        let a = hifi(&["--keep-recruit-qualities"]);
+        assert!(a.keep_recruit_qualities && !a.placeholder_qualities);
+        // placeholder 'I' qualities only on request, never together with --keep-recruit-qualities
+        assert!(hifi(&["--placeholder-qualities"]).placeholder_qualities);
+        assert!(parse(&["--placeholder-qualities", "--keep-recruit-qualities"]).is_err());
+        // find recruit restores qualities unless --no-restore-qualities
+        let recruit = |extra: &[&str]| {
+            let mut argv = vec!["ovasm", "find", "recruit", "--reads", "reads.fa", "--out", "out"];
+            argv.extend_from_slice(extra);
+            match super::Cli::try_parse_from(argv).unwrap().command {
+                super::Command::Find(super::FindCommand::Recruit(args)) => args.no_restore_qualities,
+                _ => panic!("wrong command"),
+            }
+        };
+        assert!(!recruit(&[]));
+        assert!(recruit(&["--no-restore-qualities"]));
+        // --help says the placeholder qualities are not for quality-aware analysis
+        let mut cli = super::Cli::command();
+        let hifi_cmd = cli.find_subcommand_mut("run").unwrap().find_subcommand_mut("hifi").unwrap();
+        let help = hifi_cmd.render_long_help().to_string();
+        assert!(help.contains("--placeholder-qualities"), "{help}");
+        assert!(help.contains("placeholder values (Q40)"), "{help}");
+    }
 
     #[test]
     fn genome_sizes_parse_with_or_without_a_suffix() {

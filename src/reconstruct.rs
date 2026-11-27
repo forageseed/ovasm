@@ -2872,7 +2872,7 @@ pub fn run(cfg: &Config) -> Result<Value> {
             max_read_methylation: None,
             shared_depth_gate: None,
             shared_replay: None,
-            keep_recruit_qualities: false,
+            placeholder_recruit_qualities: false,
         }, retry_floor, cfg.experimental_deep_bubble_fraction.get(o).copied());
         let denovo_path = dir.join("de-novo/organelle.gfa");
         let integration = export_individual(

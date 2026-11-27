@@ -201,8 +201,9 @@ pub struct RunConfig {
     pub shared_depth_gate: Option<std::sync::Arc<crate::seedfree::DepthGate>>,
     /// Optional shared sequence replay cache pre-built before `protein_seed`.
     pub shared_replay: Option<std::sync::Arc<std::sync::Mutex<Option<crate::replay::Replay>>>>,
-    /// Restore original input Phred qualities in `recruit`'s final output pass.
-    pub keep_recruit_qualities: bool,
+    /// Let `recruit` write placeholder qualities ('I', Q40) instead of restoring the input
+    /// Phred qualities in its final output pass (`run --placeholder-qualities`; off by default).
+    pub placeholder_recruit_qualities: bool,
 }
 
 fn log(message: &str) {
@@ -1528,7 +1529,7 @@ fn recruit_all(
                     argv = argv.opt("--genome-size", g.to_string());
                 }
             }
-            if !cfg.keep_recruit_qualities
+            if cfg.placeholder_recruit_qualities
                 && cfg.read_admission_manifest.is_none()
                 && cfg.read_source_exclusions.is_none()
                 && effective_max_meth.is_none()
@@ -6880,7 +6881,7 @@ mod tests {
             max_read_methylation: None,
             shared_depth_gate: None,
             shared_replay: None,
-            keep_recruit_qualities: false,
+            placeholder_recruit_qualities: false,
         }
     }
 
