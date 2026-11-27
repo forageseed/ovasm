@@ -5658,7 +5658,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
     fs::create_dir_all(&cfg.out)?;
     let retained_replay_dir = if cfg.read_type == ReadType::Hifi
         && cfg.gated_recruit
-        && !cfg.keep_recruit_qualities
+        && cfg.placeholder_recruit_qualities
     {
         cfg.shared_replay
             .as_ref()
