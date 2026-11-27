@@ -25,6 +25,7 @@ use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::Serialize;
 
 use crate::evidence::revcomp;
+use crate::graph_end_addback::{diagnostic_markers, mostly_plastid, MtptReadSupport};
 use crate::kmer::CanonicalKmers;
 use crate::recruit::{peak_rss_mb, read_batches};
 
@@ -1106,6 +1107,9 @@ pub struct CleanStats {
     pub bubbles_popped: usize,
     /// Repeated cleaning-round proposals retained by the experimental depth guard.
     pub experimental_protected_bubble_proposals: usize,
+    /// Low-depth proposals with an exact, mitochondrial-flanked MTPT thread.
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub mtpt_protected_proposals: usize,
     pub isolated_removed: usize,
     /// Unitigs of components whose deepest unitig is below 30% of the genome's depth.
     pub shallow_component_removed: usize,
@@ -1264,6 +1268,13 @@ fn shallow_reference_depth(
     }
     if p75 < 0.60 * depth { depth.min(p50) } else { depth }
 }
+fn is_zero_usize(n: &usize) -> bool { *n == 0 }
+
+/// Shortest tip or bubble arm the diagnostic MTPT cleaning guard (`assemble graph
+/// --mtpt-plastid`) considers, and the mitochondrial flank its read witness must carry.
+/// Off in `ovasm run`: on Alnus glutinosa it kept 12 proposals and broke the graph.
+const MTPT_GUARD_MIN_BP: usize = 1_000;
+const MTPT_GUARD_FLANK_BP: usize = 1_000;
 
 /// One round of graph cleaning on unitigs; returns how many unitigs were removed.
 ///
@@ -1301,7 +1312,8 @@ fn clean(
     numt_max_len: Option<usize>,
     deep_bubble_fraction: Option<f64>,
     high_error: bool,
-) -> usize {
+    mtpt: Option<&MtptReadSupport<'_>>,
+) -> Result<usize> {
     let n = unitigs.len();
     let len: Vec<usize> = unitigs
         .iter()
@@ -1585,6 +1597,31 @@ fn clean(
             stats.fragmented_component_removed += 1;
         }
     }
+    if let Some(support) = mtpt {
+        let mut queries = Vec::new();
+        for u in (0..n).filter(|&u| remove[u] && matches!(why[u], "tip" | "bubble") && len[u] >= MTPT_GUARD_MIN_BP) {
+            let seq = unitig_prefix(&unitigs[u], kmers, k, true, len[u]);
+            if !mostly_plastid(&seq, support.plastid) { continue; }
+            for (&(from, to), &overlap) in &ov {
+                if to.0 != u || from.0 == u || remove[from.0] || overlap >= seq.len() { continue; }
+                let flank = unitig_prefix(&unitigs[from.0], kmers, k, !from.1, overlap + MTPT_GUARD_FLANK_BP);
+                if flank.len() <= overlap || !diagnostic_markers(&flank[overlap..], support.plastid) { continue; }
+                let mut span = revcomp(&flank);
+                if to.1 { span.extend(&seq[overlap..]); }
+                else { span.extend(&revcomp(&seq)[overlap..]); }
+                queries.push((u, span));
+            }
+        }
+        for u in support.witnesses(&queries)? {
+            remove[u] = false;
+            match why[u] {
+                "tip" => stats.tips_removed -= 1,
+                "bubble" => stats.bubbles_popped -= 1,
+                _ => unreachable!("only tip and bubble proposals have MTPT witnesses"),
+            }
+            stats.mtpt_protected_proposals += 1;
+        }
+    }
     let mut removed = 0;
     for (u, t) in unitigs.iter().enumerate().filter(|&(u, _)| remove[u]) {
         for (o, _) in &t.nodes {
@@ -1605,7 +1642,7 @@ fn clean(
             sequence: unitig_prefix(t, kmers, k, true, usize::MAX),
         });
     }
-    removed
+    Ok(removed)
 }
 
 /// One unitig removed by `clean`: kept so a lost region can be traced to the rule that removed
@@ -1802,6 +1839,7 @@ pub fn run_auto_k_with_context(
         None,
         None,
         false,
+        None,
     )
 }
 
@@ -1818,7 +1856,11 @@ fn run_auto_k_cleaning(
     nuclear_share: Option<f64>,
     depth_reference: Option<&'static Path>,
     high_error: bool,
+    mtpt: Option<&MtptReadSupport<'_>>,
 ) -> Result<AssembleReport> {
+    let run_backbone = |reads, params, out, report| {
+        run_backbone_layout_guard(reads, params, out, report, Coordinates::Bases, None, mtpt)
+    };
     let ladder = |reads: &[PathBuf],
                   tried: &mut Vec<(usize, f64, Option<f64>)>|
      -> Result<AssembleReport> {
@@ -2031,14 +2073,14 @@ pub fn run_with_context(
     out_json: &Path,
     context: Option<&Path>,
 ) -> Result<AssembleReport> {
-    run_with_context_guard(inputs, p, out_gfa, out_json, context, None)
+    run_with_context_guard(inputs, p, out_gfa, out_json, context, None, None)
 }
 
 fn run_with_context_guard(
     inputs: Vec<PathBuf>, p: AssembleParams, out_gfa: &Path, out_json: &Path,
-    context: Option<&Path>, deep_bubble_fraction: Option<f64>,
+    context: Option<&Path>, deep_bubble_fraction: Option<f64>, mtpt: Option<&MtptReadSupport<'_>>,
 ) -> Result<AssembleReport> {
-    let mut r = run_backbone_layout_guard(inputs.clone(), p, out_gfa, out_json, Coordinates::Bases, deep_bubble_fraction)?;
+    let mut r = run_backbone_layout_guard(inputs.clone(), p, out_gfa, out_json, Coordinates::Bases, deep_bubble_fraction, mtpt)?;
     add_junctions(&mut r, &inputs, out_gfa, context)?;
     if p.cleaning_audit_only {
         bind_cleaning_audit(out_gfa, &out_gfa.with_extension("cleaning.json"))?;
@@ -2198,6 +2240,7 @@ pub struct EngineParams<'a> {
     pub experimental_deep_bubble_fraction: Option<f64>,
     /// `AssembleParams::high_error`.
     pub high_error: bool,
+    pub mtpt: Option<&'a MtptReadSupport<'a>>,
 }
 
 /// The report of one engine run, in the encoding's existing JSON schema.
@@ -2229,7 +2272,7 @@ pub fn run_engine(
         };
         let params = AssembleParams { cleaning_audit_only: false, k, s: p.s,
             min_count: p.min_count, min_count_fraction: p.min_count_fraction, nuclear_share: p.nuclear_share , depth_reference: p.depth_reference, high_error: p.high_error,};
-        return run_with_context_guard(inputs, params, out_gfa, out_json, p.context, Some(fraction)).map(EngineReport::Bases);
+        return run_with_context_guard(inputs, params, out_gfa, out_json, p.context, Some(fraction), p.mtpt).map(EngineReport::Bases);
     }
     match p.coordinates {
         Coordinates::HomopolymerRuns => {
@@ -2264,6 +2307,7 @@ pub fn run_engine(
                 p.nuclear_share,
                 p.depth_reference,
                 p.high_error,
+                p.mtpt,
             )
             .map(EngineReport::Bases),
             k => {
@@ -2275,7 +2319,7 @@ pub fn run_engine(
                         k
                     }
                 };
-                run_with_context(
+                run_with_context_guard(
                     inputs,
                     AssembleParams {
                         cleaning_audit_only: p.cleaning_audit_only,
@@ -2288,6 +2332,8 @@ pub fn run_engine(
                     out_gfa,
                     out_json,
                     p.context,
+                    None,
+                    p.mtpt,
                 )
                 .map(EngineReport::Bases)
             }
@@ -2312,12 +2358,12 @@ fn run_backbone(
 pub(crate) fn run_backbone_layout(
     inputs: Vec<PathBuf>, p: AssembleParams, out_gfa: &Path, out_json: &Path, coordinates: Coordinates,
 ) -> Result<AssembleReport> {
-    run_backbone_layout_guard(inputs, p, out_gfa, out_json, coordinates, None)
+    run_backbone_layout_guard(inputs, p, out_gfa, out_json, coordinates, None, None)
 }
 
 fn run_backbone_layout_guard(
     inputs: Vec<PathBuf>, p: AssembleParams, out_gfa: &Path, out_json: &Path,
-    coordinates: Coordinates, deep_bubble_fraction: Option<f64>,
+    coordinates: Coordinates, deep_bubble_fraction: Option<f64>, mtpt: Option<&MtptReadSupport<'_>>,
 ) -> Result<AssembleReport> {
     let preserve_overlaps = coordinates == Coordinates::HomopolymerRuns;
     if let Some(f) = p.min_count_fraction {
@@ -2552,7 +2598,8 @@ fn run_backbone_layout_guard(
                 (reads > 0).then(|| (NUMT_BRANCH_MAX_READS * bases as f64 / reads as f64) as usize),
                 deep_bubble_fraction,
                 p.high_error,
-            );
+                mtpt,
+            )?;
             cleaning.rounds += 1;
             if let Some(saved) = saved_alive {
                 alive = saved;
@@ -3392,7 +3439,7 @@ mod tests {
             cleaning_audit_only: false, coordinates: Coordinates::Bases, k, s,
             min_count: None, min_count_fraction: None, nuclear_share: None, depth_reference: None, high_error: false,
             auto_k_depth: AUTO_K_NODE_DEPTH, context: None,
-            experimental_deep_bubble_fraction: Some(fraction),
+            experimental_deep_bubble_fraction: Some(fraction), mtpt: None,
         };
         let dir = tmpdir("deep-guard-invalid");
         let out = dir.join("must-not-be-created");
@@ -3409,10 +3456,47 @@ mod tests {
         fs::write(&reads, format!(">r1\n{}\n>r2\n{}\n", "ACGT".repeat(38), "ACGT".repeat(38))).unwrap();
         let p = EngineParams { cleaning_audit_only: false, coordinates: Coordinates::Bases,
             k: None, s: 0, min_count: None, min_count_fraction: None, nuclear_share: None, depth_reference: None, high_error: false,
-            auto_k_depth: AUTO_K_NODE_DEPTH, context: None, experimental_deep_bubble_fraction: Some(0.15) };
+            auto_k_depth: AUTO_K_NODE_DEPTH, context: None, experimental_deep_bubble_fraction: Some(0.15), mtpt: None };
         let result = run_engine(vec![reads], p, &dir.join("graph.gfa"), &dir.join("report.json")).unwrap();
         match result { EngineReport::Bases(report) => { assert_eq!(report.k, 129); assert_eq!(report.experimental_deep_bubble_fraction, Some(0.15)); }, _ => panic!("expected dense graph") }
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn cleaning_retains_only_mtpt_tips_threaded_from_a_mitochondrial_flank() {
+        let dna = |mut seed: u64| -> Vec<u8> {
+            (0..1_001).map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                b"ACGT"[(seed >> 35 & 3) as usize]
+            }).collect()
+        };
+        let seqs = [dna(434), dna(435)];
+        let kmers: Vec<_> = seqs.iter().map(Vec::as_slice).collect();
+        let units: Vec<_> = (0..2).map(|i| Unitig { nodes: vec![((i, true), 0)], circular: false, close: 0 }).collect();
+        let pt = CanonicalKmers::new(&seqs[1], crate::graph_end_addback::K).map(|(_, km)| km).collect();
+        let dir = tmpdir("low-depth-mtpt-tip");
+        let reads = [dir.join("reads.fa")];
+        let write = |n: usize, linked: bool| {
+            let seq = if linked { seqs.concat() } else { seqs[1].clone() };
+            let seq = std::str::from_utf8(&seq).unwrap();
+            let text: String = (0..n).map(|i| format!(">r{i}\n{seq}\n")).collect();
+            fs::write(&reads[0], text).unwrap();
+        };
+        let retained = || {
+            let support = MtptReadSupport::new(&pt, &reads);
+            let mut alive = vec![true; 2];
+            let mut stats = CleanStats::default();
+            clean(&units, &[(((0, true), (1, true)), 0)], &[100, 10], 1001, 100.0, &kmers,
+                &mut alive, &mut stats, &mut Vec::new(), false, None, None, None, false, Some(&support)).unwrap();
+            (alive[1], stats.mtpt_protected_proposals)
+        };
+        write(4, false);
+        assert_eq!(retained(), (false, 0));
+        write(2, true);
+        assert_eq!(retained(), (false, 0));
+        write(3, true);
+        assert_eq!(retained(), (true, 1));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3432,7 +3516,7 @@ mod tests {
             let mut stats = CleanStats::default();
             let mut audit = Vec::new();
             clean(&unitigs, &links, &count, 3, 1000.0, &kmers, &mut alive,
-                  &mut stats, &mut audit, false, None, None, threshold, false);
+                  &mut stats, &mut audit, false, None, None, threshold, false, None).unwrap();
             (alive[1], stats.bubbles_popped, stats.experimental_protected_bubble_proposals)
         };
         let baseline = run(None);
@@ -4099,7 +4183,8 @@ mod tests {
                 None,
                 None,
                 high_error,
-            );
+                None,
+            ).unwrap();
             (alive, stats)
         };
         // high-error reads (CLR): the repeat-inflated depth is replaced by the 1x median

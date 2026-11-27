@@ -19,7 +19,19 @@ pub(crate) const K: usize = 21;
 const TIP_BP: usize = crate::tip_rescue::TIP_WINDOW;
 const ANCHOR_BP: usize = 1_000;
 const MIN_EXTENSION_BP: usize = 200;
+// Independent original records. Legacy (mt-specific anchor) junctions keep the absolute floor
+// of open-end rescue. MTPT junctions rest on a plastid-like suffix that a recent NUMT can also
+// hold exactly, so they need `mtpt_min_reads` as well: `mtpt_min_reads(nuclear_depth)`, the
+// rule of `tip_rescue::collect` (more reads than `SUPPORT_NUCLEAR_FOLD` times the nuclear depth).
 const MIN_READS: usize = crate::tip_rescue::MIN_SUPPORT as usize;
+
+/// Reads an MTPT junction needs: `MIN_READS`, and with a known nuclear depth more than
+/// `tip_rescue::SUPPORT_NUCLEAR_FOLD` times it, as open-end rescue asks of a new k-mer.
+pub(crate) fn mtpt_min_reads(nuclear_depth: Option<f64>) -> usize {
+    nuclear_depth.map_or(MIN_READS, |d| {
+        MIN_READS.max((crate::tip_rescue::SUPPORT_NUCLEAR_FOLD * d).floor() as usize + 1)
+    })
+}
 // Bridge small HiFi errors; longer interruptions cannot count as one exclusive block.
 const MAX_ANCHOR_GAP: usize = 50;
 const END_SLOP: usize = 50;
@@ -30,6 +42,18 @@ const PATH_BP: usize = MIN_EXTENSION_BP;
 // Whole records include the anchored flank as well as the missing sequence.
 const WHOLE_READ_OVERHEAD: f64 = 2.0;
 const MIN_RETAINED_MT_SHARE: f64 = 0.99;
+const MTPT_MARKERS: usize = 3;
+// One substitution changes the K words that overlap it; markers at least K apart
+// therefore come from different differing sites.
+const MTPT_MARKER_SPACING: usize = K;
+// A segment whose words are mostly in the representatives already (a minor
+// configuration's junction) is not missing sequence.
+const UNPLACED_MAX_REPRESENTED: f64 = 0.9;
+const MTPT_MARKER_SPAN: usize = 200;
+const MTPT_SHARED_PERCENT: usize = 80;
+const MTPT_ANCHOR_STEP: usize = 500;
+const MTPT_MAX_ANCHOR_BP: usize = 2_000;
+pub(crate) const MIN_UNPLACED_SEGMENT_BP: usize = 1_000;
 
 pub(crate) type Words = FxHashSet<u64>;
 type Junction = (usize, [u8; PATH_BP]); // oriented graph end, proximal outward path
@@ -52,13 +76,13 @@ pub(crate) fn mask_plastid_pool(
     graph: &Graph, ends: &[Oriented], blocked: &mut Words, bait: &Words,
     calibration: &Words, pool: &Path,
 ) -> Result<()> {
-    let tips = Tips::new(graph, ends, blocked);
-    if tips.words.is_empty() { return Ok(()); }
+    let tips = Tips::with_mode(graph, ends, blocked, true);
+    if tips.words.is_empty() && tips.mtpt.is_empty() { return Ok(()); }
     if fs::metadata(pool)?.len() == 0 {
         blocked.extend(bait.iter().copied());
         return Ok(());
     }
-    let mut depths: FxHashMap<_, u32> = tips.words.into_keys()
+    let mut depths: FxHashMap<_, u32> = tips.words.into_keys().chain(tips.calibration_words)
         .filter(|k| !blocked.contains(k)).chain(calibration.iter().copied())
         .map(|k| (k, 0)).collect();
     let (batches, reader) = read_batches(&[pool.to_path_buf()]);
@@ -101,6 +125,12 @@ pub(crate) fn pool_calibration(molecules: &[(String, Vec<u8>)]) -> Words {
         .map(|(_, k)| k).collect()
 }
 
+/// Whether any open end is an MTPT candidate (a plastid-like tip with spaced mitochondrial
+/// variants): without one an MTPT-only round has nothing to collect.
+pub(crate) fn has_mtpt_tips(g: &Graph, open_ends: &[Oriented], plastid: &Words) -> bool {
+    !Tips::with_mode(g, open_ends, plastid, false).mtpt.is_empty()
+}
+
 /// Only physical graph ends. A linear representative can stop at an existing
 /// continuation because of phasing or copy choice; that is not an absent flank.
 pub(crate) fn ends(g: &Graph) -> Vec<Oriented> {
@@ -121,21 +151,83 @@ pub(crate) fn ends(g: &Graph) -> Vec<Oriented> {
 #[derive(Clone, Copy)]
 struct Placement { end: usize, pos: usize, strand: bool, exclusive: bool }
 
+struct MtptTip {
+    end: usize,
+    strand: bool,
+    suffix: Vec<u8>,
+}
+
 struct Tips {
     lengths: Vec<usize>,
     words: FxHashMap<u64, Vec<Placement>>,
+    mtpt: FxHashMap<u64, Vec<MtptTip>>,
+    calibration_words: Words,
+}
+
+// The tip is assembled, so these variants have read support. Markers are taken
+// at least K apart, so each comes from a different differing site: three sites
+// spread over >= MTPT_MARKER_SPAN bp, never one or two.
+pub(crate) fn diagnostic_markers(seq: &[u8], plastid: &Words) -> bool {
+    let mut words = Words::default();
+    let mut first = 0;
+    let mut last = None;
+    for (pos, key) in CanonicalKmers::new(seq, K) {
+        if plastid.contains(&key) || last.is_some_and(|p| pos - p < MTPT_MARKER_SPACING) {
+            continue;
+        }
+        if words.insert(key) {
+            if last.is_none() { first = pos; }
+            last = Some(pos);
+            if words.len() >= MTPT_MARKERS && pos - first >= MTPT_MARKER_SPAN {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn mostly_plastid(seq: &[u8], plastid: &Words) -> bool {
+    let mut total = 0;
+    let mut shared = 0;
+    for (_, key) in CanonicalKmers::new(seq, K) {
+        total += 1;
+        shared += usize::from(plastid.contains(&key));
+    }
+    total > 0 && shared * 100 >= total * MTPT_SHARED_PERCENT
 }
 
 impl Tips {
+    #[cfg(test)]
     fn new(g: &Graph, open_ends: &[Oriented], plastid: &Words) -> Self {
-        let mut tips = Self { lengths: vec![0; open_ends.len()], words: FxHashMap::default() };
+        Self::build(g, open_ends, plastid, true, false)
+    }
+
+    fn with_mode(g: &Graph, open_ends: &[Oriented], plastid: &Words, legacy: bool) -> Self {
+        Self::build(g, open_ends, plastid, legacy, true)
+    }
+
+    fn build(g: &Graph, open_ends: &[Oriented], plastid: &Words, legacy: bool, mtpt: bool) -> Self {
+        let mut tips = Self { lengths: vec![0; open_ends.len()], words: FxHashMap::default(),
+            mtpt: FxHashMap::default(), calibration_words: Words::default() };
+
         for (end, &(node, forward)) in open_ends.iter().enumerate() {
             let seq = &g.seqs[node];
             let n = seq.len().min(TIP_BP);
             if n < ANCHOR_BP { continue; }
             let reverse;
             let tip = if forward { &seq[seq.len() - n..] } else { reverse = revcomp(&seq[..n]); &reverse };
-            if !has_anchor(tip, |k| !plastid.contains(&k)) { continue; }
+            let candidate = (mtpt && mostly_plastid(&tip[n - ANCHOR_BP..], plastid)).then(|| {
+                (ANCHOR_BP..=n.min(MTPT_MAX_ANCHOR_BP)).step_by(MTPT_ANCHOR_STEP)
+                    .map(|length| &tip[n - length..]).find(|seq| diagnostic_markers(seq, plastid))
+            }).flatten();
+            if let Some(suffix) = candidate {
+                let mut terminal = CanonicalKmers::new(&suffix[suffix.len() - K..], K);
+                if let Some((_, key, strand)) = terminal.next_oriented() {
+                    tips.mtpt.entry(key).or_default().push(MtptTip { end, strand, suffix: suffix.to_vec() });
+                    tips.calibration_words.extend(CanonicalKmers::new(suffix, K).map(|(_, key)| key));
+                }
+            }
+            if !legacy || !has_anchor(tip, |k| !plastid.contains(&k)) { continue; }
             tips.lengths[end] = n;
             let mut it = CanonicalKmers::new(tip, K);
             while let Some((pos, key, strand)) = it.next_oriented() {
@@ -151,8 +243,29 @@ impl Tips {
 
     fn crossings(&self, seq: &[u8]) -> Vec<Crossing> {
         let mut bands = FxHashMap::<_, Vec<(usize, Placement)>>::default();
+        let mut crossings = Vec::new();
         let mut it = CanonicalKmers::new(seq, K);
         while let Some((q, key, strand)) = it.next_oriented() {
+            if let Some(ends) = self.mtpt.get(&key) {
+                for tip in ends {
+                    let same = strand == tip.strand;
+                    let boundary = if same { q + K } else { seq.len() - q };
+                    let n = tip.suffix.len();
+                    if boundary < n || seq.len() - boundary < PATH_BP { continue; }
+                    let matches = if same {
+                        &seq[boundary - n..boundary] == tip.suffix.as_slice()
+                    } else {
+                        let start = seq.len() - boundary;
+                        seq[start..start + n].iter().rev().zip(&tip.suffix)
+                            .all(|(&read, &target)| matches!((read, target), (b'A', b'T') | (b'T', b'A') | (b'C', b'G') | (b'G', b'C')))
+                    };
+                    if matches {
+                        // Exact agreement includes every diagnostic site, not just
+                        // the seed at the boundary. Pure donor reads fail this check.
+                        if let Some(c) = crossing(seq, tip.end, same, boundary, true) { crossings.push(c); }
+                    }
+                }
+            }
             let Some(hits) = self.words.get(&key) else { continue };
             for &p in hits {
                 let same = strand == p.strand;
@@ -173,19 +286,10 @@ impl Tips {
             let Some(key) = crossing_boundary(&hits, self.lengths[end]) else { continue };
             best.entry((end, same)).and_modify(|x| *x = (*x).max(key)).or_insert(key);
         }
-        let mut crossings = Vec::new();
         for ((end, same), (_, boundary)) in best {
-            let available = seq.len() - boundary;
-            let reverse;
-            let outward = if same { &seq[boundary..boundary + PATH_BP] } else {
-                reverse = revcomp(&seq[available - PATH_BP..available]);
-                &reverse
-            };
-            if outward.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
-                crossings.push(Crossing { key: (end, outward.try_into().unwrap()), extension: available });
-            }
+            if let Some(c) = crossing(seq, end, same, boundary, false) { crossings.push(c); }
         }
-        crossings.sort_unstable_by_key(|c| (c.key, Reverse(c.extension)));
+        crossings.sort_unstable_by_key(|c| (c.key, Reverse(c.extension), !c.mtpt));
         crossings
     }
 }
@@ -232,7 +336,19 @@ fn crossing_boundary(hits: &[(usize, Placement)], tip_len: usize) -> Option<(usi
     best
 }
 
-struct Crossing { key: Junction, extension: usize }
+struct Crossing { key: Junction, extension: usize, mtpt: bool }
+
+fn crossing(seq: &[u8], end: usize, same: bool, boundary: usize, mtpt: bool) -> Option<Crossing> {
+    let available = seq.len() - boundary;
+    let reverse;
+    let outward = if same { &seq[boundary..boundary + PATH_BP] } else {
+        reverse = revcomp(&seq[available - PATH_BP..available]);
+        &reverse
+    };
+    outward.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')).then(|| Crossing {
+        key: (end, outward.try_into().unwrap()), extension: available, mtpt,
+    })
+}
 struct Candidate {
     pool: usize,
     row: usize,
@@ -249,6 +365,8 @@ impl Candidate {
 }
 
 
+fn is_zero_ends(n: &usize) -> bool { *n == 0 }
+
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct Report {
     pub open_ends: usize,
@@ -259,6 +377,16 @@ pub(crate) struct Report {
     pub bases: u64,
     pub cap_bases: u64,
     pub missing_bp_estimate: usize,
+    /// Written only for a selection with MTPT ends, so runs without one keep their audit as it was.
+    #[serde(skip_serializing_if = "is_zero_ends")]
+    pub mtpt_supported_ends: usize,
+    /// The read floor those MTPT ends had to reach (`mtpt_min_reads`); with MTPT ends only.
+    #[serde(rename = "mtpt_min_reads", skip_serializing_if = "Option::is_none")]
+    pub mtpt_min_reads_used: Option<usize>,
+    #[serde(skip)]
+    mtpt_only: bool,
+    #[serde(skip)]
+    mtpt_min_reads: usize,
     #[serde(skip)]
     supported_junctions: FxHashSet<Junction>,
 }
@@ -302,7 +430,24 @@ fn select<'a>(candidates: &'a [Candidate], depth: f64, recruited_bases: u64, rep
             votes.entry(k).or_default().push(i);
         }
     }
-    votes.retain(|_, ids| ids.len() >= MIN_READS);
+    // A junction stands on MIN_READS reads anchored in mt-specific sequence, or, when its reads
+    // are anchored by an MTPT suffix only, on `mtpt_min_reads` of them.
+    let mtpt_floor = report.mtpt_min_reads.max(MIN_READS);
+    let mut anchored = FxHashMap::<Junction, usize>::default();
+    for c in candidates {
+        for k in c.crossings.iter().filter(|hit| !hit.mtpt).map(|hit| hit.key).collect::<FxHashSet<_>>() {
+            *anchored.entry(k).or_default() += 1;
+        }
+    }
+    votes.retain(|k, ids| {
+        anchored.get(k).is_some_and(|&n| n >= MIN_READS) || ids.len() >= mtpt_floor
+    });
+    let mut mtpt_pool_votes = FxHashMap::<Junction, usize>::default();
+    for c in candidates {
+        for k in c.crossings.iter().filter(|hit| hit.mtpt).map(|hit| hit.key).collect::<FxHashSet<_>>() {
+            *mtpt_pool_votes.entry(k).or_default() += 1;
+        }
+    }
     let mut by_end = (0..report.open_ends).map(|_| Vec::new()).collect::<Vec<_>>();
     let mut extensions = vec![BTreeMap::<usize, usize>::new(); report.open_ends];
     let mut supported = FxHashSet::default();
@@ -348,6 +493,17 @@ fn select<'a>(candidates: &'a [Candidate], depth: f64, recruited_bases: u64, rep
     report.supported_ends = report.supported_junctions.iter().map(|k| k.0).collect::<FxHashSet<_>>().len();
     let selected: Vec<_> = candidates.iter().enumerate()
         .filter_map(|(i, c)| chosen.contains(&i).then_some(c)).collect();
+    let mut mtpt_votes = FxHashMap::<_, usize>::default();
+    for c in &selected {
+        for key in c.crossings.iter().filter(|h| h.mtpt).map(|h| h.key).collect::<FxHashSet<_>>() {
+            *mtpt_votes.entry(key).or_default() += 1;
+        }
+    }
+    report.mtpt_supported_ends = mtpt_votes.into_iter().filter_map(|(key, count)| {
+        // the pool holds `mtpt_floor` such reads; the budget may have taken fewer of them
+        (count >= MIN_READS && mtpt_pool_votes.get(&key).is_some_and(|&n| n >= mtpt_floor)).then_some(key.0)
+    }).collect::<FxHashSet<_>>().len();
+    report.mtpt_min_reads_used = (report.mtpt_supported_ends > 0).then_some(mtpt_floor);
     report.reads = selected.len();
     report.bases = selected.iter().map(|c| c.len as u64).sum();
     selected
@@ -355,11 +511,12 @@ fn select<'a>(candidates: &'a [Candidate], depth: f64, recruited_bases: u64, rep
 
 pub(crate) fn collect(
     graph: &Graph, open_ends: &[Oriented], plastid: &Words, pools: &[PathBuf],
-    baseline: &[PathBuf], depth: f64, recruited_bases: u64, out: &Path,
+    baseline: &[PathBuf], depth: f64, recruited_bases: u64, out: &Path, mtpt_only: bool,
+    mtpt_min_reads: usize,
 ) -> Result<Report> {
-    let mut report = Report { open_ends: open_ends.len(), ..Report::default() };
-    let tips = Tips::new(graph, open_ends, plastid);
-    if tips.words.is_empty() { return Ok(report); }
+    let mut report = Report { open_ends: open_ends.len(), mtpt_only, mtpt_min_reads, ..Report::default() };
+    let tips = Tips::with_mode(graph, open_ends, plastid, !mtpt_only);
+    if tips.words.is_empty() && tips.mtpt.is_empty() { return Ok(report); }
     let mut seen = FxHashSet::default();
     for path in baseline {
         for_each_rec(path, |r| { seen.insert(sample_name(&r.id, true).to_vec()); })?;
@@ -427,6 +584,51 @@ pub(crate) fn collect(
     Ok(report)
 }
 
+/// A guard for graph cleaning and terminal replacement, backed by original,
+/// deduplicated read records. A shared sequence by itself is never a witness.
+pub(crate) struct MtptReadSupport<'a> {
+    pub plastid: &'a Words,
+    pub reads: &'a [PathBuf],
+    cache: std::cell::RefCell<FxHashMap<Vec<u8>, bool>>,
+}
+
+impl<'a> MtptReadSupport<'a> {
+    pub fn new(plastid: &'a Words, reads: &'a [PathBuf]) -> Self {
+        Self { plastid, reads, cache: Default::default() }
+    }
+
+    pub fn witnesses(&self, queries: &[(usize, Vec<u8>)]) -> Result<FxHashSet<usize>> {
+        let mut cache = self.cache.borrow_mut();
+        let mut pending = BTreeMap::new();
+        for (_, seq) in queries.iter().filter(|(_, seq)| !cache.contains_key(seq)) {
+            let reverse = revcomp(seq);
+            pending.entry(seq.as_slice()).or_insert((reverse, FxHashSet::default()));
+        }
+        if !pending.is_empty() {
+            for path in self.reads {
+                if fs::metadata(path)?.len() == 0 { continue; }
+                let (batches, reader) = read_batches(std::slice::from_ref(path));
+                for batch in batches {
+                    for r in batch {
+                        let Ok(sequence) = std::str::from_utf8(&r.seq) else { continue };
+                        for (&needle, (rc, ids)) in &mut pending {
+                            if ids.len() >= MIN_READS { continue; }
+                            let (Ok(forward), Ok(reverse)) = (std::str::from_utf8(needle), std::str::from_utf8(rc)) else { continue };
+                            if sequence.contains(forward) || sequence.contains(reverse) {
+                                ids.insert(sample_name(&r.id, true).to_vec());
+                            }
+                        }
+                    }
+                }
+                reader.join().expect("MTPT witness reader panicked")?;
+                if pending.values().all(|(_, ids)| ids.len() >= MIN_READS) { break; }
+            }
+            for (query, (_, ids)) in pending { cache.insert(query.to_vec(), ids.len() >= MIN_READS); }
+        }
+        Ok(queries.iter().filter_map(|(i, query)| cache[query].then_some(*i)).collect())
+    }
+}
+
 fn circular(header: &str) -> bool {
     header.split_whitespace().any(|field| field == "circular=true")
 }
@@ -437,7 +639,7 @@ pub(crate) fn extended_ends(
     graph: &Graph, ends: &[Oriented], plastid: &Words, selection: &Report,
     before: &[(String, Vec<u8>)], after: &[(String, Vec<u8>)],
 ) -> Vec<String> {
-    let tips = Tips::new(graph, ends, plastid);
+    let tips = Tips::with_mode(graph, ends, plastid, !selection.mtpt_only);
     let witnessed = |molecules: &[(String, Vec<u8>)]| {
         molecules.iter().flat_map(|(h, seq)| {
             let wrap;
@@ -468,6 +670,25 @@ fn contains_junction(molecules: &[(String, Vec<u8>)], seam: &[u8]) -> bool {
         } else { seq };
         std::str::from_utf8(seq).is_ok_and(|s| s.contains(forward) || s.contains(reverse))
     })
+}
+
+/// An almost complete circle must not silently replace a linear molecule if the
+/// discarded MTPT terminal window has independent mitochondrial read support.
+pub(crate) fn loses_supported_tails<'a>(
+    support: &MtptReadSupport<'_>, originals: impl Iterator<Item = &'a [u8]>, closed: &[u8],
+) -> Result<bool> {
+    let mut queries = Vec::new();
+    let circle = [("circular=true".to_owned(), closed.to_vec())];
+    for seq in originals.filter(|s| s.len() >= ANCHOR_BP) {
+        for tail in [&seq[..ANCHOR_BP], &seq[seq.len() - ANCHOR_BP..]] {
+            if mostly_plastid(tail, support.plastid) && diagnostic_markers(tail, support.plastid)
+                && !contains_junction(&circle, tail)
+            {
+                queries.push((queries.len(), tail.to_vec()));
+            }
+        }
+    }
+    Ok(!support.witnesses(&queries)?.is_empty())
 }
 
 /// Protect the previous walk's adjacencies irrespective of overall base retention.
@@ -503,15 +724,72 @@ pub(crate) fn lost_junctions(
     lost.into_iter().collect()
 }
 
+/// Segments not placed in a representative, but linked to one by independent
+/// read records. A graph edge alone is not enough to export an extra sequence.
+pub(crate) fn unplaced_segments(
+    graph: &Graph, walks: &[(Vec<Oriented>, bool)], evidence: &serde_json::Value, plastid: &Words,
+    represented: &Words,
+) -> Vec<usize> {
+    let used: FxHashSet<_> = walks.iter().flat_map(|(walk, _)| walk.iter().map(|o| o.0)).collect();
+    let supported: FxHashSet<_> = evidence["thread_evidence"]["links"].as_array().into_iter().flatten()
+        .filter(|link| link["records"].as_u64().is_some_and(|n| n >= MIN_READS as u64))
+        .filter_map(|link| Some((link["from"].as_str()?, link["to"].as_str()?)))
+        .collect();
+    let connected: FxHashSet<_> = graph.links.iter().filter_map(|&(a, b)| {
+        let extra = match (used.contains(&a.0), used.contains(&b.0)) {
+            (true, false) => b.0,
+            (false, true) => a.0,
+            _ => return None,
+        };
+        let accepted = |from, to| supported.contains(&(graph.label(from).as_str(), graph.label(to).as_str()));
+        (accepted(a, b) || accepted(flip(b), flip(a))).then_some(extra)
+    }).collect();
+    graph.seqs.iter().enumerate().filter_map(|(i, seq)| {
+        let (mut total, mut known) = (0usize, 0usize);
+        for (_, key) in CanonicalKmers::new(seq, K) {
+            total += 1;
+            known += usize::from(represented.contains(&key));
+        }
+        let new_sequence = (known as f64) < UNPLACED_MAX_REPRESENTED * total.max(1) as f64;
+        (seq.len() >= MIN_UNPLACED_SEGMENT_BP && connected.contains(&i) && new_sequence
+            && (!mostly_plastid(seq, plastid) || diagnostic_markers(seq, plastid))).then_some(i)
+    }).collect()
+}
+
+/// The canonical words of every record in those FASTA files that exist (representatives and
+/// their configurations), for `unplaced_segments`.
+pub(crate) fn represented_words(paths: &[std::path::PathBuf]) -> Result<Words> {
+    let mut words = Words::default();
+    for path in paths.iter().filter(|p| p.is_file()) {
+        for_each_rec(path, |r| words.extend(CanonicalKmers::new(&r.seq, K).map(|(_, k)| k)))?;
+    }
+    Ok(words)
+}
+
 /// Reject loss of original mt-specific sequence or a detached pt-like molecule.
 pub(crate) fn preserves_mitochondrion(
     before: &[(String, Vec<u8>)], after: &[(String, Vec<u8>)], plastid: &Words,
+) -> bool {
+    preserves_mitochondrion_with(before, after, plastid, false)
+}
+
+/// `preserves_mitochondrion`; with `mtpt_pieces`, a pt-like molecule without a 1 kb
+/// mt-specific anchor is still allowed when the assembled sequence carries the spaced
+/// mitochondrial variants of an MTPT (`diagnostic_markers`). The caller passes it only for an
+/// MTPT round whose retry closes graph dead ends, so the piece lies between mitochondrial
+/// segments: Carex laevigata's 8.7 kb MTPT interior (93% plastid 21-mers) closed both facing
+/// ends, but sat between two short ambiguous bubbles and came out as its own 7,833 bp molecule.
+pub(crate) fn preserves_mitochondrion_with(
+    before: &[(String, Vec<u8>)], after: &[(String, Vec<u8>)], plastid: &Words, mtpt_pieces: bool,
 ) -> bool {
     let mt: Words = before.iter().flat_map(|(_, seq)| CanonicalKmers::new(seq, K))
         .map(|(_, k)| k).filter(|k| !plastid.contains(k)).collect();
     let after_words: Words = after.iter().flat_map(|(_, seq)| CanonicalKmers::new(seq, K)).map(|(_, k)| k).collect();
     !mt.is_empty() && (mt.intersection(&after_words).count() as f64) >= MIN_RETAINED_MT_SHARE * mt.len() as f64
-        && after.iter().all(|(_, seq)| !has_anchor(seq, |k| plastid.contains(&k)) || has_anchor(seq, |k| mt.contains(&k)))
+        && after.iter().all(|(_, seq)| {
+            !has_anchor(seq, |k| plastid.contains(&k)) || has_anchor(seq, |k| mt.contains(&k))
+                || (mtpt_pieces && diagnostic_markers(seq, plastid))
+        })
 }
 
 #[cfg(test)]
@@ -532,6 +810,156 @@ mod tests {
 
     fn record(seq: Vec<u8>) -> (String, Vec<u8>) { ("molecule circular=false".into(), seq) }
 
+    #[test]
+    fn mtpt_anchor_accepts_only_exact_diagnostic_suffix_on_both_strands() {
+        let donor = dna(ANCHOR_BP + 600, 443);
+        let mut mt = donor.clone();
+        for i in [140, 390, 670] { mt[i] = if mt[i] == b'A' { b'C' } else { b'A' }; }
+        let pt = plastid_words(&[record(donor.clone())]);
+        let g = graph(mt[..ANCHOR_BP].to_vec());
+        let tips = Tips::with_mode(&g, &[(0, true)], &pt, false);
+        assert!(mostly_plastid(&g.seqs[0], &pt));
+        assert!(Tips::new(&g, &[(0, true)], &pt).crossings(&mt).is_empty());
+        assert!(tips.crossings(&donor).is_empty());
+        assert!(tips.crossings(&mt[1..]).is_empty());
+        let hits = tips.crossings(&mt);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].mtpt);
+        assert_eq!(hits[0].extension, 600);
+        assert_eq!(tips.crossings(&revcomp(&mt))[0].key, hits[0].key);
+        let rev_graph = graph(revcomp(&g.seqs[0]));
+        assert_eq!(Tips::with_mode(&rev_graph, &[(0, false)], &pt, false).crossings(&mt)[0].key, hits[0].key);
+    }
+
+    #[test]
+    fn mtpt_junctions_need_more_reads_than_the_nuclear_depth_explains() {
+        assert_eq!(mtpt_min_reads(None), MIN_READS);
+        assert_eq!(mtpt_min_reads(Some(1.0)), MIN_READS);
+        assert_eq!(mtpt_min_reads(Some(48.0)), 73);
+        let donor = dna(ANCHOR_BP + 600, 443);
+        let mut mt = donor.clone();
+        for i in [140, 390, 670] { mt[i] = if mt[i] == b'A' { b'C' } else { b'A' }; }
+        let pt = plastid_words(&[record(donor)]);
+        let g = graph(mt[..ANCHOR_BP].to_vec());
+        assert!(has_mtpt_tips(&g, &[(0, true)], &pt));
+        assert!(!has_mtpt_tips(&graph(dna(ANCHOR_BP, 7)), &[(0, true)], &pt));
+        let dir = std::env::temp_dir().join(format!("ovasm-mtpt-floor-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pool = dir.join("pool.fasta");
+        let mut file = File::create(&pool).unwrap();
+        for i in 0..5 {
+            write_rec(&mut file, &Rec { id: format!("r{i}").into_bytes(), seq: mt.clone(), qual: None }).unwrap();
+        }
+        drop(file);
+        let run = |floor| collect(&g, &[(0, true)], &pt, &[pool.clone()], &[], 100.0, 10_000_000,
+            &dir.join("out.fastq"), true, floor).unwrap();
+        let low = run(MIN_READS);
+        let audit = serde_json::to_value(&low).unwrap();
+        assert_eq!((audit["mtpt_supported_ends"].as_u64(), audit["mtpt_min_reads"].as_u64()), (Some(1), Some(MIN_READS as u64)));
+        assert_eq!((low.reads, low.mtpt_supported_ends), (5, 1));
+        let high = run(6);
+        let audit = serde_json::to_value(&high).unwrap();
+        assert!(audit.get("mtpt_supported_ends").is_none() && audit.get("mtpt_min_reads").is_none());
+        assert_eq!((high.reads, high.mtpt_supported_ends), (0, 0));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn markers_count_differing_sites_not_words() {
+        let donor = dna(ANCHOR_BP, 445);
+        let pt = plastid_words(&[record(donor.clone())]);
+        let with = |sites: &[usize]| {
+            let mut mt = donor.clone();
+            for &i in sites { mt[i] = if mt[i] == b'A' { b'C' } else { b'A' }; }
+            diagnostic_markers(&mt, &pt)
+        };
+        assert!(!with(&[300]));
+        // two sites far apart give two markers, not three
+        assert!(!with(&[100, 330]));
+        assert!(!with(&[100, 600]));
+        assert!(with(&[100, 330, 600]));
+        // three sites within MTPT_MARKER_SPAN are one local cluster
+        assert!(!with(&[100, 150, 250]));
+    }
+
+    #[test]
+    fn one_variant_cluster_is_not_three_markers() {
+        let donor = dna(ANCHOR_BP, 445);
+        let mut mt = donor.clone();
+        for i in [30, 50, 201] { mt[i] = if mt[i] == b'A' { b'C' } else { b'A' }; }
+        let pt = plastid_words(&[record(donor)]);
+        assert!(!diagnostic_markers(&mt, &pt));
+    }
+
+    #[test]
+    fn tail_guard_requires_three_original_records_and_honors_circle_seam() {
+        let donor = dna(ANCHOR_BP, 498);
+        let mut tail = donor.clone();
+        for i in [130, 420, 680] { tail[i] = if tail[i] == b'A' { b'C' } else { b'A' }; }
+        let pt = plastid_words(&[record(donor)]);
+        let middle = dna(2 * ANCHOR_BP, 497);
+        let original = [middle.clone(), tail.clone()].concat();
+        let dir = std::env::temp_dir().join(format!("ovasm-c47-mtpt-tail-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("reads.fasta");
+        let write = |ids: &[&str]| {
+            let mut file = File::create(&input).unwrap();
+            for (i, id) in ids.iter().enumerate() {
+                let seq = if i == 1 { revcomp(&original) } else { original.clone() };
+                write_rec(&mut file, &Rec { id: id.as_bytes().to_vec(), seq, qual: None }).unwrap();
+            }
+        };
+        let reads = [input.clone()];
+        write(&["one", "two", "one duplicate"]);
+        let loses = |originals: &[u8], closed: &[u8]| {
+            let support = MtptReadSupport::new(&pt, &reads);
+            loses_supported_tails(&support, std::iter::once(originals), closed).unwrap()
+        };
+        assert!(!loses(&original, &middle));
+        write(&["one", "two", "three"]);
+        assert!(loses(&original, &middle));
+        let rotated = [&original[original.len() - 300..], &original[..original.len() - 300]].concat();
+        assert!(!loses(&original, &rotated));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unplaced_export_requires_length_original_read_support_and_both_orientations() {
+        let g = Graph {
+            names: (0..5).map(|i| format!("u{i}")).collect(),
+            seqs: [2000, 1200, 1200, 999, 1400].into_iter().enumerate().map(|(i, n)| dna(n, 560 + i as u64)).collect(),
+            links: (1..5).map(|i| ((0, true), (i, true))).collect(),
+            overlaps: vec![0; 4],
+        };
+        let pt = plastid_words(&[record(g.seqs[4].clone())]);
+        let evidence = serde_json::json!({"thread_evidence": {"links": [
+            {"from": "u1-", "to": "u0-", "records": 3},
+            {"from": "u0+", "to": "u2+", "records": 2},
+            {"from": "u0+", "to": "u3+", "records": 3},
+            {"from": "u0+", "to": "u4+", "records": 3}
+        ]}});
+        let none = Words::default();
+        assert_eq!(unplaced_segments(&g, &[(vec![(0, true)], false)], &evidence, &pt, &none), [1]);
+        assert!(unplaced_segments(&g, &[(vec![(0, true), (1, true)], false)], &evidence, &pt, &none).is_empty());
+        // a junction whose sequence the representatives already hold is not exported
+        let held = plastid_words(&[record(g.seqs[1].clone())]);
+        assert!(unplaced_segments(&g, &[(vec![(0, true)], false)], &evidence, &pt, &held).is_empty());
+        // nor one that only a reported configuration holds
+        let dir = std::env::temp_dir().join(format!("ovasm-unplaced-config-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (mols, configs) = (dir.join("molecules.fasta"), dir.join("molecules.configurations.fasta"));
+        let fasta = |path: &std::path::Path, seq: &[u8]| {
+            fs::write(path, [b">r circular=false\n".as_slice(), seq, b"\n".as_slice()].concat()).unwrap();
+        };
+        fasta(&mols, &g.seqs[0]);
+        let only_mols = represented_words(&[mols.clone(), configs.clone()]).unwrap();
+        assert_eq!(unplaced_segments(&g, &[(vec![(0, true)], false)], &evidence, &pt, &only_mols), [1]);
+        fasta(&configs, &[&g.seqs[0][..], &g.seqs[1][..]].concat());
+        let with_configs = represented_words(&[mols, configs]).unwrap();
+        assert!(unplaced_segments(&g, &[(vec![(0, true)], false)], &evidence, &pt, &with_configs).is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn collect_fixture(label: &str, graph: &Graph, ends: &[Oriented], pt: &Words,
                        records: &[(String, Vec<u8>)], pt_reads: usize, cap: u64) -> (Report, Vec<Vec<u8>>) {
         let dir = std::env::temp_dir().join(format!("ovasm-c43-{label}-{}", std::process::id()));
@@ -550,7 +978,7 @@ mod tests {
         let _ = fs::remove_file(&output);
         let mut blocked = pt.clone();
         mask_plastid_pool(graph, ends, &mut blocked, &Words::default(), pt, &pt_pool).unwrap();
-        let report = collect(graph, ends, &blocked, &[mt_pool, pt_pool], &[], 100.0, cap * 10, &output).unwrap();
+        let report = collect(graph, ends, &blocked, &[mt_pool, pt_pool], &[], 100.0, cap * 10, &output, false, MIN_READS).unwrap();
         let mut names = Vec::new();
         if output.exists() { for_each_rec(&output, |r| names.push(r.id)).unwrap(); }
         names.sort();
@@ -723,7 +1151,7 @@ mod tests {
         write(&p("mt.fastq"), &["one", "duplicate another copy"]);
         write(&p("pt.fastq"), &["one repeated", "two"]);
         let run = |depth| collect(&g, &[(0, true)], &pt, &[p("mt.fastq"), p("pt.fastq")],
-            &[p("base.fastq")], depth, 1_000_000, &p("add.fastq")).unwrap();
+            &[p("base.fastq")], depth, 1_000_000, &p("add.fastq"), false, MIN_READS).unwrap();
         let report = run(100.0);
         assert_eq!(report.anchored_reads, 2);
         assert_eq!(report.reads, 0);
@@ -754,6 +1182,13 @@ mod tests {
         let before = [record(mt.clone())];
         let pt = plastid_words(&[record(donor.clone())]);
         assert!(preserves_mitochondrion(&before, &[record([&mt[..], &donor[..]].concat())], &pt));
-        assert!(!preserves_mitochondrion(&before, &[record(mt), record(donor)], &pt));
+        assert!(!preserves_mitochondrion(&before, &[record(mt.clone()), record(donor.clone())], &pt));
+        // an MTPT piece needs its own mitochondrial variants, not only the round's permission
+        assert!(!preserves_mitochondrion_with(&before, &[record(mt.clone()), record(donor.clone())], &pt, true));
+        let mut piece = donor.clone();
+        for i in [100, 400, 700] { piece[i] = if piece[i] == b'A' { b'C' } else { b'A' }; }
+        assert!(diagnostic_markers(&piece, &pt));
+        assert!(!preserves_mitochondrion(&before, &[record(mt.clone()), record(piece.clone())], &pt));
+        assert!(preserves_mitochondrion_with(&before, &[record(mt), record(piece)], &pt, true));
     }
 }

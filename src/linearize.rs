@@ -3244,7 +3244,8 @@ pub(crate) fn isoform_fasta_path(out_fasta: &Path) -> PathBuf {
     out_fasta.with_file_name(format!("{stem}.isoforms.fasta"))
 }
 
-fn configuration_fasta_path(out_fasta: &Path) -> PathBuf {
+/// Reported configurations: `molecules.fasta` -> `molecules.configurations.fasta`.
+pub(crate) fn configuration_fasta_path(out_fasta: &Path) -> PathBuf {
     let stem = out_fasta.file_stem().unwrap_or_default().to_string_lossy();
     out_fasta.with_file_name(format!("{stem}.configurations.fasta"))
 }
