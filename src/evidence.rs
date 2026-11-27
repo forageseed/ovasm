@@ -864,26 +864,16 @@ fn find_group(parent: &mut [usize], mut x: usize) -> usize {
     x
 }
 
-fn unite_groups(parent: &mut [usize], a: usize, b: usize) {
-    let ra = find_group(parent, a);
-    let rb = find_group(parent, b);
-    if ra < rb {
-        parent[rb] = ra;
-    } else if rb < ra {
-        parent[ra] = rb;
-    }
-}
-
-fn assign_with_lens(
-    links: &[(Oriented, Oriented)],
-    seg_lens: &[usize],
-    cs: Vec<Crossing>,
-    tol: f64,
-) -> (Vec<Crossing>, Vec<usize>) {
+/// The crossings of one read in groups of rivals (crossings of different links that leave one
+/// segment end, or enter one, within `SAME_PLACE` bp of each other, and all joined through such
+/// pairs), each group in index order. The groups come in the order of the pairwise scan this
+/// replaces: that scan met the rival pairs (i, j), i < j, by i then j, and gave the group of j the
+/// number of the group of i, so a group is numbered by the root the same unions leave here.
+fn rival_groups(links: &[(Oriented, Oriented)], cs: &[Crossing]) -> Vec<Vec<usize>> {
     const SAME_PLACE: i64 = 100;
     let ends = |c: &Crossing| crossing_ends_links(links, c);
     let n = cs.len();
-    let mut parent: Vec<usize> = (0..n).collect();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
     if n > 1 {
         let mut by_from: FxHashMap<Oriented, Vec<usize>> = FxHashMap::default();
         let mut by_to: FxHashMap<Oriented, Vec<usize>> = FxHashMap::default();
@@ -892,50 +882,56 @@ fn assign_with_lens(
             by_from.entry(fi).or_default().push(i);
             by_to.entry(ti).or_default().push(i);
         }
-        for mut bucket in by_from.into_values() {
-            if bucket.len() < 2 {
-                continue;
-            }
-            bucket.sort_unstable_by_key(|&i| cs[i].from_end);
-            for a in 0..bucket.len() {
-                let ia = bucket[a];
-                let pos_a = cs[ia].from_end;
-                for &ib in &bucket[a + 1..] {
-                    if cs[ib].from_end - pos_a > SAME_PLACE {
-                        break;
-                    }
-                    if cs[ia].link != cs[ib].link {
-                        unite_groups(&mut parent, ia, ib);
+        let mut near = |buckets: FxHashMap<Oriented, Vec<usize>>, at: &dyn Fn(usize) -> i64| {
+            for mut bucket in buckets.into_values() {
+                if bucket.len() < 2 {
+                    continue;
+                }
+                bucket.sort_unstable_by_key(|&i| at(i));
+                for a in 0..bucket.len() {
+                    let ia = bucket[a];
+                    for &ib in &bucket[a + 1..] {
+                        if at(ib) - at(ia) > SAME_PLACE {
+                            break;
+                        }
+                        if cs[ia].link != cs[ib].link {
+                            pairs.push((ia.min(ib), ia.max(ib)));
+                        }
                     }
                 }
             }
-        }
-        for mut bucket in by_to.into_values() {
-            if bucket.len() < 2 {
-                continue;
-            }
-            bucket.sort_unstable_by_key(|&i| cs[i].to_start);
-            for a in 0..bucket.len() {
-                let ia = bucket[a];
-                let pos_a = cs[ia].to_start;
-                for &ib in &bucket[a + 1..] {
-                    if cs[ib].to_start - pos_a > SAME_PLACE {
-                        break;
-                    }
-                    if cs[ia].link != cs[ib].link {
-                        unite_groups(&mut parent, ia, ib);
-                    }
-                }
-            }
+        };
+        near(by_from, &|i| cs[i].from_end);
+        near(by_to, &|i| cs[i].to_start);
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    let mut parent: Vec<usize> = (0..n).collect();
+    for (i, j) in pairs {
+        let (ri, rj) = (find_group(&mut parent, i), find_group(&mut parent, j));
+        if ri != rj {
+            parent[rj] = ri;
         }
     }
-    let mut groups: Vec<Option<Vec<&Crossing>>> = vec![None; n];
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); n];
     for i in 0..n {
         let root = find_group(&mut parent, i);
-        groups[root].get_or_insert_with(Vec::new).push(&cs[i]);
+        groups[root].push(i);
     }
+    groups.retain(|g| !g.is_empty());
+    groups
+}
+
+fn assign_with_lens(
+    links: &[(Oriented, Oriented)],
+    seg_lens: &[usize],
+    cs: Vec<Crossing>,
+    tol: f64,
+) -> (Vec<Crossing>, Vec<usize>) {
+    let ends = |c: &Crossing| crossing_ends_links(links, c);
     let (mut kept, mut ambiguous) = (Vec::new(), Vec::new());
-    for members in groups.into_iter().flatten() {
+    for group in rival_groups(links, &cs) {
+        let members: Vec<&Crossing> = group.iter().map(|&i| &cs[i]).collect();
         if members.len() == 1 {
             kept.push(*members[0]);
             continue;
@@ -2303,6 +2299,62 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn rival_groups_are_those_of_the_pairwise_scan_in_its_order() {
+        // the scan `rival_groups` replaced (evidence::assign before dcb9ba3)
+        fn scan(links: &[(Oriented, Oriented)], cs: &[Crossing]) -> Vec<Vec<usize>> {
+            const SAME_PLACE: i64 = 100;
+            let ends = |c: &Crossing| crossing_ends_links(links, c);
+            let n = cs.len();
+            let mut group: Vec<usize> = (0..n).collect();
+            for i in 0..n {
+                for j in i + 1..n {
+                    let ((fi, ti), (fj, tj)) = (ends(&cs[i]), ends(&cs[j]));
+                    let rival = cs[i].link != cs[j].link
+                        && ((fi == fj && (cs[i].from_end - cs[j].from_end).abs() <= SAME_PLACE)
+                            || (ti == tj && (cs[i].to_start - cs[j].to_start).abs() <= SAME_PLACE));
+                    if rival {
+                        let (gi, gj) = (group[i], group[j]);
+                        group.iter_mut().filter(|x| **x == gj).for_each(|x| *x = gi);
+                    }
+                }
+            }
+            let mut ids = group.clone();
+            ids.sort_unstable();
+            ids.dedup();
+            ids.into_iter().map(|id| (0..n).filter(|&i| group[i] == id).collect()).collect()
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m) as usize
+        };
+        let (mut reordered, mut merged) = (0, 0);
+        for _ in 0..20_000 {
+            let links: Vec<(Oriented, Oriented)> =
+                (0..5).map(|_| ((next(3), next(2) == 0), (next(3), next(2) == 0))).collect();
+            let mut cs: Vec<Crossing> = (0..2 + next(7))
+                .map(|_| Crossing {
+                    link: next(5),
+                    along: next(2) == 0,
+                    to_start: [0, 60, 100, 101, 160, 500][next(6)],
+                    from_end: [0, 60, 100, 101, 160, 500][next(6)],
+                    score: 0,
+                    share: 1.0,
+                })
+                .collect();
+            cs.sort_unstable_by_key(|c| (c.link, c.along));
+            let (want, got) = (scan(&links, &cs), rival_groups(&links, &cs));
+            assert_eq!(got, want, "{links:?} {:?}", cs.iter().map(|c| (c.link, c.along, c.to_start, c.from_end)).collect::<Vec<_>>());
+            merged += usize::from(want.iter().any(|g| g.len() > 2));
+            // the scan does not number a group by its first member
+            reordered += usize::from(want.windows(2).any(|w| w[0][0] > w[1][0]));
+        }
+        assert!(merged > 1000 && reordered > 100, "{merged} {reordered}");
+    }
 
     fn dense_edge() -> (Graph, Vec<u8>) {
         let seq = rng_seq(500, 510);
