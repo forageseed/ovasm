@@ -66,33 +66,81 @@ type Junction = (usize, [u8; PATH_BP]); // oriented graph end, proximal outward 
 /// stay out. Carex laevigata (`run hifi --organelle mitochondrion`, freeze-1124-v8): without the
 /// plastid's words a 176,829 bp MTPT-rich mitochondrial component was removed as
 /// "other_organelle_copy" and the run covered 0.93 of the reference.
+/// At most `PLASTID_READ_WORDS_MAX_BASES` are read, which bounds the word table whatever the
+/// recruitment kept (`--recruit-max-bases`).
 pub(crate) fn plastid_read_words(path: &std::path::Path) -> Result<Words> {
-    let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
+    if fs::metadata(path)?.len() == 0 {
+        return Ok(Words::default());
+    }
     let (batches, reader) = read_batches(&[path.to_path_buf()]);
-    for batch in batches {
+    let mut counter = ReadWordCounter::default();
+    for batch in &batches {
+        if !counter.add(&batch) {
+            break;
+        }
+    }
+    // a dropped receiver stops the readers without an error (`recruit::read_batches`)
+    drop(batches);
+    reader.join().expect("plastid read reader panicked")?;
+    Ok(counter.solid())
+}
+
+/// Bases of plastid reads `plastid_read_words` reads at most: 50 Mb is over 300x of a 150 kb
+/// plastome, and a word table of at most 50 M words (HiFi plastid reads hold a few hundred
+/// thousand distinct ones).
+pub(crate) const PLASTID_READ_WORDS_MAX_BASES: u64 = 50_000_000;
+
+/// Per-read word counts for `plastid_read_words`.
+#[derive(Default)]
+struct ReadWordCounter {
+    counts: FxHashMap<u64, u32>,
+    bases: u64,
+}
+
+impl ReadWordCounter {
+    /// Counts a batch; false once `PLASTID_READ_WORDS_MAX_BASES` are counted.
+    fn add(&mut self, batch: &[crate::recruit::Rec]) -> bool {
         let per_read: Vec<Vec<u64>> = batch.par_iter().map(|r| {
             let mut w: Vec<_> = CanonicalKmers::new(&r.seq, K).map(|(_, km)| km).collect();
             w.sort_unstable();
             w.dedup();
             w
         }).collect();
-        for w in per_read {
+        for (r, w) in batch.iter().zip(per_read) {
+            if self.bases >= PLASTID_READ_WORDS_MAX_BASES {
+                return false;
+            }
+            self.bases += r.seq.len() as u64;
             for km in w {
-                let c = counts.entry(km).or_insert(0);
+                let c = self.counts.entry(km).or_insert(0);
                 *c = c.saturating_add(1);
             }
         }
+        self.bases < PLASTID_READ_WORDS_MAX_BASES
     }
-    reader.join().expect("plastid read reader panicked")?;
-    let minimum = MIN_READS as u32;
-    let mut solid: Vec<u32> = counts.values().copied().filter(|&c| c >= minimum).collect();
+
+    /// The words in at least a quarter of the reads at the typical solid word (`MIN_READS` at
+    /// least); none when no word reaches `MIN_READS`.
+    fn solid(self) -> Words {
+        let minimum = MIN_READS as u32;
+        let cutoff = match solid_word_cutoff(self.counts.values().copied(), minimum) {
+            Some(c) => c,
+            None => return Words::default(),
+        };
+        self.counts.into_iter().filter(|&(_, c)| c >= cutoff).map(|(k, _)| k).collect()
+    }
+}
+
+/// The read count a word needs in `ReadWordCounter::solid`: a quarter of the median count of the
+/// words seen in at least `minimum` reads, and `minimum` at least; `None` when no word is.
+fn solid_word_cutoff(counts: impl Iterator<Item = u32>, minimum: u32) -> Option<u32> {
+    let mut solid: Vec<u32> = counts.filter(|&c| c >= minimum).collect();
     if solid.is_empty() {
-        return Ok(Words::default());
+        return None;
     }
     let mid = solid.len() / 2;
     let typical = *solid.select_nth_unstable(mid).1;
-    let cutoff = (typical / 4).max(minimum);
-    Ok(counts.into_iter().filter(|&(_, c)| c >= cutoff).map(|(k, _)| k).collect())
+    Some((typical / 4).max(minimum))
 }
 
 pub(crate) fn plastid_words(molecules: &[(String, Vec<u8>)]) -> Words {
@@ -839,6 +887,71 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             b"ACGT"[(seed >> 35 & 3) as usize]
         }).collect()
+    }
+
+    fn rec(seq: &[u8]) -> Rec {
+        Rec { id: b"r".to_vec(), seq: seq.to_vec(), qual: None }
+    }
+
+    #[test]
+    fn solid_word_cutoff_is_a_quarter_of_the_typical_word_and_min_reads_at_least() {
+        assert_eq!(MIN_READS, 3);
+        assert_eq!(solid_word_cutoff([].into_iter(), 3), None);
+        assert_eq!(solid_word_cutoff([1, 2, 2].into_iter(), 3), None);
+        // median of the solid counts 200: cutoff 50
+        assert_eq!(solid_word_cutoff([3, 200, 200, 201, 2].into_iter(), 3), Some(50));
+        // a low typical count keeps the floor
+        assert_eq!(solid_word_cutoff([3, 4, 8].into_iter(), 3), Some(3));
+    }
+
+    #[test]
+    fn plastid_read_words_of_too_few_reads_are_none() {
+        let plastid = dna(2_000, 7);
+        let mut c = ReadWordCounter::default();
+        assert!(c.add(&[rec(&plastid), rec(&plastid)]));
+        assert!(c.solid().is_empty(), "two reads are fewer than MIN_READS");
+    }
+
+    #[test]
+    fn plastid_read_words_keep_deep_words_and_leave_out_shallow_flanks() {
+        let plastid = dna(3_000, 11);
+        let flank = dna(1_000, 99);
+        let mut batch: Vec<Rec> = (0..40).map(|_| rec(&plastid)).collect();
+        // an MTPT read at the mitochondrion's lower depth: plastid words with a mitochondrial flank
+        let mtpt = [&plastid[..1_000], &flank[..]].concat();
+        batch.extend((0..4).map(|_| rec(&mtpt)));
+        let mut c = ReadWordCounter::default();
+        assert!(c.add(&batch));
+        let words = c.solid();
+        let has = |s: &[u8]| CanonicalKmers::new(s, K).all(|(_, k)| words.contains(&k));
+        assert!(has(&plastid));
+        assert!(CanonicalKmers::new(&flank, K).all(|(_, k)| !words.contains(&k)), "4 of 44 reads are under a quarter of 40");
+    }
+
+    #[test]
+    fn plastid_read_words_stop_at_the_base_cap() {
+        let read = dna(1_000, 5);
+        let mut c = ReadWordCounter::default();
+        c.bases = PLASTID_READ_WORDS_MAX_BASES - 500;
+        assert!(!c.add(&[rec(&read), rec(&read), rec(&read)]));
+        assert_eq!(c.bases, PLASTID_READ_WORDS_MAX_BASES + 500, "one read past the cap, then no more");
+    }
+
+    #[test]
+    fn plastid_read_words_of_an_empty_file_are_none() {
+        let dir = std::env::temp_dir().join(format!("ovasm-plastid-words-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("plastid.fastq");
+        fs::write(&p, b"").unwrap();
+        assert!(plastid_read_words(&p).unwrap().is_empty());
+        // a malformed file is an error the caller logs and passes over (`assemble_organelle`)
+        fs::write(&p, b"@r
+ACGT
++
+II
+").unwrap();
+        assert!(plastid_read_words(&p).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn graph(seq: Vec<u8>) -> Graph {

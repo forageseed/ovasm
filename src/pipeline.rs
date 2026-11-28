@@ -4247,6 +4247,24 @@ fn shallow_retry_applies(cfg: &RunConfig) -> bool {
 /// recruitment ran into the 12 h limit, so nothing was published.
 const SHALLOW_RETRY_MAX_LINEAR: usize = 4;
 
+/// What `shallow_gate_retry` does after the first attempt, by its linear molecules.
+#[derive(Debug, PartialEq)]
+enum RetryPlan {
+    /// No molecule open: nothing to retry.
+    NotNeeded,
+    /// More than `SHALLOW_RETRY_MAX_LINEAR` open: no retry, recorded in summary.json.
+    TooManyLinear,
+    Retry,
+}
+
+fn shallow_retry_plan(linear: usize) -> RetryPlan {
+    match linear {
+        0 => RetryPlan::NotNeeded,
+        n if n > SHALLOW_RETRY_MAX_LINEAR => RetryPlan::TooManyLinear,
+        _ => RetryPlan::Retry,
+    }
+}
+
 /// One organelle, HiFi reads, gated recruitment at the default fold (`shallow_retry_applies`):
 /// when the assembly leaves a molecule linear, recruit and assemble once more with the gate at
 /// `SHALLOW_GATE_FOLD` times the nuclear peak, and keep that only if it leaves fewer linear
@@ -4285,20 +4303,23 @@ fn shallow_gate_retry(
         assemble_organelle(&c, organelle, &r, &c.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, &[], gate.as_deref(), None, None)
     };
     let mut open = 0;
+    let mut skipped = false;
     let (mut report, retry) = staged_run(
         &cfg.out,
         |dir| attempt(dir, None),
         |first, dir| {
             open = linear_molecules(first).unwrap_or(0);
-            if open == 0 {
-                return None;
-            }
-            if open > SHALLOW_RETRY_MAX_LINEAR {
-                log(&format!(
-                    "{organelle}: {open} linear molecule(s) at the default gate, more than \
-                     {SHALLOW_RETRY_MAX_LINEAR}: no lower-gate retry (it is for one shallow stretch)"
-                ));
-                return None;
+            match shallow_retry_plan(open) {
+                RetryPlan::NotNeeded => return None,
+                RetryPlan::TooManyLinear => {
+                    skipped = true;
+                    log(&format!(
+                        "{organelle}: {open} linear molecule(s) at the default gate, more than \
+                         {SHALLOW_RETRY_MAX_LINEAR}: no lower-gate retry (it is for one shallow stretch)"
+                    ));
+                    return None;
+                }
+                RetryPlan::Retry => {}
             }
             log(&format!(
                 "{organelle}: {open} linear molecule(s) at the default gate: recruiting again at {SHALLOW_GATE_FOLD}x the nuclear peak"
@@ -4328,6 +4349,7 @@ fn shallow_gate_retry(
         },
     )?;
     let note = match &retry {
+        Retry::NotRun if skipped => Some(json!({"skipped": "too_many_linear", "first_linear_molecules": open, "max_linear": SHALLOW_RETRY_MAX_LINEAR})),
         Retry::NotRun => None,
         Retry::KeptSecond => Some(json!({"fold": SHALLOW_GATE_FOLD, "first_linear_molecules": open, "kept": true})),
         Retry::KeptFirst => Some(json!({"fold": SHALLOW_GATE_FOLD, "first_linear_molecules": open, "kept": false})),
@@ -4583,6 +4605,21 @@ fn add_back_graph_end_round(
     Ok(Some((outcome, with, report.mtpt_supported_ends > 0, report.bases)))
 }
 
+/// Whether `assemble_organelle` reads the plastid's words from the recruited plastid reads
+/// (`graph_end_addback::plastid_read_words`): a `--organelle mitochondrion` HiFi run of the whole
+/// genome, which recruits the plastid's reads beside the mitochondrion's in this very run and
+/// assembles no plastid. A run of both organelles without a finished plastid (the plastid not
+/// assembled, or assembled after the mitochondrion) keeps the gene rule, and so does a run of
+/// target reads (`--read-set target`, the long-read paths), whose `--out` may hold another run's
+/// `recruit/plastid.fastq`.
+fn recruited_plastid_words_apply(cfg: &RunConfig, organelle: &str, finished_plastid: bool) -> bool {
+    !finished_plastid
+        && organelle == "mitochondrion"
+        && cfg.organelle == OrganelleChoice::Mitochondrion
+        && cfg.read_type == ReadType::Hifi
+        && cfg.read_set == ReadSet::WholeGenome
+}
+
 fn assemble_organelle(
     cfg: &RunConfig,
     organelle: &str,
@@ -4624,18 +4661,25 @@ fn assemble_organelle(
     // a mitochondrion-only HiFi run assembles no plastid but recruits its reads beside the
     // mitochondrion: their words tell the filter a plastid copy from an MTPT-rich mitochondrial
     // component (`graph_end_addback::plastid_read_words`)
-    let recruited_plastid_words = match (finished_plastid, cfg.read_type, organelle) {
-        (None, ReadType::Hifi, "mitochondrion") => {
-            let reads = cfg.out.join("recruit").join("plastid.fastq");
-            if fs::metadata(&reads).is_ok_and(|m| m.len() > 0) {
-                let words = crate::graph_end_addback::plastid_read_words(&reads)?;
-                log(&format!("{} plastid words from {} for the component filter", words.len(), reads.display()));
-                Some(words).filter(|w| !w.is_empty())
-            } else {
-                None
+    let recruited_plastid_words = if recruited_plastid_words_apply(cfg, organelle, finished_plastid.is_some()) {
+        let reads = cfg.out.join("recruit").join("plastid.fastq");
+        if fs::metadata(&reads).is_ok_and(|m| m.len() > 0) {
+            // the file only helps the filter: a read error leaves the gene rule as it was
+            match crate::graph_end_addback::plastid_read_words(&reads) {
+                Ok(words) => {
+                    log(&format!("{} plastid words from {} for the component filter", words.len(), reads.display()));
+                    Some(words).filter(|w| !w.is_empty())
+                }
+                Err(e) => {
+                    log(&format!("plastid words not read from {} ({e:#}); the component filter goes by genes", reads.display()));
+                    None
+                }
             }
+        } else {
+            None
         }
-        _ => None,
+    } else {
+        None
     };
     let mut attempts = GraphAttempts {
         high_error: cfg.high_error,
@@ -5942,6 +5986,16 @@ mod tests {
     /// linearization.json and evidence.json included, and every report names `--out`; when the
     /// second attempt fails after writing part of its files, the same. The second stays when it
     /// is preferred, whole.
+    #[test]
+    fn shallow_retry_runs_for_a_few_linear_molecules_only() {
+        assert_eq!(shallow_retry_plan(0), RetryPlan::NotNeeded);
+        assert_eq!(shallow_retry_plan(1), RetryPlan::Retry);
+        assert_eq!(shallow_retry_plan(SHALLOW_RETRY_MAX_LINEAR), RetryPlan::Retry);
+        assert_eq!(shallow_retry_plan(SHALLOW_RETRY_MAX_LINEAR + 1), RetryPlan::TooManyLinear);
+        // Larix sibirica: 31 linear of 35 at the default gate
+        assert_eq!(shallow_retry_plan(31), RetryPlan::TooManyLinear);
+    }
+
     #[test]
     fn the_attempt_kept_comes_out_whole_with_its_fasta_and_its_reports_naming_out() {
         use super::{prefer_retry, staged_run};
