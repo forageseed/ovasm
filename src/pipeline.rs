@@ -4237,6 +4237,16 @@ fn shallow_retry_applies(cfg: &RunConfig) -> bool {
         && cfg.recruit != RecruitBy::Discover
 }
 
+/// The most linear molecules a first attempt may leave for `shallow_gate_retry` to try the lower
+/// gate. The retry is for one organelle whose reads stand below the gate over a stretch, which
+/// leaves one or two molecules open (Ceratobasidium cereale 1, Alnus glutinosa 2: kept in
+/// freeze-1124-v8); a first attempt with many open molecules is a large, fragmented genome, and the
+/// lower gate kept none of them (Inga laurina 3, Carex depauperata 3, Athalia rosae 7, Musa 37)
+/// while it repeats the whole recruitment: Larix sibirica (`run hifi --organelle mitochondrion`,
+/// 8 threads, freeze-1124-v8) left 31 linear molecules after 60 passes and ~10 h, and the second
+/// recruitment ran into the 12 h limit, so nothing was published.
+const SHALLOW_RETRY_MAX_LINEAR: usize = 4;
+
 /// One organelle, HiFi reads, gated recruitment at the default fold (`shallow_retry_applies`):
 /// when the assembly leaves a molecule linear, recruit and assemble once more with the gate at
 /// `SHALLOW_GATE_FOLD` times the nuclear peak, and keep that only if it leaves fewer linear
@@ -4281,6 +4291,13 @@ fn shallow_gate_retry(
         |first, dir| {
             open = linear_molecules(first).unwrap_or(0);
             if open == 0 {
+                return None;
+            }
+            if open > SHALLOW_RETRY_MAX_LINEAR {
+                log(&format!(
+                    "{organelle}: {open} linear molecule(s) at the default gate, more than \
+                     {SHALLOW_RETRY_MAX_LINEAR}: no lower-gate retry (it is for one shallow stretch)"
+                ));
                 return None;
             }
             log(&format!(
