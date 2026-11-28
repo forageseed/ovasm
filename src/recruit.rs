@@ -852,6 +852,8 @@ fn is_repeat(reads: &[(f64, usize)], deep: f64, scale: f64, genome_span: f64) ->
 enum Keep {
     /// None: the target no longer extends.
     Nothing,
+    /// Active recount target streaming directly from the replay cache (skips pass file writes, keeps frontier).
+    CacheRecount,
     /// The reads new to it, the only ones extension reads.
     Fresh,
     /// All of them (a bootstrapped target recounts all its reads every pass).
@@ -1619,7 +1621,7 @@ fn scan(
                         let write = match w.keep.map(|k| k[t]) {
                             None | Some(Keep::All) => true,
                             Some(Keep::Fresh) => fresh,
-                            Some(Keep::Nothing) => false,
+                            Some(Keep::Nothing | Keep::CacheRecount) => false,
                         };
                         if write {
                             entry.ensure_seq();
@@ -4076,7 +4078,7 @@ pub(crate) fn run_with_options_and_gate(
                 if saturated[t] {
                     Keep::Nothing
                 } else if !boot_used[t].is_empty() {
-                    if stream_recount_from_cache { Keep::Nothing } else { Keep::All }
+                    if stream_recount_from_cache { Keep::CacheRecount } else { Keep::All }
                 } else {
                     Keep::Fresh
                 }
@@ -9494,6 +9496,65 @@ mod tests {
         assert_eq!(f_seqs, c_seqs);
         assert_eq!(c_seqs.len(), 1);
         crate::replay::Replay::remove_dir(&cache_dir).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cache_recount_keeps_frontier_walk_identical_to_keep_all() {
+        let dir = std::env::temp_dir().join(format!("ovasm-cache-recount-frontier-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mt_a = pseudo_random(2_000, 921);
+        let mt_flank = pseudo_random(2_500, 922);
+        let mt_full = mt_a.clone();
+        let frontier_read: Vec<u8> = [&mt_a[..1_200], &mt_flank].concat();
+
+        let mut bait = BaitSet::new(21);
+        let mt = bait.target("mitochondrion").unwrap();
+        bait.add_sequence(mt, &mt_a);
+        bait.prepare_lookup();
+
+        let fa = dir.join("lib.fa");
+        let lib = format!(
+            ">r_full\n{}\n>r_frontier\n{}\n",
+            std::str::from_utf8(&mt_full).unwrap(),
+            std::str::from_utf8(&frontier_read).unwrap(),
+        );
+        std::fs::write(&fa, lib).unwrap();
+        let p = test_config(&fa, dir.join("unused"), 20, true).params;
+
+        let used = vec![FxHashSet::default()];
+        let numt_a = dir.join("numt_all.fastq");
+        let numt_c = dir.join("numt_cache.fastq");
+        let out_a = dir.join("out_all");
+        let out_c = dir.join("out_cache");
+        std::fs::create_dir_all(&out_a).unwrap();
+        std::fs::create_dir_all(&out_c).unwrap();
+
+        let keep_all = [Keep::All];
+        let keep_cache = [Keep::CacheRecount];
+        let res_all = scan(
+            std::slice::from_ref(&fa),
+            &bait,
+            &p,
+            &Writes { out_dir: &out_a, numt_path: &numt_a, used: &used, keep: Some(&keep_all), mates: None, pt_targets_mask: 0, anchors: None },
+            None, None, false, false, None, None, None,
+            ScanPolicies { admission: None, exclusions: None, pass: None },
+        ).unwrap();
+        let res_cache = scan(
+            std::slice::from_ref(&fa),
+            &bait,
+            &p,
+            &Writes { out_dir: &out_c, numt_path: &numt_c, used: &used, keep: Some(&keep_cache), mates: None, pt_targets_mask: 0, anchors: None },
+            None, None, false, false, None, None, None,
+            ScanPolicies { admission: None, exclusions: None, pass: None },
+        ).unwrap();
+
+        assert_eq!(res_all.frontier[mt].kept, res_cache.frontier[mt].kept);
+        assert!(!res_cache.frontier[mt].kept.is_empty());
+        assert!(std::fs::metadata(pass_path(&out_a, "mitochondrion")).unwrap().len() > 0);
+        assert_eq!(std::fs::metadata(pass_path(&out_c, "mitochondrion")).unwrap().len(), 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
