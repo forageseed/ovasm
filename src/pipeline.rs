@@ -4604,6 +4604,22 @@ fn assemble_organelle(
         ReadType::Hifi => cfg.assemble_k.or_else(|| start_k(&recruited.recruitment)),
         ReadType::Sr => None,
     };
+    // a mitochondrion-only HiFi run assembles no plastid but recruits its reads beside the
+    // mitochondrion: their words tell the filter a plastid copy from an MTPT-rich mitochondrial
+    // component (`graph_end_addback::plastid_read_words`)
+    let recruited_plastid_words = match (finished_plastid, cfg.read_type, organelle) {
+        (None, ReadType::Hifi, "mitochondrion") => {
+            let reads = cfg.out.join("recruit").join("plastid.fastq");
+            if fs::metadata(&reads).is_ok_and(|m| m.len() > 0) {
+                let words = crate::graph_end_addback::plastid_read_words(&reads)?;
+                log(&format!("{} plastid words from {} for the component filter", words.len(), reads.display()));
+                Some(words).filter(|w| !w.is_empty())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
     let mut attempts = GraphAttempts {
         high_error: cfg.high_error,
         reads: &recruited.reads,
@@ -4623,7 +4639,7 @@ fn assemble_organelle(
         experimental_deep_bubble_fraction,
         master_circle: master_circle_rule(cfg, organelle),
         rescued_repeat_copies: false,
-        finished_plastid_words: finished_plastid.map(|pt| &pt.words),
+        finished_plastid_words: finished_plastid.map(|pt| &pt.words).or(recruited_plastid_words.as_ref()),
         profiles: &attempt_profiles,
     };
     let k_ladder_guard = StageGuard::start("k_ladder");

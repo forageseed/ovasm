@@ -58,6 +58,43 @@ pub(crate) const MIN_UNPLACED_SEGMENT_BP: usize = 1_000;
 pub(crate) type Words = FxHashSet<u64>;
 type Junction = (usize, [u8; PATH_BP]); // oriented graph end, proximal outward path
 
+/// The plastid's 21-mers from the plastid reads a mitochondrion-only run recruits beside the
+/// mitochondrion (`recruit/plastid.fastq`), for the component filter when no plastid was
+/// assembled (`components::run_with_other`). A word counts once per read; the words kept are
+/// those in at least a quarter of the reads at the typical word (and `MIN_READS`), so the
+/// mitochondrial flanks of MTPT reads that came along at the mitochondrion's far lower depth
+/// stay out. Carex laevigata (`run hifi --organelle mitochondrion`, freeze-1124-v8): without the
+/// plastid's words a 176,829 bp MTPT-rich mitochondrial component was removed as
+/// "other_organelle_copy" and the run covered 0.93 of the reference.
+pub(crate) fn plastid_read_words(path: &std::path::Path) -> Result<Words> {
+    let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
+    let (batches, reader) = read_batches(&[path.to_path_buf()]);
+    for batch in batches {
+        let per_read: Vec<Vec<u64>> = batch.par_iter().map(|r| {
+            let mut w: Vec<_> = CanonicalKmers::new(&r.seq, K).map(|(_, km)| km).collect();
+            w.sort_unstable();
+            w.dedup();
+            w
+        }).collect();
+        for w in per_read {
+            for km in w {
+                let c = counts.entry(km).or_insert(0);
+                *c = c.saturating_add(1);
+            }
+        }
+    }
+    reader.join().expect("plastid read reader panicked")?;
+    let minimum = MIN_READS as u32;
+    let mut solid: Vec<u32> = counts.values().copied().filter(|&c| c >= minimum).collect();
+    if solid.is_empty() {
+        return Ok(Words::default());
+    }
+    let mid = solid.len() / 2;
+    let typical = *solid.select_nth_unstable(mid).1;
+    let cutoff = (typical / 4).max(minimum);
+    Ok(counts.into_iter().filter(|&(_, c)| c >= cutoff).map(|(k, _)| k).collect())
+}
+
 pub(crate) fn plastid_words(molecules: &[(String, Vec<u8>)]) -> Words {
     let mut words = Words::default();
     for (header, seq) in molecules {
