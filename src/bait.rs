@@ -28,6 +28,8 @@ pub struct BaitSet {
     pub targets: Vec<Target>,
     lookup: Option<LookupIndex>,
     changes: Option<FxHashSet<u64>>,
+    /// Bitmask of target indices whose bait set gained k-mers since the last `take_changes`.
+    pub changed_targets: u8,
     /// The reads are high-error long reads (PacBio CLR; `find recruit --high-error`, set only by
     /// `ovasm run ont` when it detects them): solid k-mers from reads are counted with
     /// `SolidCounting::HighError`. Off: `SolidCounting::Exact`, as before the CLR changes.
@@ -173,6 +175,7 @@ impl BaitSet {
             targets: Vec::new(),
             lookup: None,
             changes: None,
+            changed_targets: 0,
             high_error: false,
         }
     }
@@ -262,6 +265,7 @@ impl BaitSet {
             if *entry & bit == 0 {
                 if let Some(changes) = self.changes.as_mut() {
                     changes.insert(kmer);
+                    self.changed_targets |= bit;
                 }
             }
             *entry |= bit;
@@ -288,6 +292,7 @@ impl BaitSet {
             if *entry & bit == 0 {
                 if let Some(changes) = self.changes.as_mut() {
                     changes.insert(kmer);
+                    self.changed_targets |= bit;
                 }
                 *entry |= bit;
                 added += 1;
@@ -312,6 +317,7 @@ impl BaitSet {
             if *entry & bit == 0 {
                 if let Some(changes) = self.changes.as_mut() {
                     changes.insert(kmer);
+                    self.changed_targets |= bit;
                 }
                 *entry |= bit;
                 added += 1;
@@ -348,6 +354,7 @@ impl BaitSet {
             if *entry & bit == 0 {
                 if let Some(changes) = self.changes.as_mut() {
                     changes.insert(kmer);
+                    self.changed_targets |= bit;
                 }
                 *entry |= bit;
                 added += 1;
@@ -368,12 +375,18 @@ impl BaitSet {
     /// `CanonicalKmers::new(seq, k).map(|(pos, km)| (pos, self.get(km)))` gives them, with the
     /// prepared index's memory reads issued ahead so that their latencies overlap.
     #[inline]
-    pub fn scan_masks(&self, seq: &[u8], mut f: impl FnMut(usize, u8)) {
+    pub fn scan_masks_until(
+        &self,
+        keys: impl Iterator<Item = (usize, u64)>,
+        mut f: impl FnMut(usize, u8) -> std::ops::ControlFlow<()>,
+    ) {
         let index = match &self.lookup {
             Some(index) if index.bloom.len() * 64 + index.keys.len() * 9 >= PREFETCH_FROM_BYTES => index,
             _ => {
-                for (pos, km) in CanonicalKmers::new(seq, self.k) {
-                    f(pos, self.get(km));
+                for (pos, km) in keys {
+                    if f(pos, self.get(km)).is_break() {
+                        return;
+                    }
                 }
                 return;
             }
@@ -389,10 +402,12 @@ impl BaitSet {
                 prefetch(&index.masks[LookupIndex::slot(e.2, index.table_mask)]);
             }
         };
-        for (pos, key) in CanonicalKmers::new(seq, self.k) {
+        for (pos, key) in keys {
             if n >= AHEAD {
                 let e = ring[n % AHEAD];
-                f(e.0, if e.3 { index.exact(e.1, e.2) } else { 0 });
+                if f(e.0, if e.3 { index.exact(e.1, e.2) } else { 0 }).is_break() {
+                    return;
+                }
             }
             let h = mix(key);
             prefetch(&index.bloom[h as usize & index.bloom_mask]);
@@ -408,8 +423,36 @@ impl BaitSet {
         }
         for i in n.saturating_sub(AHEAD)..n {
             let e = ring[i % AHEAD];
-            f(e.0, if e.3 { index.exact(e.1, e.2) } else { 0 });
+            if f(e.0, if e.3 { index.exact(e.1, e.2) } else { 0 }).is_break() {
+                return;
+            }
         }
+    }
+
+    #[inline]
+    pub fn scan_masks(&self, seq: &[u8], mut f: impl FnMut(usize, u8)) {
+        self.scan_masks_until(CanonicalKmers::new(seq, self.k), |pos, mask| {
+            f(pos, mask);
+            std::ops::ControlFlow::Continue(())
+        });
+    }
+
+    #[inline]
+    pub fn scan_masks_packed(&self, packed: &[u8], len: usize, mut f: impl FnMut(usize, u8)) {
+        self.scan_masks_until(crate::kmer::PackedKmers::new(packed, len, self.k).enumerate(), |pos, mask| {
+            f(pos, mask);
+            std::ops::ControlFlow::Continue(())
+        });
+    }
+
+    #[inline]
+    pub fn scan_masks_packed_until(
+        &self,
+        packed: &[u8],
+        len: usize,
+        f: impl FnMut(usize, u8) -> std::ops::ControlFlow<()>,
+    ) {
+        self.scan_masks_until(crate::kmer::PackedKmers::new(packed, len, self.k).enumerate(), f);
     }
 
     /// Whether any of `keys` is in the set, as `keys.any(|km| self.get(km) != 0)` says, with the
@@ -466,7 +509,7 @@ impl BaitSet {
 
     /// Preserve the effective bait, without retaining transient scan indexes.
     pub(crate) fn snapshot(&self) -> Self {
-        Self { k: self.k, map: self.map.clone(), targets: self.targets.clone(), lookup: None, changes: None, high_error: self.high_error }
+        Self { k: self.k, map: self.map.clone(), targets: self.targets.clone(), lookup: None, changes: None, changed_targets: 0, high_error: self.high_error }
     }
 
     /// Rebuild after extension, before scanning reads (see `LookupIndex`).
@@ -479,12 +522,15 @@ impl BaitSet {
     /// matters just as much as a new key: either can change a read's classification.
     pub fn track_changes(&mut self) {
         self.changes = Some(FxHashSet::default());
+        self.changed_targets = 0;
     }
 
     pub fn take_changes(&mut self) -> Self {
         let keys = std::mem::take(self.changes.as_mut().expect("tracking enabled"));
+        let changed_targets = std::mem::take(&mut self.changed_targets);
         let mut delta = Self::new(self.k);
         delta.map = keys.into_iter().map(|key| (key, 1)).collect();
+        delta.changed_targets = changed_targets;
         delta.prepare_lookup();
         delta
     }

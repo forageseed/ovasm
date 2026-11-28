@@ -40,6 +40,27 @@ impl Entry {
             }
         }
     }
+
+    /// Whether this entry's cached sequence matches `seq` byte-for-byte, without allocating.
+    pub fn matches_seq(&self, seq: &[u8]) -> bool {
+        if self.len != seq.len() {
+            return false;
+        }
+        let Some(packed) = &self.packed else {
+            return self.rec.seq == seq;
+        };
+        let full_bytes = seq.len() / 4;
+        for (i, chunk) in seq[..full_bytes * 4].chunks_exact(4).enumerate() {
+            if chunk != UNPACKED[packed[i] as usize] {
+                return false;
+            }
+        }
+        let rem = seq.len() & 3;
+        if rem > 0 && &seq[full_bytes * 4..] != &UNPACKED[packed[full_bytes] as usize][..rem] {
+            return false;
+        }
+        true
+    }
 }
 
 pub struct Replay {
@@ -448,6 +469,36 @@ mod tests {
         drop(handle);
         assert!(dir.join("sequence.bin").exists(), "audit must not remove its source");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn entry_matches_seq_handles_packed_unpacked_and_mismatches() {
+        for len in [0usize, 1, 2, 3, 4, 5, 19, 64, 67] {
+            let seq: Vec<u8> = (0..len).map(|i| b"ACGT"[i % 4]).collect();
+            let packed = pack(&seq);
+            let lazy = Entry {
+                rec: Rec { id: b"r".to_vec(), seq: Vec::new(), qual: None },
+                packed: packed.clone(),
+                len,
+            };
+            assert!(lazy.matches_seq(&seq), "len={len}");
+            assert!(!lazy.matches_seq(&seq[..len.saturating_sub(1)]) || len == 0);
+            if len > 0 {
+                let mut mutated = seq.clone();
+                mutated[len - 1] = if mutated[len - 1] == b'A' { b'C' } else { b'A' };
+                assert!(!lazy.matches_seq(&mutated), "tail mismatch len={len}");
+                let mut head = seq.clone();
+                head[0] = b'N';
+                assert!(!lazy.matches_seq(&head), "non-ACGT mismatch len={len}");
+            }
+        }
+        let plain = Entry {
+            rec: Rec { id: b"n".to_vec(), seq: b"ACGTN".to_vec(), qual: None },
+            packed: None,
+            len: 5,
+        };
+        assert!(plain.matches_seq(b"ACGTN"));
+        assert!(!plain.matches_seq(b"ACGTA"));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 use crate::bait::BaitSet;
 use crate::evidence::{parse_gfa, revcomp, Graph};
 use crate::kmer::CanonicalKmers;
-use crate::recruit::{classify, for_each_rec, write_rec, Call, ClassifyParams, Rec};
+use crate::recruit::{classify, classify_with_blocks, for_each_rec, write_rec, Call, ClassifyParams, Rec};
 use anyhow::Result;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
@@ -240,6 +240,7 @@ pub(crate) fn recruitment(
     params: &ClassifyParams,
     mut frontier: Option<&mut FrontierAudit>,
     exclusions: Option<&crate::read_admission::Exclusions>,
+    precomputed_shared: Option<u64>,
 ) -> Result<Value> {
     let start = Instant::now();
     let dir = out.join("source_candidates");
@@ -275,8 +276,7 @@ pub(crate) fn recruitment(
         let scored: Vec<_> = batch
             .par_iter()
             .map(|rec| {
-                let (call, score) = classify(&rec.seq, bait, params);
-                let compatible = blocks(&rec.seq, bait, params.block_gap);
+                let ((call, score), compatible) = classify_with_blocks(&rec.seq, bait, params);
                 (call, score, compatible)
             })
             .collect();
@@ -328,54 +328,59 @@ pub(crate) fn recruitment(
     }
     rows.flush()?;
     // These are all accepted competing-target ties, before optional target-depth downsampling.
-    let mut shared = BufWriter::new(File::create(dir.join("mt-pt-shared-reads.fastq"))?);
-    let mt = bait.targets.iter().position(|t| t.name == "mitochondrion");
-    let pt = bait.targets.iter().position(|t| t.name == "plastid");
-    let mut shared_count = 0u64;
-    if let (Some(mt), Some(pt)) = (mt, pt) {
-        let mut sbatch: Vec<Rec> = Vec::with_capacity(BATCH);
-        let mut s_fail = Ok(());
-        let flush_shared_batch = |sbatch: &mut Vec<Rec>,
-                                  shared: &mut BufWriter<File>,
-                                  shared_count: &mut u64|
-         -> Result<()> {
-            if sbatch.is_empty() {
-                return Ok(());
-            }
-            let ties: Vec<bool> = sbatch
-                .par_iter()
-                .map(|rec| {
-                    if let Call::Organelle(mask) = classify(&rec.seq, bait, params).0 {
-                        let allowed = mask & !exclusions.map_or(0, |plan| plan.mask(&rec.id));
-                        allowed & (1 << mt) != 0 && allowed & (1 << pt) != 0
-                    } else {
-                        false
-                    }
-                })
-                .collect();
-            for (rec, is_tie) in sbatch.drain(..).zip(ties) {
-                if is_tie {
-                    write_rec(shared, &rec)?;
-                    *shared_count += 1;
+    let shared_count = if let Some(count) = precomputed_shared {
+        count
+    } else {
+        let mut shared = BufWriter::new(File::create(dir.join("mt-pt-shared-reads.fastq"))?);
+        let mt = bait.targets.iter().position(|t| t.name == "mitochondrion");
+        let pt = bait.targets.iter().position(|t| t.name == "plastid");
+        let mut shared_count = 0u64;
+        if let (Some(mt), Some(pt)) = (mt, pt) {
+            let mut sbatch: Vec<Rec> = Vec::with_capacity(BATCH);
+            let mut s_fail = Ok(());
+            let flush_shared_batch = |sbatch: &mut Vec<Rec>,
+                                      shared: &mut BufWriter<File>,
+                                      shared_count: &mut u64|
+             -> Result<()> {
+                if sbatch.is_empty() {
+                    return Ok(());
                 }
-            }
-            Ok(())
-        };
-        for_each_rec(&out.join(".pass.mitochondrion.fastq"), |rec| {
-            if s_fail.is_err() {
-                return;
-            }
-            sbatch.push(rec);
-            if sbatch.len() >= BATCH {
+                let ties: Vec<bool> = sbatch
+                    .par_iter()
+                    .map(|rec| {
+                        if let Call::Organelle(mask) = classify(&rec.seq, bait, params).0 {
+                            let allowed = mask & !exclusions.map_or(0, |plan| plan.mask(&rec.id));
+                            allowed & (1 << mt) != 0 && allowed & (1 << pt) != 0
+                        } else {
+                            false
+                        }
+                    })
+                    .collect();
+                for (rec, is_tie) in sbatch.drain(..).zip(ties) {
+                    if is_tie {
+                        write_rec(shared, &rec)?;
+                        *shared_count += 1;
+                    }
+                }
+                Ok(())
+            };
+            for_each_rec(&out.join(".pass.mitochondrion.fastq"), |rec| {
+                if s_fail.is_err() {
+                    return;
+                }
+                sbatch.push(rec);
+                if sbatch.len() >= BATCH {
+                    s_fail = flush_shared_batch(&mut sbatch, &mut shared, &mut shared_count);
+                }
+            })?;
+            if s_fail.is_ok() {
                 s_fail = flush_shared_batch(&mut sbatch, &mut shared, &mut shared_count);
             }
-        })?;
-        if s_fail.is_ok() {
-            s_fail = flush_shared_batch(&mut sbatch, &mut shared, &mut shared_count);
+            s_fail?;
         }
-        s_fail?;
-    }
-    shared.flush()?;
+        shared.flush()?;
+        shared_count
+    };
     let mut report = json!({"scope": "partial bait matches and competing-target ties; no nuclear-reference or insertion-junction certification",
         "coordinates": "0-based half-open read intervals; gap-bridged bait-compatible blocks, not alignments",
         "original_merged_pool": pool, "original_pool_preserved": true, "classification_parameters": params,
@@ -620,7 +625,7 @@ mod tests {
             numt_min_block: 15,
             block_gap: 0,
         };
-        let report = recruitment(&dir, &pool, &bait, &params, None, None).unwrap();
+        let report = recruitment(&dir, &pool, &bait, &params, None, None, None).unwrap();
         assert_eq!(report["target_files"][0]["reads"], 1);
         assert_eq!(
             fs::read_to_string(dir.join("source_candidates/plastid.fastq")).unwrap(),

@@ -111,7 +111,9 @@ pub(super) fn admit(
         let mut offset = 0;
         for batch in rx {
             let keys: Vec<_> = batch.par_iter().map(|rec| {
-                if exclusions.is_some_and(|e| e.mask(&rec.id) & (1 << mt) != 0) {
+                if (pool != 0 && already_mt.contains(sample_name(&rec.id, true)))
+                    || exclusions.is_some_and(|e| e.mask(&rec.id) & (1 << mt) != 0)
+                {
                     Vec::new()
                 } else {
                     junctions(&rec.seq, bait, mt, pt, &params, &anchor_ok)

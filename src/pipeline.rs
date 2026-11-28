@@ -1040,6 +1040,68 @@ struct Recruited {
 /// reaches 0.97x of gzipped HiFi FASTQ (`Carex distans`) and 1.26x of gzipped short-read FASTQ
 /// (`Arabidopsis ERR1399732`), so HiFi uses v5's 1.0x (0.5x plain) and short reads use 1.4x
 /// (1.0x plain).
+struct CountingReader<R> {
+    inner: R,
+    bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl<R: std::io::Read> std::io::Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// Sample the leading records of a large `.gz` FASTA/FASTQ to project `sequence.bin` size
+/// from the actual encoded-record-to-compressed-byte ratio (`1.25x` safety margin, capped
+/// by `static_cap`). Returns `None` on tiny/unreadable/non-gzip inputs so `cache_estimate`
+/// falls back to `static_cap`.
+fn sample_gz_cache_estimate(path: &Path, file_size: u64, static_cap: u64) -> Option<u64> {
+    const SAMPLE_COMPRESSED_BYTES: u64 = 512 * 1024;
+    const MIN_SAMPLE_RECORDS: u64 = 16;
+    const MIN_COMPRESSED_FOR_PROJECTION: u64 = 64 * 1024;
+    let file = fs::File::open(path).ok()?;
+    let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let reader = std::io::BufReader::with_capacity(
+        4096,
+        CountingReader {
+            inner: file,
+            bytes: bytes.clone(),
+        },
+    );
+    let gz = flate2::bufread::MultiGzDecoder::new(reader);
+    let mut parser = needletail::parse_fastx_reader(gz).ok()?;
+    let mut encoded_bytes = 0u64;
+    let mut records = 0u64;
+    let mut eof = true;
+    while let Some(rec_res) = parser.next() {
+        let rec = rec_res.ok()?;
+        let seq = rec.seq();
+        let packed = seq.iter().all(|&b| matches!(b, b'A' | b'C' | b'G' | b'T'));
+        let body_len = if packed { seq.len().div_ceil(4) } else { seq.len() };
+        encoded_bytes = encoded_bytes.saturating_add(17 + rec.id().len() as u64 + body_len as u64);
+        records += 1;
+        if bytes.load(std::sync::atomic::Ordering::Relaxed) >= SAMPLE_COMPRESSED_BYTES && records >= MIN_SAMPLE_RECORDS {
+            eof = false;
+            break;
+        }
+    }
+    let compressed_read = bytes.load(std::sync::atomic::Ordering::Relaxed);
+    if records == 0 || compressed_read == 0 {
+        return None;
+    }
+    if eof {
+        let overhead = 8 * (records / 256 + 4);
+        return Some(encoded_bytes.saturating_add(overhead).min(static_cap));
+    }
+    if compressed_read < MIN_COMPRESSED_FOR_PROJECTION {
+        return None;
+    }
+    let projected = ((encoded_bytes as f64) * (file_size as f64 / compressed_read as f64) * 1.25).ceil() as u64;
+    Some(projected.min(static_cap))
+}
+
 fn cache_estimate(reads: &[PathBuf], read_type: ReadType) -> Result<u64> {
     let mut bytes = 0u64;
     for r in reads {
@@ -1047,11 +1109,16 @@ fn cache_estimate(reads: &[PathBuf], read_type: ReadType) -> Result<u64> {
             .with_context(|| format!("cannot read {}", r.display()))?
             .len();
         let gz = r.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz"));
-        let est = match (read_type, gz) {
+        let static_cap = match (read_type, gz) {
             (ReadType::Hifi, true) => size,
             (ReadType::Hifi, false) => size / 2,
             (ReadType::Sr, true) => size.saturating_mul(14) / 10,
             (ReadType::Sr, false) => size,
+        };
+        let est = if gz && size >= 1_000_000 {
+            sample_gz_cache_estimate(r, size, static_cap).unwrap_or(static_cap)
+        } else {
+            static_cap
         };
         bytes = bytes.saturating_add(est);
     }
@@ -6941,6 +7008,67 @@ mod tests {
         assert!(cache_fits(sr_est, Some(min_free_sr)));
         assert!(min_free_sr - sr_actual >= 20 * GB);
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sampled_gz_cache_estimate_bounds_hifi_and_falls_back_on_non_gz() {
+        use flate2::{write::GzEncoder, Compression};
+        let dir = tmpdir("sampled-cache-est");
+        let gz = dir.join("hifi_high_entropy_qual.fastq.gz");
+        let fake_gz = dir.join("invalid_large.fastq.gz");
+        let raw_fq = dir.join("plain_sample.fastq");
+
+        // Build >1 MiB gzipped HiFi FASTQ where incompressible Phred qualities inflate .fastq.gz
+        // well above 2-bit packed `sequence.bin`.
+        let mut raw_buf = Vec::new();
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for i in 0..160 {
+            let mut seq = vec![b'A'; 10_000];
+            let mut qual = vec![b'I'; 10_000];
+            for j in 0..10_000 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                seq[j] = b"ACGT"[((s >> 60) & 3) as usize];
+                qual[j] = 33 + ((s >> 48) % 60) as u8;
+            }
+            std::io::Write::write_all(&mut raw_buf, format!("@read_{i}\n").as_bytes()).unwrap();
+            raw_buf.extend_from_slice(&seq);
+            std::io::Write::write_all(&mut raw_buf, b"\n+\n").unwrap();
+            raw_buf.extend_from_slice(&qual);
+            std::io::Write::write_all(&mut raw_buf, b"\n").unwrap();
+        }
+        fs::write(&raw_fq, &raw_buf).unwrap();
+        {
+            let f = fs::File::create(&gz).unwrap();
+            let mut enc = GzEncoder::new(f, Compression::fast());
+            std::io::Write::write_all(&mut enc, &raw_buf).unwrap();
+            enc.finish().unwrap();
+        }
+        let gz_size = fs::metadata(&gz).unwrap().len();
+        assert!(gz_size >= 1_000_000, "fixture must trigger sampling: {gz_size}");
+
+        // Actual encoded bytes for 160 reads of id `read_{i}` + 10_000 bases (packed 2_500 bytes).
+        let actual_seq_bin: u64 = (0..160)
+            .map(|i| 17 + format!("read_{i}").len() as u64 + 2500)
+            .sum();
+        let est = cache_estimate(std::slice::from_ref(&gz), ReadType::Hifi).unwrap();
+        assert!(est > actual_seq_bin, "estimate {est} must exceed actual {actual_seq_bin}");
+        assert!(
+            est * 100 < gz_size * 55,
+            "estimate {est} should be <0.55x of high-entropy qual gz ({gz_size})"
+        );
+        // Simulate Durio-like headroom: 1.08x gz_size free fails static 2*gz, passes with sampled est.
+        const GB: u64 = 1_000_000_000;
+        let scaled_free = (gz_size as f64 * 1.08) as u64 + 25 * GB;
+        let scaled_need = est + 10;
+        assert!(cache_fits(scaled_need, Some(scaled_free)));
+
+        // Non-gzip file >= 1 MB safely falls back to static_cap = file_size.
+        fs::write(&fake_gz, vec![b'X'; 1_050_000]).unwrap();
+        assert_eq!(
+            cache_estimate(std::slice::from_ref(&fake_gz), ReadType::Hifi).unwrap(),
+            1_050_000
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
