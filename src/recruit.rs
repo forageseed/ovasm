@@ -292,6 +292,7 @@ fn target_hits_packed(packed: &[u8], len: usize, bait: &BaitSet, block_gap: usiz
 /// changed k-mers. Coverage only grows as hits are added, and the changed k-mers' own blocks
 /// (bridged as `target_hits` bridges) add at most their length plus one bridged gap of at most
 /// `block_gap` on each side to a target's blocks: hence their length plus `2 * block_gap` a block.
+#[cfg(test)]
 fn added_cover(seq: &[u8], delta: &BaitSet, block_gap: usize) -> Option<usize> {
     let k = delta.k;
     let (mut any, mut start, mut last_end, mut cover, mut blocks) = (false, 0, 0, 0, 0);
@@ -320,6 +321,7 @@ fn added_cover(seq: &[u8], delta: &BaitSet, block_gap: usize) -> Option<usize> {
 /// Bait extension reclassified reads holding any changed k-mer, and the k-mers of a repeat
 /// reach most reads of a library: on Eleocharis quinqueflora HiFi two of sixteen replayed passes
 /// reclassified 2.25 M of 2.25 M reads, at 160-175 s each, for a few organelle reads.
+#[cfg(test)]
 fn still_other(call: Call, bound: u16, added: usize, len: usize, p: &ClassifyParams) -> Option<u16> {
     if call != Call::Other || bound == u16::MAX {
         return None;
@@ -329,8 +331,104 @@ fn still_other(call: Call, bound: u16, added: usize, len: usize, p: &ClassifyPar
     (below && new < u16::MAX as usize).then_some(new as u16)
 }
 
-/// Combined single-pass `delta.any_key` + `added_cover` + `still_other` over a 2-bit packed
-/// `Call::Other` read, exiting as soon as the upper bound crosses the `still_other` ceiling.
+/// Combined single-pass `delta.any_key` + block-aware coverage bound over either packed or unpacked
+/// `Call::Other` reads, exiting early once `numt_min_block`, `min_cover`, or `u16::MAX` can be crossed.
+fn delta_still_other_with_scan(
+    bound: u16,
+    len: usize,
+    p: &ClassifyParams,
+    k: usize,
+    scan: impl FnOnce(&mut dyn FnMut(usize, u8) -> std::ops::ControlFlow<()>),
+) -> Option<u16> {
+    if bound == u16::MAX {
+        return None;
+    }
+    let block_gap = p.block_gap;
+    let b = bound as usize;
+    let mut any = false;
+    let mut exceeded = false;
+    if b == 0 {
+        let (mut start, mut last_end, mut cover, mut max_block) = (0usize, 0usize, 0usize, 0usize);
+        scan(&mut |pos, mask| {
+            if mask == 0 {
+                return std::ops::ControlFlow::Continue(());
+            }
+            if !any {
+                any = true;
+                start = pos;
+            } else if pos > last_end + block_gap {
+                let blk = last_end - start;
+                cover += blk;
+                max_block = max_block.max(blk);
+                start = pos;
+            }
+            last_end = last_end.max(pos + k);
+            let cur_blk = last_end - start;
+            let cur_total = cover + cur_blk;
+            let cur_max = max_block.max(cur_blk);
+            if cur_max >= p.numt_min_block
+                || (cur_total as f64) >= p.min_cover * len as f64
+                || cur_total >= u16::MAX as usize
+            {
+                exceeded = true;
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        });
+        if exceeded {
+            None
+        } else if !any {
+            Some(0)
+        } else {
+            let cur_blk = last_end - start;
+            let cur_total = cover + cur_blk;
+            let cur_max = max_block.max(cur_blk);
+            (cur_max < p.numt_min_block
+                && (cur_total as f64) < p.min_cover * len as f64
+                && cur_total < u16::MAX as usize)
+                .then_some(cur_total as u16)
+        }
+    } else {
+        let (mut start, mut last_end, mut cover, mut blocks) = (0usize, 0usize, 0usize, 0usize);
+        scan(&mut |pos, mask| {
+            if mask == 0 {
+                return std::ops::ControlFlow::Continue(());
+            }
+            if !any {
+                any = true;
+                start = pos;
+            } else if pos > last_end + block_gap {
+                cover += last_end - start;
+                blocks += 1;
+                start = pos;
+            }
+            last_end = last_end.max(pos + k);
+            let cur_total = b + cover + (last_end - start) + 2 * block_gap * (blocks + 1);
+            if cur_total >= p.numt_min_block
+                || (cur_total as f64) >= p.min_cover * len as f64
+                || cur_total >= u16::MAX as usize
+            {
+                exceeded = true;
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        });
+        if exceeded {
+            None
+        } else if !any {
+            Some(bound)
+        } else {
+            let cur_total = b + cover + (last_end - start) + 2 * block_gap * (blocks + 1);
+            (cur_total < p.numt_min_block
+                && (cur_total as f64) < p.min_cover * len as f64
+                && cur_total < u16::MAX as usize)
+                .then_some(cur_total as u16)
+        }
+    }
+}
+
 fn delta_still_other_packed(
     packed: &[u8],
     len: usize,
@@ -338,47 +436,20 @@ fn delta_still_other_packed(
     bound: u16,
     p: &ClassifyParams,
 ) -> Option<u16> {
-    if bound == u16::MAX {
-        return None;
-    }
-    let k = delta.k;
-    let block_gap = p.block_gap;
-    let (mut any, mut exceeded, mut start, mut last_end, mut cover, mut blocks) =
-        (false, false, 0usize, 0usize, 0usize, 0usize);
-    delta.scan_masks_packed_until(packed, len, |pos, mask| {
-        if mask == 0 {
-            return std::ops::ControlFlow::Continue(());
-        }
-        if !any {
-            any = true;
-            start = pos;
-        } else if pos > last_end + block_gap {
-            cover += last_end - start;
-            blocks += 1;
-            start = pos;
-        }
-        last_end = last_end.max(pos + k);
-        let cur_added = cover + (last_end - start) + 2 * block_gap * (blocks + 1);
-        if still_other(Call::Other, bound, cur_added, len, p).is_none() {
-            exceeded = true;
-            std::ops::ControlFlow::Break(())
-        } else {
-            std::ops::ControlFlow::Continue(())
-        }
-    });
-    if exceeded {
-        None
-    } else if !any {
-        Some(bound)
-    } else {
-        still_other(
-            Call::Other,
-            bound,
-            cover + (last_end - start) + 2 * block_gap * (blocks + 1),
-            len,
-            p,
-        )
-    }
+    delta_still_other_with_scan(bound, len, p, delta.k, |f| {
+        delta.scan_masks_packed_until(packed, len, f)
+    })
+}
+
+fn delta_still_other_seq(
+    seq: &[u8],
+    delta: &BaitSet,
+    bound: u16,
+    p: &ClassifyParams,
+) -> Option<u16> {
+    delta_still_other_with_scan(bound, seq.len(), p, delta.k, |f| {
+        delta.scan_masks_until(CanonicalKmers::new(seq, delta.k), f)
+    })
 }
 
 /// Score a read against every target and decide what it is.
@@ -394,8 +465,15 @@ pub(crate) fn classify_with_blocks(
 ) -> ((Call, ReadScore), Vec<Vec<(usize, usize)>>) {
     let mut intervals = vec![Vec::new(); bait.targets.len()];
     let hits = target_hits_with_scan(bait, p.block_gap, Some(&mut intervals), |f| bait.scan_masks(seq, f));
-    let is_tandem = p.min_distinct > 0.0 && distinct_share(seq, bait.k) < p.min_distinct;
-    let res = classify_from_hits(hits, seq.len(), bait, p, is_tandem, None, |_| None);
+    let res = classify_from_hits(
+        hits,
+        seq.len(),
+        bait,
+        p,
+        || p.min_distinct > 0.0 && distinct_share(seq, bait.k) < p.min_distinct,
+        None,
+        |_| None,
+    );
     (res, intervals)
 }
 
@@ -406,10 +484,15 @@ pub fn classify_with(
     tandem: Option<&TandemCheck>,
 ) -> (Call, ReadScore) {
     let hits = target_hits(seq, bait, p.block_gap);
-    let is_tandem = p.min_distinct > 0.0 && distinct_share(seq, bait.k) < p.min_distinct;
-    classify_from_hits(hits, seq.len(), bait, p, is_tandem, tandem, |best| {
-        tandem.and_then(|c| c.ratio(seq, best).map(|r| (c, r)))
-    })
+    classify_from_hits(
+        hits,
+        seq.len(),
+        bait,
+        p,
+        || p.min_distinct > 0.0 && distinct_share(seq, bait.k) < p.min_distinct,
+        tandem,
+        |best| tandem.and_then(|c| c.ratio(seq, best).map(|r| (c, r))),
+    )
 }
 
 fn classify_with_entry(
@@ -423,10 +506,15 @@ fn classify_with_entry(
         return classify_with(&entry.rec.seq, bait, p, tandem);
     };
     let hits = target_hits_packed(packed, entry.len, bait, p.block_gap);
-    let is_tandem = p.min_distinct > 0.0 && distinct_share_packed(packed, entry.len, bait.k) < p.min_distinct;
-    classify_from_hits(hits, entry.len, bait, p, is_tandem, tandem, |best| {
-        tandem.and_then(|c| c.ratio(entry.seq_or(slot), best).map(|r| (c, r)))
-    })
+    classify_from_hits(
+        hits,
+        entry.len,
+        bait,
+        p,
+        || p.min_distinct > 0.0 && distinct_share_packed(packed, entry.len, bait.k) < p.min_distinct,
+        tandem,
+        |best| tandem.and_then(|c| c.ratio(entry.seq_or(slot), best).map(|r| (c, r))),
+    )
 }
 
 fn classify_from_hits<'a>(
@@ -440,7 +528,7 @@ fn classify_from_hits<'a>(
     seq_len: usize,
     bait: &BaitSet,
     p: &ClassifyParams,
-    is_tandem: bool,
+    is_tandem: impl FnOnce() -> bool,
     tandem: Option<&'a TandemCheck>,
     tandem_ratio: impl FnOnce(usize) -> Option<(&'a TandemCheck<'a>, f64)>,
 ) -> (Call, ReadScore) {
@@ -496,7 +584,7 @@ fn classify_from_hits<'a>(
     };
     let call = if score.cover_frac >= p.min_cover && score.hit_frac >= p.min_hit_frac {
         let _ = tandem;
-        if is_tandem {
+        if is_tandem() {
             let ratio = tandem_ratio(best);
             score.judged = ratio.map(|(_, r)| (best, r as f32));
             match ratio {
@@ -1227,10 +1315,35 @@ fn pair_key(id: &[u8]) -> u64 {
     name_key(sample_name(id, true))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_FORCE_MIN_INDEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+#[inline]
+fn test_force_min_index() -> bool {
+    TEST_FORCE_MIN_INDEX.with(|f| f.get())
+}
+
+#[cfg(not(test))]
+#[inline]
+fn test_force_min_index() -> bool {
+    false
+}
+
+#[derive(Default)]
 struct ScanPolicies<'a> {
     admission: Option<&'a mut crate::read_admission::Admission>,
     exclusions: Option<&'a mut crate::read_admission::Exclusions>,
     pass: Option<usize>,
+    candidate_bits: Option<std::sync::Arc<Vec<u8>>>,
+    use_cached_quals: bool,
+}
+
+enum BatchSource {
+    Full(crossbeam_channel::Receiver<Vec<crate::replay::Entry>>),
+    Selected(crossbeam_channel::Receiver<crate::replay::SelectedBatch>),
 }
 
 /// One pass over the inputs. Recruited reads are written, in input order, to each target's
@@ -1254,11 +1367,25 @@ fn scan(
     let read_from_cache = replay.as_ref().is_some_and(|r| r.ready);
     let incremental = replay.as_ref().is_some_and(|r| !r.calls.is_empty());
     let storing = !read_from_cache && replay.is_some();
+    let use_cached_quals = policies.use_cached_quals
+        && final_outputs
+        && read_from_cache
+        && replay.as_ref().is_some_and(|r| r.has_qual_cache());
     let reading_cache = if final_outputs {
-        read_from_cache && !restore_qualities
+        read_from_cache && (!restore_qualities || use_cached_quals)
     } else {
         read_from_cache
     };
+    let candidate_bits = policies.candidate_bits.take();
+    let use_selected = !final_outputs
+        && incremental
+        && reading_cache
+        && candidate_bits.is_some()
+        && w.mates.is_none()
+        && policies.admission.is_none()
+        && policies.exclusions.is_none()
+        && gate_sketch.is_none()
+        && !storing;
     if let Some(plan) = &mut policies.admission {
         plan.begin_scan();
     }
@@ -1287,10 +1414,32 @@ fn scan(
         });
         (s, tx, thread)
     });
-    let (rx, reader) = if reading_cache {
-        replay.as_ref().unwrap().batches_lazy()
+    let (batch_src, reader) = if use_selected {
+        let (rx, reader) = replay
+            .as_ref()
+            .unwrap()
+            .batches_lazy_selected(candidate_bits.unwrap());
+        (BatchSource::Selected(rx), reader)
+    } else if use_cached_quals {
+        if incremental
+            && w.mates.is_none()
+            && policies.admission.is_none()
+            && policies.exclusions.is_none()
+            && sketcher.is_none()
+            && !storing
+        {
+            let (rx, reader) = replay.as_ref().unwrap().batches_with_quals_selected();
+            (BatchSource::Selected(rx), reader)
+        } else {
+            let (rx, reader) = replay.as_ref().unwrap().batches_with_quals();
+            (BatchSource::Full(rx), reader)
+        }
+    } else if reading_cache {
+        let (rx, reader) = replay.as_ref().unwrap().batches_lazy();
+        (BatchSource::Full(rx), reader)
     } else {
-        crate::replay::source_batches(inputs)
+        let (rx, reader) = crate::replay::source_batches(inputs);
+        (BatchSource::Full(rx), reader)
     };
     let mut writers = bait
         .targets
@@ -1327,6 +1476,28 @@ fn scan(
         None
     };
     let n_targets = bait.targets.len();
+    let other_deltas: Vec<Option<BaitSet>> = if incremental
+        && !final_outputs
+        && p.numt_min_block < usize::MAX
+        && n_targets > 1
+    {
+        if let Some(d) = delta {
+            (0..n_targets)
+                .map(|t| {
+                    let other_mask = !(1u8 << t);
+                    if d.changed_targets & other_mask != 0 {
+                        Some(d.filter_targets(other_mask))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     let mut out = ScanResult {
         recruited: vec![TargetCounts::default(); n_targets],
         fresh: vec![TargetCounts::default(); n_targets],
@@ -1352,10 +1523,25 @@ fn scan(
     let scan_start = Instant::now();
     let profile_reads = profiling();
     let _ = (prof_take(&PROF_DELTA_NS), prof_take(&PROF_CLASSIFY_NS), prof_take(&PROF_READER_WORK_NS), prof_take(&PROF_READER_SEND_NS), prof_take(&PROF_PARSE_NS), prof_take(&PROF_MATE_NS), prof_take(&PROF_TARGET_NS));
-    let mut rx_iter = rx.into_iter();
     loop {
         let tw = Instant::now();
-        let Some(batch) = rx_iter.next() else { break };
+        let (skipped_reads, skipped_bases, rids, batch): (u64, u64, Vec<usize>, Vec<crate::replay::Entry>) =
+            match &batch_src {
+                BatchSource::Full(rx) => {
+                    let Ok(b) = rx.recv() else { break };
+                    (0, 0, Vec::new(), b)
+                }
+                BatchSource::Selected(rx) => {
+                    let Ok(sb) = rx.recv() else { break };
+                    let mut rids = Vec::with_capacity(sb.items.len());
+                    let mut entries = Vec::with_capacity(sb.items.len());
+                    for (rid, entry) in sb.items {
+                        rids.push(rid);
+                        entries.push(entry);
+                    }
+                    (sb.skipped_reads, sb.skipped_bases, rids, entries)
+                }
+            };
         t_wait += tw.elapsed().as_secs_f64();
         n_batches += 1;
         let tc = Instant::now();
@@ -1374,23 +1560,28 @@ fn scan(
         }
         t_check += tc.elapsed().as_secs_f64();
         let offset = out.reads as usize;
+        let batch_bases = batch.iter().map(|r| r.len as u64).sum::<u64>();
+        out.reads += skipped_reads + batch.len() as u64;
+        out.bases += skipped_bases + batch_bases;
+        if batch.is_empty() {
+            continue;
+        }
         let previous = if incremental {
             let cache = replay.as_ref().unwrap();
-            let range = offset..offset + batch.len();
+            if rids.is_empty() {
+                anyhow::ensure!(
+                    offset + batch.len() <= cache.calls.len(),
+                    "input has more records than the recruitment cache"
+                );
+            }
             Some((
-                cache
-                    .calls
-                    .get(range.clone())
-                    .context("input has more records than the recruitment cache")?,
-                &cache.cover_bounds[range.clone()],
-                cache.extra_partial.get(range).unwrap_or(&[]),
+                &cache.calls[..],
+                &cache.cover_bounds[..],
+                &cache.extra_partial[..],
             ))
         } else {
             None
         };
-        out.reads += batch.len() as u64;
-        let batch_bases = batch.iter().map(|r| r.len as u64).sum::<u64>();
-        out.bases += batch_bases;
         let tpar = Instant::now();
         if let (Some((k, threshold)), Some((_, tx, _))) = (sampling, sketcher.as_ref()) {
             let reads = batch
@@ -1436,8 +1627,9 @@ fn scan(
                         let Some((calls, bounds, extras)) = previous else {
                             return classified();
                         };
-                        let (call, bound) = (calls[i], bounds[i]);
-                        let cached_extra = extras.get(i).copied().unwrap_or(0);
+                        let rid = if rids.is_empty() { offset + i } else { rids[i] };
+                        let (call, bound) = (calls[rid], bounds[rid]);
+                        let cached_extra = extras.get(rid).copied().unwrap_or(0);
                         if final_outputs {
                             // the final outputs take tandem reads as last decided
                             let call = match (call, tandem) {
@@ -1459,27 +1651,29 @@ fn scan(
                         } else if !judged
                             && p.numt_min_block < usize::MAX
                             && cached_extra == 0
-                            && matches!(call, Call::Organelle(mask) if mask.is_power_of_two() && delta.changed_targets == mask)
+                            && matches!(call, Call::Organelle(mask) if mask.is_power_of_two())
                         {
-                            // Single-target Organelle(mask) where only that same target gained k-mers
-                            // and no unmasked exclusive flank exists cannot lose its best-target lead
-                            // or become a new trans-target tie.
-                            Some(bound)
+                            // Single-target Organelle(mask) with no unmasked exclusive flank can
+                            // only lose its best-target lead or form a trans-target tie if another
+                            // target gained a k-mer present on this read.
+                            let t = match call {
+                                Call::Organelle(mask) => mask.trailing_zeros() as usize,
+                                _ => unreachable!(),
+                            };
+                            let other_hit = match other_deltas.get(t).and_then(|o| o.as_ref()) {
+                                Some(other_d) if other_d.len() > 0 => match &rec.packed {
+                                    Some(packed) => other_d.any_key(PackedKmers::new(packed, rec.len, other_d.k)),
+                                    None => other_d.any_key(CanonicalKmers::new(&rec.rec.seq, other_d.k).map(|(_, key)| key)),
+                                },
+                                _ => false,
+                            };
+                            if !other_hit { Some(bound) } else { None }
                         } else if !judged && call == Call::Other && bound != u16::MAX {
                             match (on_gpu.as_ref().and_then(|v| v[i]), &rec.packed) {
                                 (Some(false), _) => Some(bound),
-                                (Some(true), _) => added_cover(seq(), delta, p.block_gap)
-                                    .and_then(|added| still_other(call, bound, added, rec.len, p)),
+                                (Some(true), _) => delta_still_other_seq(seq(), delta, bound, p),
                                 (None, Some(packed)) => delta_still_other_packed(packed, rec.len, delta, bound, p),
-                                (None, None) => {
-                                    let changed = delta.any_key(CanonicalKmers::new(&rec.rec.seq, bait.k).map(|(_, key)| key));
-                                    if !changed {
-                                        Some(bound)
-                                    } else {
-                                        added_cover(seq(), delta, p.block_gap)
-                                            .and_then(|added| still_other(call, bound, added, rec.len, p))
-                                    }
-                                }
+                                (None, None) => delta_still_other_seq(&rec.rec.seq, delta, bound, p),
                             }
                         } else {
                             let changed = match (on_gpu.as_ref().and_then(|v| v[i]), &rec.packed) {
@@ -1520,6 +1714,7 @@ fn scan(
         let tser = Instant::now();
         let non_pt = !w.pt_targets_mask;
         for (i, (((call, changed, tandem, bound, judged, excl_flank, trans_co), mates), mut entry)) in calls.into_iter().zip(batch).enumerate() {
+            let rid = if rids.is_empty() { offset + i } else { rids[i] };
             out.reclassified += u64::from(changed);
             out.tandem += u64::from(tandem);
             if let Some((t, r)) = judged {
@@ -1530,7 +1725,7 @@ fn scan(
             let cached_extra = if incremental {
                 replay
                     .as_ref()
-                    .and_then(|c| c.extra_partial.get(offset + i).copied())
+                    .and_then(|c| c.extra_partial.get(rid).copied())
                     .unwrap_or(0)
             } else {
                 0
@@ -1547,10 +1742,10 @@ fn scan(
             };
             if let Some(cache) = replay.as_mut() {
                 if incremental {
-                    cache.calls[offset + i] = call;
-                    cache.cover_bounds[offset + i] = bound;
-                    if !final_outputs && changed && cache.extra_partial.len() > offset + i {
-                        cache.extra_partial[offset + i] = extra_byte;
+                    cache.calls[rid] = call;
+                    cache.cover_bounds[rid] = bound;
+                    if !final_outputs && changed && cache.extra_partial.len() > rid {
+                        cache.extra_partial[rid] = extra_byte;
                     }
                 } else {
                     cache.calls.push(call);
@@ -1560,7 +1755,7 @@ fn scan(
             }
             // Cache the ordinary classifier result. Apply the source constraint
             // before any target counts, samples, output or extension input.
-            let original_input = !reading_cache;
+            let original_input = !reading_cache || use_cached_quals;
             let excluded = if let Some(plan) = &mut policies.exclusions {
                 entry.ensure_seq();
                 plan.observe(&entry.rec, call, original_input, policies.pass)?
@@ -4059,6 +4254,8 @@ pub(crate) fn run_with_options_and_gate(
     let mut extension_subsampled = vec![false; n_targets];
     let mut frontier_withheld = vec![false; n_targets];
     let mut bootstrap_budget_exhausted = vec![false; n_targets];
+    let mut always_check: Vec<u8> = Vec::new();
+    let mut min_index: Option<crate::minimizer_index::MinimizerIndex> = None;
     for it in 0..cfg.iterations.max(1) {
         let t0 = Instant::now();
         let bait_kmers = bait.len();
@@ -4073,6 +4270,84 @@ pub(crate) fn run_with_options_and_gate(
             .as_ref()
             .filter(|r| !r.calls.is_empty())
             .map(|_| bait.take_changes());
+        let force_min_idx = std::env::var_os("OVASM_FORCE_MIN_INDEX").is_some()
+            || test_force_min_index();
+        if force_min_idx && min_index.is_none() && it == 1 {
+            if let Some(cache) = replay.as_ref().filter(|r| r.ready && !r.calls.is_empty()) {
+                let eligible = !bait.high_error
+                    && bait.k == 21
+                    && cfg.params.numt_min_block >= 500
+                    && cfg.params.numt_min_block < usize::MAX
+                    && !mate_reach
+                    && exclusions.is_none()
+                    && admission.is_none();
+                if eligible {
+                    let t_idx = Instant::now();
+                    let budget = (18usize << 30)
+                        .saturating_sub(cache.ram_bytes())
+                        .saturating_sub(1536 << 20);
+                    match crate::minimizer_index::MinimizerIndex::build(cache, &always_check, budget) {
+                        Ok(Some(idx)) => {
+                            let check_reads: usize =
+                                always_check.iter().map(|b| b.count_ones() as usize).sum();
+                            eprintln!(
+                                "[ovasm] minimizer_index: built in {:.2}s for {} reads (always_check={}, budget={:.2} GiB)",
+                                t_idx.elapsed().as_secs_f64(),
+                                cache.total_reads(),
+                                check_reads,
+                                budget as f64 / (1024.0 * 1024.0 * 1024.0)
+                            );
+                            min_index = Some(idx);
+                        }
+                        Ok(None) => {
+                            eprintln!(
+                                "[ovasm] minimizer_index: skipped (exceeded {:.2} GiB memory budget)",
+                                budget as f64 / (1024.0 * 1024.0 * 1024.0)
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("[ovasm] minimizer_index: disabled ({e:#})");
+                        }
+                    }
+                }
+            }
+        }
+        let candidate_bits: Option<std::sync::Arc<Vec<u8>>> = if it > 0
+            && replay.as_ref().is_some_and(|r| r.ready && !r.calls.is_empty())
+            && !mate_reach
+            && exclusions.is_none()
+            && admission.is_none()
+        {
+            let total_reads = replay.as_ref().unwrap().total_reads();
+            match (delta.as_ref(), min_index.as_ref()) {
+                (Some(d), _) if d.len() == 0 && !always_check.is_empty() => {
+                    Some(std::sync::Arc::new(always_check.clone()))
+                }
+                (Some(d), Some(idx)) if d.len() <= 2_000_000 && !always_check.is_empty() => {
+                    let mut bits = always_check.clone();
+                    let tq = Instant::now();
+                    let max_scan = total_reads.saturating_mul(2).max(1_000_000);
+                    if idx.query_delta(d, &mut bits, max_scan) {
+                        let kept: usize = bits.iter().map(|b| b.count_ones() as usize).sum();
+                        eprintln!(
+                            "[ovasm] minimizer_index: pass {} selected {}/{} reads ({:.1}%) from {} delta k-mers in {:.3}s",
+                            it + 1,
+                            kept,
+                            total_reads,
+                            100.0 * kept as f64 / total_reads.max(1) as f64,
+                            d.len(),
+                            tq.elapsed().as_secs_f64()
+                        );
+                        Some(std::sync::Arc::new(bits))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let keep: Vec<Keep> = (0..n_targets)
             .map(|t| {
                 if saturated[t] {
@@ -4121,9 +4396,45 @@ pub(crate) fn run_with_options_and_gate(
             if it == 0 { gate_sketch.as_mut() } else { None },
             gpu.as_mut(),
             tandem.as_ref(),
-            ScanPolicies { admission: admission.as_mut(), exclusions: exclusions.as_mut(), pass: Some(it + 1) },
+            ScanPolicies {
+                admission: admission.as_mut(),
+                exclusions: exclusions.as_mut(),
+                pass: Some(it + 1),
+                candidate_bits,
+                use_cached_quals: false,
+            },
         )?;
         stages.push(scan_guard.finish());
+        if let Some(cache) = replay.as_ref().filter(|r| !r.calls.is_empty()) {
+            let lens = cache.read_lengths();
+            let bit_bytes = cache.calls.len().div_ceil(8);
+            if always_check.is_empty() && lens.len() == cache.calls.len() {
+                let mut bits = vec![0u8; bit_bytes];
+                for (rid, ((&call, &bound), &len)) in cache
+                    .calls
+                    .iter()
+                    .zip(&cache.cover_bounds)
+                    .zip(lens)
+                    .enumerate()
+                {
+                    if call != Call::Other || bound > 0 || len < 1000 {
+                        bits[rid >> 3] |= 1 << (rid & 7);
+                    }
+                }
+                always_check = bits;
+            } else if always_check.len() == bit_bytes {
+                for (rid, (&call, &bound)) in cache
+                    .calls
+                    .iter()
+                    .zip(&cache.cover_bounds)
+                    .enumerate()
+                {
+                    if call != Call::Other || bound > 0 {
+                        always_check[rid >> 3] |= 1 << (rid & 7);
+                    }
+                }
+            }
+        }
 
         // Inspect the trial before letting it change depth, seed the frontier, or
         // bootstrap another round. An enlarged bait is not independent evidence.
@@ -4168,7 +4479,7 @@ pub(crate) fn run_with_options_and_gate(
                         anchors: None,
                     },
                     None, None, false, true, None, None, restored_tandem.as_ref(),
-                    ScanPolicies { admission: admission.as_mut(), exclusions: exclusions.as_mut(), pass: None },
+                    ScanPolicies { admission: admission.as_mut(), exclusions: exclusions.as_mut(), pass: None, candidate_bits: None, use_cached_quals: false },
                 )?;
                 anyhow::ensure!(restored.reads == prior.reads && restored.bases == prior.bases
                     && restored.recruited.iter().zip(&prior.recruited).all(|(a, b)| a.reads == b.reads && a.bases == b.bases),
@@ -5334,15 +5645,22 @@ pub(crate) fn run_with_options_and_gate(
             ));
         }
     }
+    drop(min_index);
     let mut res = result.expect("at least one iteration");
     // Emit final outputs after the final calls are known. Unless qualities must be restored
-    // from original inputs, stream directly from the sequence cache without another .fastq.gz pass.
+    // from original inputs (and cannot come from the in-memory compressed qual cache), stream
+    // directly from the cache without another .fastq.gz pass.
     let need_final_pass = !growth_rollback
         && replay.is_some()
         && (iterations.len() > 1 || (restore_qualities && prebuilt_replay_used));
-    let final_output_input_passes = usize::from(need_final_pass && restore_qualities);
+    let use_cached_quals = restore_qualities
+        && admission.is_none()
+        && exclusions.is_none()
+        && replay.as_ref().is_some_and(|r| r.ready && r.has_qual_cache());
+    let read_inputs_for_final = restore_qualities && !use_cached_quals;
+    let final_output_input_passes = usize::from(need_final_pass && read_inputs_for_final);
     if need_final_pass {
-        if restore_qualities {
+        if read_inputs_for_final {
             for (path, &(size, modified)) in cfg.inputs.iter().zip(&input_metadata) {
                 let meta = std::fs::metadata(path)?;
                 anyhow::ensure!(
@@ -5378,14 +5696,20 @@ pub(crate) fn run_with_options_and_gate(
             None,
             None,
             final_tandem.as_ref(),
-            ScanPolicies { admission: admission.as_mut(), exclusions: exclusions.as_mut(), pass: None },
+            ScanPolicies {
+                admission: admission.as_mut(),
+                exclusions: exclusions.as_mut(),
+                pass: None,
+                candidate_bits: None,
+                use_cached_quals,
+            },
         )?;
         anyhow::ensure!(
             final_res.reads == res.reads && final_res.bases == res.bases,
             "original input changed during recruitment replay"
         );
         stages.push(final_guard.finish_with(serde_json::json!({
-            "source": if restore_qualities { "inputs" } else { "cache" }
+            "source": if use_cached_quals { "qual_cache" } else if restore_qualities { "inputs" } else { "cache" }
         })));
         res = final_res;
     }
@@ -9168,7 +9492,7 @@ mod tests {
             pt_targets_mask: plastid_targets_mask(&bait),
             anchors: None,
         };
-        let res = scan(&[fa], &bait, &p, &w, None, None, false, true, None, None, None, ScanPolicies { admission: None, exclusions: None, pass: None }).unwrap();
+        let res = scan(&[fa], &bait, &p, &w, None, None, false, true, None, None, None, ScanPolicies::default()).unwrap();
         assert_eq!(res.recruited[mt].reads, 1);
         assert_eq!(res.recruited[pt].reads, 0);
         assert!(res.frontier[pt].reads().is_empty(), "plastid frontier must never pull mt reads carrying an MTPT");
@@ -9326,6 +9650,7 @@ mod tests {
             let cache_dir = dir.join(format!("shared-{iters}"));
             let (prebuilt, _sketch, _stage) =
                 crate::replay::Replay::build_with_gate_sketch(&cache_dir, std::slice::from_ref(&fq_path)).unwrap();
+            let has_qcache = prebuilt.has_qual_cache();
             let fast_cfg = RecruitConfig {
                 prebuilt_replay: Some(prebuilt),
                 ..test_config(&fq_path, dir.join(format!("fast-{iters}")), iters, false)
@@ -9334,11 +9659,29 @@ mod tests {
             assert_eq!(
                 std::fs::read(&base_rep.outputs[0].output).unwrap(),
                 std::fs::read(&fast_rep_keep.outputs[0].output).unwrap(),
-                "byte-identical FASTQ (including qualities) for iterations={iters}"
+                "byte-identical FASTQ (including qualities) with qual_cache for iterations={iters}"
             );
             let ir_keep = fast_rep_keep.input_replay.as_ref().expect("input_replay recorded");
             assert_eq!(ir_keep.source_classification_passes, 0);
-            assert_eq!(ir_keep.final_output_input_passes, 1);
+            assert_eq!(ir_keep.final_output_input_passes, usize::from(!has_qcache));
+
+            let cache_dir_drop = dir.join(format!("shared-dropq-{iters}"));
+            let (mut prebuilt_drop, _sketch_drop, _stage_drop) =
+                crate::replay::Replay::build_with_gate_sketch(&cache_dir_drop, std::slice::from_ref(&fq_path)).unwrap();
+            prebuilt_drop.drop_qual_cache();
+            let fast_cfg_drop = RecruitConfig {
+                prebuilt_replay: Some(prebuilt_drop),
+                ..test_config(&fq_path, dir.join(format!("fast-dropq-{iters}")), iters, false)
+            };
+            let fast_rep_drop = run(bait.clone(), fast_cfg_drop).unwrap();
+            assert_eq!(
+                std::fs::read(&base_rep.outputs[0].output).unwrap(),
+                std::fs::read(&fast_rep_drop.outputs[0].output).unwrap(),
+                "byte-identical FASTQ (including qualities) after dropping qual_cache for iterations={iters}"
+            );
+            let ir_drop = fast_rep_drop.input_replay.as_ref().expect("input_replay recorded");
+            assert_eq!(ir_drop.source_classification_passes, 0);
+            assert_eq!(ir_drop.final_output_input_passes, 1);
 
             let cache_dir2 = dir.join(format!("shared-noq-{iters}"));
             let (prebuilt2, _sketch2, _stage2) =
@@ -9366,6 +9709,51 @@ mod tests {
             assert_eq!(ir.final_output_input_passes, 0);
             assert!(!fast_rep.stages.is_empty());
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn minimizer_index_sparse_replay_matches_baseline_exact() {
+        let dir = std::env::temp_dir().join(format!("ovasm-minidx-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let organ = pseudo_random(12_000, 313);
+        let nuc = pseudo_random(48_000, 317);
+        let fq_path = dir.join("reads.fastq");
+        let mut fastq = String::new();
+        for (i, win) in organ.windows(1600).step_by(120).enumerate() {
+            let q = "H".repeat(win.len());
+            fastq.push_str(&format!("@o{i}\n{}\n+\n{q}\n", std::str::from_utf8(win).unwrap()));
+        }
+        for (i, win) in nuc.windows(1600).step_by(1600).enumerate() {
+            let q = "F".repeat(win.len());
+            fastq.push_str(&format!("@n{i}\n{}\n+\n{q}\n", std::str::from_utf8(win).unwrap()));
+        }
+        std::fs::write(&fq_path, fastq).unwrap();
+        let bait = bait_from(&organ[..2400], 21);
+
+        let base_cfg = test_config(&fq_path, dir.join("base"), 4, false);
+        let base_rep = run(bait.clone(), base_cfg).unwrap();
+
+        let cache_dir = dir.join("shared");
+        let (prebuilt, _sketch, _stage) =
+            crate::replay::Replay::build_with_gate_sketch(&cache_dir, std::slice::from_ref(&fq_path)).unwrap();
+        let mut fast_cfg = test_config(&fq_path, dir.join("fast"), 4, false);
+        fast_cfg.prebuilt_replay = Some(prebuilt);
+        TEST_FORCE_MIN_INDEX.with(|f| f.set(true));
+        let fast_rep = run(bait, fast_cfg);
+        TEST_FORCE_MIN_INDEX.with(|f| f.set(false));
+        let fast_rep = fast_rep.unwrap();
+
+        assert_eq!(
+            std::fs::read(&base_rep.outputs[0].output).unwrap(),
+            std::fs::read(&fast_rep.outputs[0].output).unwrap(),
+            "byte-identical FASTQ (including qualities) with MinimizerIndex sparse replay"
+        );
+        assert_eq!(base_rep.numt_candidates, fast_rep.numt_candidates);
+        assert_eq!(base_rep.outputs[0].recruited_reads, fast_rep.outputs[0].recruited_reads);
+        assert_eq!(base_rep.outputs[0].recruited_bases, fast_rep.outputs[0].recruited_bases);
+        assert!(base_rep.outputs[0].recruited_reads > 5, "expected multi-pass recruitment");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -9420,18 +9808,12 @@ mod tests {
 
             if let Some(packed) = &lazy.packed {
                 for bound in [0u16, 150, 900, u16::MAX] {
-                    let expected = if bound == u16::MAX {
-                        None
-                    } else if delta.any_key(PackedKmers::new(packed, lazy.len, bait.k)) {
-                        added_cover(&orig.rec.seq, &delta, p.block_gap)
-                            .and_then(|a| still_other(Call::Other, bound, a, lazy.len, &p))
-                    } else {
-                        Some(bound)
-                    };
+                    let from_packed = delta_still_other_packed(packed, lazy.len, &delta, bound, &p);
+                    let from_seq = delta_still_other_seq(&orig.rec.seq, &delta, bound, &p);
                     assert_eq!(
-                        delta_still_other_packed(packed, lazy.len, &delta, bound, &p),
-                        expected,
-                        "mismatch for read {:?} bound={}",
+                        from_packed,
+                        from_seq,
+                        "packed/seq delta mismatch for read {:?} bound={}",
                         String::from_utf8_lossy(&orig.rec.id),
                         bound
                     );
@@ -9441,7 +9823,86 @@ mod tests {
         // Check clean_trans_mtpt_junctions also requires plastid overlap (`has_pt`).
         let no_pt_junction = clean_trans_mtpt_junctions(&[&mt_only_head[..], &mt_seq[..]].concat(), &bait, mt, 1 << pt, &p);
         assert!(no_pt_junction.is_empty());
+
+        // Per-target delta filtering: if pt gains unrelated k-mers while mt already owns `mt_seq`
+        // (with cached_extra == 0), `other_deltas[mt]` skips reclassifying `mt`, whereas gaining
+        // k-mers present on `mt_seq` triggers reclassification.
+        let mut bait2 = BaitSet::new(21);
+        let m2 = bait2.target("mitochondrion").unwrap();
+        let p2 = bait2.target("plastid").unwrap();
+        bait2.add_sequence(m2, &mt_seq);
+        bait2.add_sequence(p2, &pt_seq);
+        bait2.track_changes();
+        bait2.add_sequence(m2, &mt_only_head);
+        bait2.add_sequence(p2, &other_seq);
+        let d_unrel = bait2.take_changes();
+        assert_eq!(d_unrel.changed_targets, (1 << m2) | (1 << p2));
+        let other_pt = d_unrel.filter_targets(!(1u8 << m2));
+        assert!(!other_pt.any_key(CanonicalKmers::new(&mt_seq, d_unrel.k).map(|(_, k)| k)));
+
+        bait2.track_changes();
+        bait2.add_sequence(p2, &mt_seq[..400]);
+        let d_hit = bait2.take_changes();
+        let other_pt_hit = d_hit.filter_targets(!(1u8 << m2));
+        assert!(other_pt_hit.any_key(CanonicalKmers::new(&mt_seq, d_hit.k).map(|(_, k)| k)));
+
         crate::replay::Replay::remove_dir(&dir).ok();
+    }
+
+    #[test]
+    fn block_aware_delta_still_other_matches_full_classify_for_zero_and_nonzero_bound() {
+        let mt_a = pseudo_random(400, 313);
+        let mt_b = pseudo_random(400, 317);
+        let spacer = pseudo_random(1_200, 319);
+        let read = [&spacer[..200], &mt_a, &spacer[200..600], &mt_b, &spacer[600..]].concat();
+        let mut packed = vec![0u8; read.len().div_ceil(4)];
+        for (i, &b) in read.iter().enumerate() {
+            let v = match b { b'A' => 0, b'C' => 1, b'G' => 2, b'T' => 3, _ => unreachable!() };
+            packed[i / 4] |= v << (2 * (i % 4));
+        }
+
+        let mut old_bait = BaitSet::new(21);
+        let t_old = old_bait.target("mitochondrion").unwrap();
+        let mut combined_bait = BaitSet::new(21);
+        let t_comb = combined_bait.target("mitochondrion").unwrap();
+        let mut delta = BaitSet::new(21);
+        let t_d = delta.target("delta").unwrap();
+
+        let p = ClassifyParams {
+            min_cover: 0.80,
+            min_hit_frac: 0.20,
+            numt_min_block: 500,
+            block_gap: 50,
+            min_distinct: 0.50,
+        };
+
+        // 1. Two 400 bp delta blocks separated by 400 bp (> block_gap): total 800 bp, max_block 400 < 500.
+        // At bound = 0, block-aware bound returns Some(800) accurately without false crossing.
+        delta.add_sequence(t_d, &mt_a);
+        delta.add_sequence(t_d, &mt_b);
+        delta.prepare_lookup();
+        combined_bait.add_sequence(t_comb, &mt_a);
+        combined_bait.add_sequence(t_comb, &mt_b);
+        combined_bait.prepare_lookup();
+        let (c_zero, _) = classify(&read, &combined_bait, &p);
+        assert_eq!(c_zero, Call::Other);
+        assert_eq!(delta_still_other_packed(&packed, read.len(), &delta, 0, &p), Some(800));
+        assert_eq!(delta_still_other_seq(&read, &delta, 0, &p), Some(800));
+
+        // 2. Old hit bridges the gap into one >= 500 bp block -> bound > 0 forces reclassify (None).
+        let bridge_seq = &spacer[170..630];
+        old_bait.add_sequence(t_old, bridge_seq);
+        old_bait.prepare_lookup();
+        let (old_call, old_score) = classify(&read, &old_bait, &p);
+        assert_eq!(old_call, Call::Other);
+        let bound = old_score.cover as u16;
+        assert!(bound > 0);
+        combined_bait.add_sequence(t_comb, bridge_seq);
+        combined_bait.prepare_lookup();
+        let (bridged_call, _) = classify(&read, &combined_bait, &p);
+        assert!(matches!(bridged_call, Call::NumtCandidate(_)));
+        assert_eq!(delta_still_other_packed(&packed, read.len(), &delta, bound, &p), None);
+        assert_eq!(delta_still_other_seq(&read, &delta, bound, &p), None);
     }
 
     #[test]
@@ -9540,7 +10001,7 @@ mod tests {
             &p,
             &Writes { out_dir: &out_a, numt_path: &numt_a, used: &used, keep: Some(&keep_all), mates: None, pt_targets_mask: 0, anchors: None },
             None, None, false, false, None, None, None,
-            ScanPolicies { admission: None, exclusions: None, pass: None },
+            ScanPolicies::default(),
         ).unwrap();
         let res_cache = scan(
             std::slice::from_ref(&fa),
@@ -9548,7 +10009,7 @@ mod tests {
             &p,
             &Writes { out_dir: &out_c, numt_path: &numt_c, used: &used, keep: Some(&keep_cache), mates: None, pt_targets_mask: 0, anchors: None },
             None, None, false, false, None, None, None,
-            ScanPolicies { admission: None, exclusions: None, pass: None },
+            ScanPolicies::default(),
         ).unwrap();
 
         assert_eq!(res_all.frontier[mt].kept, res_cache.frontier[mt].kept);

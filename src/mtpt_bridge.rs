@@ -7,11 +7,83 @@ const MTPT_BRIDGE_ANCHOR_BP: usize = 1_000;
 type JunctionKey = (u64, u64);
 type JunctionRead = ((usize, usize), Vec<JunctionKey>);
 
+fn has_trans_mtpt_anchor_shape(
+    seq: &[u8],
+    bait: &BaitSet,
+    mt: usize,
+    pt: u8,
+    params: &ClassifyParams,
+) -> bool {
+    if seq.is_empty() {
+        return false;
+    }
+    let bit = 1u8 << mt;
+    let combined_mask = bit | pt;
+    let k = bait.k;
+    let min_excl = if params.numt_min_block < usize::MAX {
+        params.numt_min_block
+    } else {
+        1
+    };
+    let mut total = 0usize;
+    let mut hits = 0usize;
+    let mut has_pt = false;
+    let mut comb_cur: Option<(usize, usize)> = None;
+    let mut comb_cover = 0usize;
+    let mut excl_cur: Option<(usize, usize)> = None;
+    let mut excl_longest = 0usize;
+    bait.scan_masks(seq, |pos, mask| {
+        total += 1;
+        let end = pos + k;
+        if (mask & pt) != 0 {
+            has_pt = true;
+        }
+        if (mask & combined_mask) != 0 {
+            hits += 1;
+            match &mut comb_cur {
+                Some((_, e)) if pos <= *e + params.block_gap => *e = end,
+                Some((s, e)) => {
+                    comb_cover += *e - *s;
+                    comb_cur = Some((pos, end));
+                }
+                None => comb_cur = Some((pos, end)),
+            }
+        }
+        if mask == bit {
+            match &mut excl_cur {
+                Some((_, e)) if pos <= *e + params.block_gap => *e = end,
+                Some((s, e)) => {
+                    excl_longest = excl_longest.max(*e - *s);
+                    excl_cur = Some((pos, end));
+                }
+                None => excl_cur = Some((pos, end)),
+            }
+        }
+    });
+    if let Some((s, e)) = comb_cur {
+        comb_cover += e - s;
+    }
+    if let Some((s, e)) = excl_cur {
+        excl_longest = excl_longest.max(e - s);
+    }
+    total > 0
+        && has_pt
+        && excl_longest >= min_excl
+        && (comb_cover as f64 / seq.len() as f64) >= params.min_cover
+        && (hits as f64 / total as f64) >= params.min_hit_frac
+}
+
 fn junctions(
     seq: &[u8], bait: &BaitSet, mt: usize, pt: u8, params: &ClassifyParams,
     anchor_ok: impl Fn(&[u8]) -> bool,
 ) -> Vec<JunctionKey> {
-    let transition = clean_trans_mtpt_junctions(seq, bait, mt, pt, params);
+    if !has_trans_mtpt_anchor_shape(seq, bait, mt, pt, params) {
+        return Vec::new();
+    }
+    if params.min_distinct > 0.0 && distinct_share(seq, bait.k) < params.min_distinct {
+        return Vec::new();
+    }
+    let transition = mtpt_junction_kmers(seq, bait, mt, pt, params);
     if transition.is_empty() {
         return Vec::new();
     }
@@ -102,7 +174,7 @@ pub(super) fn admit(
         .map(|(_, t)| pass_path(dir, &t.name)));
     let params = ClassifyParams { numt_min_block: MTPT_BRIDGE_ANCHOR_BP.max(params.numt_min_block), ..params.clone() };
     let mut reads = FxHashMap::<Vec<u8>, JunctionRead>::default();
-    let mut already_mt = FxHashSet::default();
+    let mut already_mt = FxHashSet::<u64>::default();
     for (pool, path) in paths.iter().enumerate() {
         if std::fs::metadata(path)?.len() == 0 {
             continue;
@@ -111,7 +183,7 @@ pub(super) fn admit(
         let mut offset = 0;
         for batch in rx {
             let keys: Vec<_> = batch.par_iter().map(|rec| {
-                if (pool != 0 && already_mt.contains(sample_name(&rec.id, true)))
+                if (pool != 0 && already_mt.contains(&pair_key(&rec.id)))
                     || exclusions.is_some_and(|e| e.mask(&rec.id) & (1 << mt) != 0)
                 {
                     Vec::new()
@@ -121,13 +193,14 @@ pub(super) fn admit(
             }).collect();
             let n = batch.len();
             for (i, (rec, keys)) in batch.into_iter().zip(keys).enumerate() {
-                let id = sample_name(&rec.id, true).to_vec();
+                let key = pair_key(&rec.id);
                 if pool == 0 {
-                    already_mt.insert(id.clone());
-                } else if already_mt.contains(&id) {
+                    already_mt.insert(key);
+                } else if already_mt.contains(&key) {
                     continue;
                 }
                 if !keys.is_empty() {
+                    let id = sample_name(&rec.id, true).to_vec();
                     reads.entry(id).or_insert(((pool, offset + i), keys));
                 }
             }

@@ -27,7 +27,7 @@ pub struct BaitSet {
     map: FxHashMap<u64, u8>,
     pub targets: Vec<Target>,
     lookup: Option<LookupIndex>,
-    changes: Option<FxHashSet<u64>>,
+    changes: Option<FxHashMap<u64, u8>>,
     /// Bitmask of target indices whose bait set gained k-mers since the last `take_changes`.
     pub changed_targets: u8,
     /// The reads are high-error long reads (PacBio CLR; `find recruit --high-error`, set only by
@@ -264,7 +264,7 @@ impl BaitSet {
             let entry = self.map.entry(kmer).or_insert(0);
             if *entry & bit == 0 {
                 if let Some(changes) = self.changes.as_mut() {
-                    changes.insert(kmer);
+                    *changes.entry(kmer).or_insert(0) |= bit;
                     self.changed_targets |= bit;
                 }
             }
@@ -291,7 +291,7 @@ impl BaitSet {
             let entry = self.map.entry(kmer).or_insert(0);
             if *entry & bit == 0 {
                 if let Some(changes) = self.changes.as_mut() {
-                    changes.insert(kmer);
+                    *changes.entry(kmer).or_insert(0) |= bit;
                     self.changed_targets |= bit;
                 }
                 *entry |= bit;
@@ -316,7 +316,7 @@ impl BaitSet {
             let entry = self.map.entry(kmer).or_insert(0);
             if *entry & bit == 0 {
                 if let Some(changes) = self.changes.as_mut() {
-                    changes.insert(kmer);
+                    *changes.entry(kmer).or_insert(0) |= bit;
                     self.changed_targets |= bit;
                 }
                 *entry |= bit;
@@ -353,7 +353,7 @@ impl BaitSet {
             let entry = self.map.entry(kmer).or_insert(0);
             if *entry & bit == 0 {
                 if let Some(changes) = self.changes.as_mut() {
-                    changes.insert(kmer);
+                    *changes.entry(kmer).or_insert(0) |= bit;
                     self.changed_targets |= bit;
                 }
                 *entry |= bit;
@@ -521,22 +521,42 @@ impl BaitSet {
     /// Only replay needs mutation tracking. A new target bit on an existing key
     /// matters just as much as a new key: either can change a read's classification.
     pub fn track_changes(&mut self) {
-        self.changes = Some(FxHashSet::default());
+        self.changes = Some(FxHashMap::default());
         self.changed_targets = 0;
     }
 
     pub fn take_changes(&mut self) -> Self {
-        let keys = std::mem::take(self.changes.as_mut().expect("tracking enabled"));
+        let map = std::mem::take(self.changes.as_mut().expect("tracking enabled"));
         let changed_targets = std::mem::take(&mut self.changed_targets);
         let mut delta = Self::new(self.k);
-        delta.map = keys.into_iter().map(|key| (key, 1)).collect();
+        delta.map = map;
         delta.changed_targets = changed_targets;
         delta.prepare_lookup();
         delta
     }
 
+    /// Extract the subset of k-mers whose target bitmask overlaps `keep_mask`, prepared for `any_key`.
+    pub fn filter_targets(&self, keep_mask: u8) -> Self {
+        let mut sub = Self::new(self.k);
+        sub.map = self
+            .map
+            .iter()
+            .filter_map(|(&k, &m)| {
+                let masked = m & keep_mask;
+                (masked != 0).then_some((k, masked))
+            })
+            .collect();
+        sub.changed_targets = self.changed_targets & keep_mask;
+        sub.prepare_lookup();
+        sub
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = u64> + '_ {
+        self.map.keys().copied()
     }
 
     /// The canonical k-mers of one target.

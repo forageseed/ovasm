@@ -61,6 +61,10 @@ fn sampled(seq: &[u8], k: usize, threshold: u64) -> impl Iterator<Item = u64> + 
         .filter(move |&km| mix64(km) < threshold)
 }
 
+fn sampled_packed(packed: &[u8], len: usize, k: usize, threshold: u64) -> impl Iterator<Item = u64> + '_ {
+    crate::kmer::PackedKmers::new(packed, len, k).filter(move |&km| mix64(km) < threshold)
+}
+
 /// Fewest distinct sampled k-mers `DepthGate::copy_depth` judges a read by. A read inside a
 /// tandem array holds only its unit's k-mers, a few of which the sketch samples (a 455 bp unit:
 /// about 7, by chance 1 or 2), and HiFi counts them exactly; a satellite's ratio is tens of times
@@ -800,6 +804,11 @@ fn candidate_single_copy_peak(
 /// that can be judged (`min_sampled` sampled k-mers).
 type NuclearPass = (FxHashMap<u32, u64>, FxHashMap<u32, (u64, u64)>);
 
+pub type EntryBatches = (
+    crossbeam_channel::Receiver<Vec<crate::replay::Entry>>,
+    std::thread::JoinHandle<Result<()>>,
+);
+
 fn nuclear_pass(batches: Batches, sketch: &Sketch, p: &DiscoverParams, threshold: u64) -> Result<NuclearPass> {
     let (rx, reader) = batches;
     let mut supported: Vec<MixHashSet<u64>> =
@@ -843,7 +852,70 @@ fn nuclear_pass(batches: Batches, sketch: &Sketch, p: &DiscoverParams, threshold
         });
     }
     reader.join().expect("reader thread panicked")?;
-    let histogram = (0..N_SHARDS)
+    let histogram = finalize_nuclear_histogram(&supported, sketch);
+    Ok((histogram, medians))
+}
+
+fn nuclear_pass_entries(
+    batches: EntryBatches,
+    sketch: &Sketch,
+    p: &DiscoverParams,
+    threshold: u64,
+) -> Result<NuclearPass> {
+    let (rx, reader) = batches;
+    let mut supported: Vec<MixHashSet<u64>> =
+        (0..N_SHARDS).map(|_| MixHashSet::default()).collect();
+    let mut medians: FxHashMap<u32, (u64, u64)> = FxHashMap::default();
+    for batch in rx.iter() {
+        let chunk_sz = (batch.len() / (rayon::current_num_threads() * 2).max(1)).max(16);
+        let chunks: Vec<(Vec<Vec<u64>>, FxHashMap<u32, (u64, u64)>)> = batch
+            .par_chunks(chunk_sz)
+            .map(|recs| {
+                let mut local_keys = vec![Vec::new(); N_SHARDS];
+                let mut local_medians: FxHashMap<u32, (u64, u64)> = FxHashMap::default();
+                for r in recs {
+                    let keys: Vec<u64> = match &r.packed {
+                        Some(packed) => sampled_packed(packed, r.len, p.k, threshold).collect(),
+                        None => sampled(&r.rec.seq, p.k, threshold).collect(),
+                    };
+                    let median = features_of(&keys, sketch, 0.0)
+                        .filter(|f| f.sampled >= p.min_sampled)
+                        .map(|f| f.median as u32);
+                    if let Some(m) = median {
+                        let e = local_medians.entry(m).or_insert((0, 0));
+                        e.0 += 1;
+                        e.1 += r.len as u64;
+                    }
+                    for km in context_supported_keys(keys, sketch) {
+                        local_keys[shard_of(km)].push(km);
+                    }
+                }
+                (local_keys, local_medians)
+            })
+            .collect();
+        for (_, local_medians) in &chunks {
+            for (&m, &(reads, bases)) in local_medians {
+                let e = medians.entry(m).or_insert((0, 0));
+                e.0 += reads;
+                e.1 += bases;
+            }
+        }
+        supported.par_iter_mut().enumerate().for_each(|(s, set)| {
+            for (local_keys, _) in &chunks {
+                set.extend(local_keys[s].iter().copied());
+            }
+        });
+    }
+    reader.join().expect("reader thread panicked")?;
+    let histogram = finalize_nuclear_histogram(&supported, sketch);
+    Ok((histogram, medians))
+}
+
+fn finalize_nuclear_histogram(
+    supported: &[MixHashSet<u64>],
+    sketch: &Sketch,
+) -> FxHashMap<u32, u64> {
+    (0..N_SHARDS)
         .into_par_iter()
         .map(|s| {
             let mut local: FxHashMap<u32, u64> = FxHashMap::default();
@@ -860,8 +932,7 @@ fn nuclear_pass(batches: Batches, sketch: &Sketch, p: &DiscoverParams, threshold
                 *a.entry(k).or_insert(0) += v;
             }
             a
-        });
-    Ok((histogram, medians))
+        })
 }
 
 /// The gate's view of one read.
@@ -976,6 +1047,26 @@ impl DepthGate {
         Self::long_reads_with_sketch(Some(sketch.sketch), source, label, MIN_NUCLEAR_GENOME)
     }
 
+    /// `long_reads_from_sketch` reading lazy `Entry` batches so ACGT-only reads stay 2-bit packed.
+    pub fn long_reads_from_entries_sketch(
+        sketch: GateSketch,
+        source: impl Fn() -> EntryBatches,
+        label: &'static str,
+    ) -> Result<Self> {
+        let params = long_read_gate_params();
+        let threshold = u64::MAX / params.scale;
+        let sketch = sketch.sketch;
+        Self::finish_with_nuclear(
+            Instant::now(),
+            sketch,
+            |sk, p| nuclear_pass_entries(source(), sk, p, threshold),
+            params,
+            threshold,
+            label,
+            MIN_NUCLEAR_GENOME,
+        )
+    }
+
     fn long_reads_with(
         source: impl Fn() -> Batches,
         label: &'static str,
@@ -997,7 +1088,27 @@ impl DepthGate {
             Some(sketch) => sketch,
             None => build_sketch(source(), &params, threshold)?,
         };
-        let (kmers, medians) = nuclear_pass(source(), &sketch, &params, threshold)?;
+        Self::finish_with_nuclear(
+            start,
+            sketch,
+            |sk, p| nuclear_pass(source(), sk, p, threshold),
+            params,
+            threshold,
+            label,
+            min_genome,
+        )
+    }
+
+    fn finish_with_nuclear(
+        start: Instant,
+        sketch: Sketch,
+        run_nuclear: impl FnOnce(&Sketch, &DiscoverParams) -> Result<NuclearPass>,
+        params: DiscoverParams,
+        threshold: u64,
+        label: &'static str,
+        min_genome: u64,
+    ) -> Result<Self> {
+        let (kmers, medians) = run_nuclear(&sketch, &params)?;
         let kmer_peak = histogram_peak(&kmers);
         let (by_reads, read_depth_histogram) = nuclear_read_depth(&medians, min_genome);
         // No judged depth peak stands for a nuclear genome: the nucleus is below 3x (the k-mer
@@ -1143,6 +1254,19 @@ impl DepthGate {
     /// Both of the above from one look at the read's sampled k-mers.
     pub fn profile(&self, seq: &[u8]) -> Option<ReadDepth> {
         self.profile_at(seq, self.organelle_min_depth)
+    }
+
+    /// `profile` directly from a cached `Entry`, using 2-bit packed k-mers without unpacking ASCII.
+    pub fn profile_entry(&self, entry: &crate::replay::Entry) -> Option<ReadDepth> {
+        let kmers: Vec<u64> = match &entry.packed {
+            Some(packed) => sampled_packed(packed, entry.len, self.params.k, self.threshold).collect(),
+            None => sampled(&entry.rec.seq, self.params.k, self.threshold).collect(),
+        };
+        features_of(&kmers, &self.sketch, self.organelle_min_depth).map(|f| ReadDepth {
+            organelle_like: passes(&f, &self.params),
+            median: f.median,
+            sampled: f.sampled,
+        })
     }
 
     /// Sample the same depth profile at a stage-specific threshold, without changing the gate.

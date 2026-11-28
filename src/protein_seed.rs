@@ -1574,7 +1574,7 @@ pub fn run_with_gate_and_replay(
     let gate_guard = crate::metrics::StageGuard::start("depth_gate");
     let mut gate = match (replay, prebuilt_sketch) {
         (Some(cache), Some(s)) => {
-            DepthGate::long_reads_from_sketch(s, || cache.sequences(), "shared cache and sketch")?
+            DepthGate::long_reads_from_entries_sketch(s, || cache.batches_lazy(), "shared cache and sketch")?
         }
         (Some(cache), None) => DepthGate::long_reads_from(|| cache.sequences(), "shared cache")?,
         (None, Some(s)) => DepthGate::long_reads_from_sketch(s, || read_batches(inputs), "inputs and sketch")?,
@@ -1613,41 +1613,71 @@ pub fn run_with_gate_and_replay(
     } else {
         (rustc_hash::FxHashSet::default(), rustc_hash::FxHashSet::default())
     };
-    let (rx, reader) = match replay {
-        Some(cache) => cache.sequences(),
-        None => read_batches(inputs),
-    };
     let mut liked: Vec<(u64, f64, u64)> = Vec::new();
     let mut p2_reservoir = ConservedMtReservoir::default();
     let mut reads = 0u64;
-    for batch in rx {
-        let first = reads;
-        reads += batch.len() as u64;
-        let found: Vec<((u64, f64, u64), Option<ConservedMtCandidate>)> = batch
-            .par_iter()
-            .enumerate()
-            .filter_map(|(i, r)| {
-                let d = gate.profile(&r.seq)?;
-                if !d.organelle_like {
-                    return None;
+    if let Some(cache) = replay {
+        let (rx, reader) = cache.batches_lazy();
+        for batch in rx {
+            let first = reads;
+            reads += batch.len() as u64;
+            let found: Vec<((u64, f64, u64), Option<ConservedMtCandidate>)> = batch
+                .into_par_iter()
+                .enumerate()
+                .filter_map(|(i, mut entry)| {
+                    let d = gate.profile_entry(&entry)?;
+                    if !d.organelle_like {
+                        return None;
+                    }
+                    let ord = first + i as u64;
+                    let p2 = if collect_p2 && !conserved_mt.is_empty() {
+                        entry.ensure_seq();
+                        collect_conserved_mt_candidate(ord, d.median, &entry.rec, &conserved_mt, &pt_set)
+                    } else {
+                        None
+                    };
+                    Some(((ord, d.median, entry.len as u64), p2))
+                })
+                .collect();
+            for (item, p2) in found {
+                if let Some(cand) = p2 {
+                    p2_reservoir.offer(item.1, cand);
                 }
-                let ord = first + i as u64;
-                let p2 = if collect_p2 && !conserved_mt.is_empty() {
-                    collect_conserved_mt_candidate(ord, d.median, r, &conserved_mt, &pt_set)
-                } else {
-                    None
-                };
-                Some(((ord, d.median, r.seq.len() as u64), p2))
-            })
-            .collect();
-        for (item, p2) in found {
-            if let Some(cand) = p2 {
-                p2_reservoir.offer(item.1, cand);
+                liked.push(item);
             }
-            liked.push(item);
         }
+        reader.join().expect("reader thread panicked")?;
+    } else {
+        let (rx, reader) = read_batches(inputs);
+        for batch in rx {
+            let first = reads;
+            reads += batch.len() as u64;
+            let found: Vec<((u64, f64, u64), Option<ConservedMtCandidate>)> = batch
+                .par_iter()
+                .enumerate()
+                .filter_map(|(i, r)| {
+                    let d = gate.profile(&r.seq)?;
+                    if !d.organelle_like {
+                        return None;
+                    }
+                    let ord = first + i as u64;
+                    let p2 = if collect_p2 && !conserved_mt.is_empty() {
+                        collect_conserved_mt_candidate(ord, d.median, r, &conserved_mt, &pt_set)
+                    } else {
+                        None
+                    };
+                    Some(((ord, d.median, r.seq.len() as u64), p2))
+                })
+                .collect();
+            for (item, p2) in found {
+                if let Some(cand) = p2 {
+                    p2_reservoir.offer(item.1, cand);
+                }
+                liked.push(item);
+            }
+        }
+        reader.join().expect("reader thread panicked")?;
     }
-    reader.join().expect("reader thread panicked")?;
     drop(conserved_mt);
     let medians: Vec<f64> = liked.iter().map(|x| x.1).collect();
     let mut peaks = depth_peaks(&medians, p.min_cluster_reads);
