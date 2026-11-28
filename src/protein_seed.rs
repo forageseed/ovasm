@@ -1432,24 +1432,202 @@ fn collect_conserved_mt_candidate(
     })
 }
 
-/// Pillar 2 of 3-in-1 seeding: emit vetted conserved mitochondrial RNA/non-coding 21-mer crops from
-/// the Pass 3 reservoir inside `[0.45x, 2.5x]` of the mitochondrial anchor depth, vetoing any crop
-/// overlapping `sample_pt_set` (`>= 2%`) and stopping flanks before plastid k-mers.
-fn emit_conserved_mt_seeds_from_reservoir(
+/// Window size (bp) for detecting terminal singleton ligation-chimera tails on self-discovered
+/// mitochondrial seed crops.
+const CHIMERA_WIN_BP: usize = 250;
+/// Minimum contiguous unsupported (`count <= 1`) terminal windows required before trimming
+/// (`2 * 250 = 500 bp`, matching `numt_min_block = 500` and well above HiFi error clusters).
+const CHIMERA_MIN_TAIL_WINS: usize = 2;
+/// Minimum distinct-crop support in the adjacent interior (`500 bp` lookahead) required to
+/// treat a terminal `count <= 1` run as a ligation-chimera cliff rather than a low-depth or
+/// gradually tapering flank.
+const CHIMERA_CLIFF_MIN_SUPPORT: u16 = 10;
+/// Number of adjacent interior windows inspected for cliff support.
+const CHIMERA_INTERIOR_LOOKAHEAD: usize = 2;
+/// Minimum sampled 21-mers in a window to compute its support median (avoids empty/N-run bins).
+const CHIMERA_MIN_WIN_KMERS: usize = 3;
+/// Deterministic 1-in-4 canonical 21-mer sampling mask (`deterministic_rank(km) & 3 == 0`).
+const CHIMERA_SAMPLE_MASK: u64 = 3;
+
+struct MtSeedCrop {
+    short_id: Vec<u8>,
+    tag: String,
+    orig_start: usize,
+    core_lo: usize,
+    core_hi: usize,
+    seq: Vec<u8>,
+}
+
+/// Write mitochondrial seed crops in FASTA format and return the total bases written.
+fn write_mt_seed_crops(w: &mut impl Write, crops: &[MtSeedCrop]) -> Result<u64> {
+    let mut bases = 0u64;
+    for crop in crops {
+        let orig_end = crop.orig_start + crop.seq.len();
+        w.write_all(b">")?;
+        w.write_all(&crop.short_id)?;
+        writeln!(w, " {} span={}-{}", crop.tag, crop.orig_start, orig_end)?;
+        w.write_all(&crop.seq)?;
+        w.write_all(b"\n")?;
+        bases += crop.seq.len() as u64;
+    }
+    Ok(bases)
+}
+
+/// Trim singleton ligation-chimera tails from self-discovered mitochondrial seed crops.
+///
+/// Widening raw HiFi mitochondrial reads (`crop_mt_seed_read`) can include a `>= 500 bp`
+/// terminal nuclear ligation chimera whose 21-mers occur in only one seed crop (`count <= 1`)
+/// immediately adjacent to well-supported mitochondrial sequence (`>= CHIMERA_CLIFF_MIN_SUPPORT`
+/// distinct seed crops). Trimming at that cliff removes singleton chimeras without disturbing
+/// low-depth loci or multi-read tapered flanks.
+fn trim_chimeric_mt_seed_tails(crops: &mut [MtSeedCrop]) -> (usize, u64) {
+    if crops.len() < CHIMERA_CLIFF_MIN_SUPPORT as usize {
+        return (0, 0);
+    }
+    let per_crop: Vec<Vec<u64>> = crops
+        .par_iter()
+        .map(|crop| {
+            let mut seen = rustc_hash::FxHashSet::default();
+            for (_, km) in crate::kmer::CanonicalKmers::new(&crop.seq, 21) {
+                if (deterministic_rank(km) & CHIMERA_SAMPLE_MASK) == 0 {
+                    seen.insert(km);
+                }
+            }
+            seen.into_iter().collect()
+        })
+        .collect();
+    let mut counts: FxHashMap<u64, u16> = FxHashMap::default();
+    for kms in per_crop {
+        for km in kms {
+            let e = counts.entry(km).or_insert(0);
+            *e = e.saturating_add(1);
+        }
+    }
+
+    let min_len = CHIMERA_WIN_BP * (CHIMERA_MIN_TAIL_WINS + 1);
+    let results: Vec<(usize, u64)> = crops
+        .par_iter_mut()
+        .map(|crop| {
+            let seq_len = crop.seq.len();
+            if seq_len < min_len {
+                return (0, 0);
+            }
+            let nwin = seq_len / CHIMERA_WIN_BP;
+            let mut sampled: Vec<(usize, u16)> = Vec::new();
+            let mut bins: Vec<Vec<u16>> = vec![Vec::new(); nwin];
+            for (pos, km) in crate::kmer::CanonicalKmers::new(&crop.seq, 21) {
+                if (deterministic_rank(km) & CHIMERA_SAMPLE_MASK) == 0 {
+                    let c = counts.get(&km).copied().unwrap_or(0);
+                    sampled.push((pos, c));
+                    let w = (pos / CHIMERA_WIN_BP).min(nwin - 1);
+                    bins[w].push(c);
+                }
+            }
+            let wmeds: Vec<Option<u16>> = bins
+                .into_iter()
+                .map(|mut b| {
+                    if b.len() < CHIMERA_MIN_WIN_KMERS {
+                        None
+                    } else {
+                        b.sort_unstable();
+                        Some(b[b.len() / 2])
+                    }
+                })
+                .collect();
+
+            let mut new_start = 0usize;
+            let mut new_end = seq_len;
+
+            let mut l = 0usize;
+            while l < nwin && wmeds[l].is_some_and(|m| m <= 1) {
+                l += 1;
+            }
+            if l >= CHIMERA_MIN_TAIL_WINS && l < nwin {
+                let interior_l = wmeds[l..(l + CHIMERA_INTERIOR_LOOKAHEAD).min(nwin)]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .max()
+                    .unwrap_or(0);
+                if interior_l >= CHIMERA_CLIFF_MIN_SUPPORT {
+                    let lo_scan = (l - 1) * CHIMERA_WIN_BP;
+                    let hi_scan = ((l + 1) * CHIMERA_WIN_BP).min(seq_len);
+                    let candidate_start = (0..sampled.len())
+                        .find(|&i| {
+                            let (pos, c) = sampled[i];
+                            pos >= lo_scan
+                                && pos < hi_scan
+                                && c >= 2
+                                && sampled.get(i + 1).map_or(true, |n| n.1 >= 2)
+                        })
+                        .map_or(l * CHIMERA_WIN_BP, |i| sampled[i].0);
+                    new_start = candidate_start.min(crop.core_lo);
+                }
+            }
+
+            let mut r = nwin;
+            while r > l && wmeds[r - 1].is_some_and(|m| m <= 1) {
+                r -= 1;
+            }
+            if (nwin - r) >= CHIMERA_MIN_TAIL_WINS && r > 0 {
+                let interior_r = wmeds[r.saturating_sub(CHIMERA_INTERIOR_LOOKAHEAD)..r]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .max()
+                    .unwrap_or(0);
+                if interior_r >= CHIMERA_CLIFF_MIN_SUPPORT {
+                    let lo_scan = r.saturating_sub(1) * CHIMERA_WIN_BP;
+                    let hi_scan = ((r + 1) * CHIMERA_WIN_BP).min(seq_len);
+                    let candidate_end = (0..sampled.len())
+                        .rev()
+                        .find(|&i| {
+                            let (pos, c) = sampled[i];
+                            pos >= lo_scan
+                                && pos < hi_scan
+                                && c >= 2
+                                && (i == 0 || sampled[i - 1].1 >= 2)
+                        })
+                        .map_or(r * CHIMERA_WIN_BP, |i| (sampled[i].0 + 21).min(seq_len));
+                    new_end = candidate_end.max(crop.core_hi).min(seq_len);
+                }
+            }
+
+            if new_start < new_end && (new_start > 0 || new_end < seq_len) {
+                let tails = usize::from(new_start > 0) + usize::from(new_end < seq_len);
+                let dropped_bases = (seq_len - (new_end - new_start)) as u64;
+                crop.orig_start += new_start;
+                crop.core_lo = crop.core_lo.saturating_sub(new_start);
+                crop.core_hi = crop.core_hi.saturating_sub(new_start).min(new_end - new_start);
+                crop.seq = crop.seq[new_start..new_end].to_vec();
+                (tails, dropped_bases)
+            } else {
+                (0, 0)
+            }
+        })
+        .collect();
+
+    results
+        .into_iter()
+        .fold((0usize, 0u64), |(at, ab), (t, b)| (at + t, ab + b))
+}
+
+/// Collect vetted conserved mitochondrial RNA/non-coding 21-mer crops from the Pass 3 reservoir
+/// inside `[0.45x, 2.5x]` of the mitochondrial anchor depth, returning `(crops, lo_d, hi_d)`.
+fn collect_conserved_mt_seeds_from_reservoir(
     mut reservoir: ConservedMtReservoir,
     already_seeded_ids: &rustc_hash::FxHashSet<Vec<u8>>,
     mt_anchor_depth: f64,
     flank: usize,
     pt_set: &rustc_hash::FxHashSet<u64>,
     sample_pt_set: &rustc_hash::FxHashSet<u64>,
-    mt_seed_path: &Path,
-) -> Result<(usize, u64)> {
+) -> (Vec<MtSeedCrop>, f64, f64) {
     let (lo_d, hi_d) = (0.45 * mt_anchor_depth, 2.50 * mt_anchor_depth);
     let cands = reservoir.drain_band(lo_d, hi_d);
     if cands.is_empty() {
-        return Ok((0, 0));
+        return (Vec::new(), lo_d, hi_d);
     }
-    let vetted: Vec<(Vec<u8>, usize, usize, Vec<u8>)> = cands
+    let vetted: Vec<MtSeedCrop> = cands
         .par_iter()
         .filter_map(|cand| {
             if already_seeded_ids.contains(&cand.short_id) {
@@ -1484,10 +1662,39 @@ fn emit_conserved_mt_seeds_from_reservoir(
                     return None;
                 }
             }
-            Some((cand.short_id.clone(), a, b, crop_seq.to_vec()))
+            Some(MtSeedCrop {
+                short_id: cand.short_id.clone(),
+                tag: "rna_conserved=true".to_string(),
+                orig_start: a,
+                core_lo: cand.lo_pos.saturating_sub(a),
+                core_hi: cand.hi_pos.saturating_sub(a),
+                seq: crop_seq.to_vec(),
+            })
         })
         .collect();
-    let out_crops: Vec<_> = vetted.into_iter().take(MAX_RNA_SEED_READS).collect();
+    (vetted.into_iter().take(MAX_RNA_SEED_READS).collect(), lo_d, hi_d)
+}
+
+/// Pillar 2 of 3-in-1 seeding: emit vetted conserved mitochondrial RNA/non-coding 21-mer crops from
+/// the Pass 3 reservoir inside `[0.45x, 2.5x]` of the mitochondrial anchor depth, vetoing any crop
+/// overlapping `sample_pt_set` (`>= 2%`) and stopping flanks before plastid k-mers.
+fn emit_conserved_mt_seeds_from_reservoir(
+    reservoir: ConservedMtReservoir,
+    already_seeded_ids: &rustc_hash::FxHashSet<Vec<u8>>,
+    mt_anchor_depth: f64,
+    flank: usize,
+    pt_set: &rustc_hash::FxHashSet<u64>,
+    sample_pt_set: &rustc_hash::FxHashSet<u64>,
+    mt_seed_path: &Path,
+) -> Result<(usize, u64)> {
+    let (out_crops, lo_d, hi_d) = collect_conserved_mt_seeds_from_reservoir(
+        reservoir,
+        already_seeded_ids,
+        mt_anchor_depth,
+        flank,
+        pt_set,
+        sample_pt_set,
+    );
     if out_crops.is_empty() {
         return Ok((0, 0));
     }
@@ -1496,15 +1703,7 @@ fn emit_conserved_mt_seeds_from_reservoir(
         .append(true)
         .open(mt_seed_path)?;
     let mut w = std::io::BufWriter::new(file);
-    let mut added_bases = 0u64;
-    for (id, a, b, crop_seq) in &out_crops {
-        w.write_all(b">")?;
-        w.write_all(id)?;
-        writeln!(w, " rna_conserved=true span={a}-{b}")?;
-        w.write_all(crop_seq)?;
-        w.write_all(b"\n")?;
-        added_bases += crop_seq.len() as u64;
-    }
+    let added_bases = write_mt_seed_crops(&mut w, &out_crops)?;
     w.flush()?;
     eprintln!(
         "[ovasm] protein seeds (tri-seed): supplemented {} conserved mitochondrial RNA/non-coding seed crops ({} bp) in [{:.0}x, {:.0}x]",
@@ -1863,6 +2062,7 @@ pub fn run_with_gate_and_replay(
         rustc_hash::FxHashSet::default()
     };
     let mut mt_writer: Option<std::io::BufWriter<std::fs::File>> = None;
+    let mut mt_crops: Vec<MtSeedCrop> = Vec::new();
     for (c, peak, mine, classes, gene_evidence, gene_set_evidence, mitochondrion, plastid, md, pd,
          call, cm, cp, ccall, span, n, legacy_calls, nominated, selected, non_mt_given,
          mut repeated_copy_reads) in pending_clusters
@@ -1878,11 +2078,27 @@ pub fn run_with_gate_and_replay(
                     repeated_copy_reads += 1;
                     continue;
                 }
-                let (a, b) = if paired_candidates {
-                    let Some(span_ab) = crop(seq.len(), &s.stretches, "mitochondrion", panel, p.flank) else {
+                let short_id = id.split(|&b| b == b' ' || b == b'\t').next().unwrap_or(id);
+                if paired_candidates {
+                    let Some((a, b)) = crop(seq.len(), &s.stretches, "mitochondrion", panel, p.flank) else {
                         continue;
                     };
-                    span_ab
+                    if mt_writer.is_none() {
+                        let path = out_dir.join(format!("{file_prefix}.mitochondrion.fasta"));
+                        let file = std::fs::File::create_new(&path)?;
+                        mt_writer = Some(std::io::BufWriter::new(file));
+                        seeds.insert("mitochondrion", path);
+                    }
+                    let w = mt_writer.as_mut().expect("just opened");
+                    already_seeded_mt_ids.insert(short_id.to_vec());
+                    w.write_all(b">")?;
+                    w.write_all(short_id)?;
+                    writeln!(w, " cluster={} span={}-{}", c + 1, a, b)?;
+                    w.write_all(&seq[a..b])?;
+                    w.write_all(b"\n")?;
+                    mt_given += 1;
+                    *seed_reads.entry("mitochondrion").or_insert(0) += 1;
+                    *seed_bases.entry("mitochondrion").or_insert(0u64) += (b - a) as u64;
                 } else {
                     let Some((lo, hi)) = crop(seq.len(), &s.stretches, "mitochondrion", panel, 0) else {
                         continue;
@@ -1892,7 +2108,7 @@ pub fn run_with_gate_and_replay(
                         .iter()
                         .filter(|&&(g, _, _)| panel.gene_organelle(g) == "plastid")
                         .count();
-                    crop_mt_seed_read(
+                    let (a, b) = crop_mt_seed_read(
                         seq,
                         lo,
                         hi,
@@ -1901,29 +2117,18 @@ pub fn run_with_gate_and_replay(
                         &pt_set,
                         &sample_pt_set,
                         true,
-                    )
-                };
-                if mt_writer.is_none() {
-                    let path = out_dir.join(format!("{file_prefix}.mitochondrion.fasta"));
-                    let file = if paired_candidates {
-                        std::fs::File::create_new(&path)?
-                    } else {
-                        std::fs::File::create(&path)?
-                    };
-                    mt_writer = Some(std::io::BufWriter::new(file));
-                    seeds.insert("mitochondrion", path);
+                    );
+                    already_seeded_mt_ids.insert(short_id.to_vec());
+                    mt_crops.push(MtSeedCrop {
+                        short_id: short_id.to_vec(),
+                        tag: format!("cluster={}", c + 1),
+                        orig_start: a,
+                        core_lo: lo.saturating_sub(a),
+                        core_hi: hi.saturating_sub(a),
+                        seq: seq[a..b].to_vec(),
+                    });
+                    mt_given += 1;
                 }
-                let w = mt_writer.as_mut().expect("just opened");
-                let short_id = id.split(|&b| b == b' ' || b == b'\t').next().unwrap_or(id);
-                already_seeded_mt_ids.insert(short_id.to_vec());
-                w.write_all(b">")?;
-                w.write_all(short_id)?;
-                writeln!(w, " cluster={} span={}-{}", c + 1, a, b)?;
-                w.write_all(&seq[a..b])?;
-                w.write_all(b"\n")?;
-                mt_given += 1;
-                *seed_reads.entry("mitochondrion").or_insert(0) += 1;
-                *seed_bases.entry("mitochondrion").or_insert(0u64) += (b - a) as u64;
             }
         }
         let given = non_mt_given + mt_given;
@@ -1965,29 +2170,52 @@ pub fn run_with_gate_and_replay(
         w.flush()?;
     }
     // Pillar 2 (tri-seed): when land-plant mitochondrion has a protein-seeded cluster anchor,
-    // emit conserved mitochondrial RNA/non-coding 21-mer crops from Pass 3 reservoir.
-    if collect_p2 {
-        if let Some(mt_path) = seeds.get("mitochondrion").cloned() {
-            let mt_depths: Vec<f64> = clusters
-                .iter()
-                .filter(|c| c.seeded.contains(&"mitochondrion"))
-                .map(|c| c.depth)
-                .collect();
-            if let Some(&anchor_d) = mt_depths.iter().min_by(|a, b| a.total_cmp(b)) {
-                let (extra_n, extra_b) = emit_conserved_mt_seeds_from_reservoir(
-                    p2_reservoir,
-                    &already_seeded_mt_ids,
-                    anchor_d,
-                    p.flank,
-                    &pt_set,
-                    &sample_pt_set,
-                    &mt_path,
-                )?;
-                if extra_n > 0 {
-                    *seed_reads.entry("mitochondrion").or_insert(0) += extra_n;
-                    *seed_bases.entry("mitochondrion").or_insert(0) += extra_b;
-                }
+    // collect conserved mitochondrial RNA/non-coding 21-mer crops from Pass 3 reservoir, then
+    // jointly trim any singleton ligation-chimera tails before writing the mitochondrial seeds.
+    let p1_count = mt_crops.len();
+    let mut p2_info: Option<(usize, f64, f64)> = None;
+    if collect_p2 && !mt_crops.is_empty() {
+        let mt_depths: Vec<f64> = clusters
+            .iter()
+            .filter(|c| c.seeded.contains(&"mitochondrion"))
+            .map(|c| c.depth)
+            .collect();
+        if let Some(&anchor_d) = mt_depths.iter().min_by(|a, b| a.total_cmp(b)) {
+            let (p2_crops, lo_d, hi_d) = collect_conserved_mt_seeds_from_reservoir(
+                p2_reservoir,
+                &already_seeded_mt_ids,
+                anchor_d,
+                p.flank,
+                &pt_set,
+                &sample_pt_set,
+            );
+            if !p2_crops.is_empty() {
+                p2_info = Some((p2_crops.len(), lo_d, hi_d));
+                mt_crops.extend(p2_crops);
             }
+        }
+    }
+    if !mt_crops.is_empty() {
+        let (trimmed_tails, trimmed_bases) = trim_chimeric_mt_seed_tails(&mut mt_crops);
+        if trimmed_tails > 0 {
+            eprintln!(
+                "[ovasm] protein seeds: trimmed {} singleton chimeric tail(s) ({} bp) from {} mitochondrial seed crops",
+                trimmed_tails, trimmed_bases, mt_crops.len()
+            );
+        }
+        let mt_path = out_dir.join(format!("{file_prefix}.mitochondrion.fasta"));
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&mt_path)?);
+        let total_mt_bases = write_mt_seed_crops(&mut w, &mt_crops)?;
+        w.flush()?;
+        seeds.insert("mitochondrion", mt_path);
+        seed_reads.insert("mitochondrion", mt_crops.len());
+        seed_bases.insert("mitochondrion", total_mt_bases);
+        if let Some((p2_count, lo_d, hi_d)) = p2_info {
+            let p2_bases: u64 = mt_crops[p1_count..].iter().map(|c| c.seq.len() as u64).sum();
+            eprintln!(
+                "[ovasm] protein seeds (tri-seed): supplemented {} conserved mitochondrial RNA/non-coding seed crops ({} bp) in [{:.0}x, {:.0}x]",
+                p2_count, p2_bases, lo_d, hi_d
+            );
         }
     }
     // organelles no cluster seeded: every read, without the depth gate
@@ -3357,5 +3585,200 @@ mod tests {
         assert!(fa_txt.contains(">clean_mt"));
         assert!(!fa_txt.contains(">carex_pt"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn trim_chimeric_mt_seed_tails_cuts_singleton_chimera_at_breakpoint() {
+        let mt = pseudo_random(6_000, 777);
+        let repeat_unit = pseudo_random(250, 888);
+        let chimera_tail: Vec<u8> = repeat_unit.iter().copied().cycle().take(2_000).collect();
+        let mut chimera_seq = mt[..4_000].to_vec();
+        chimera_seq.extend_from_slice(&chimera_tail);
+
+        let mut crops: Vec<MtSeedCrop> = (0..15)
+            .map(|i| MtSeedCrop {
+                short_id: format!("clean_{i}").into_bytes(),
+                tag: "cluster=1".to_string(),
+                orig_start: 0,
+                core_lo: 1_000,
+                core_hi: 2_000,
+                seq: mt.clone(),
+            })
+            .collect();
+        crops.push(MtSeedCrop {
+            short_id: b"chimera".to_vec(),
+            tag: "rna_conserved=true".to_string(),
+            orig_start: 100,
+            core_lo: 1_000,
+            core_hi: 2_000,
+            seq: chimera_seq,
+        });
+
+        let (tails, dropped_bp) = trim_chimeric_mt_seed_tails(&mut crops);
+        assert_eq!(tails, 1);
+        assert!(dropped_bp >= 1_900 && dropped_bp <= 2_100, "dropped_bp={dropped_bp}");
+        for crop in &crops[..15] {
+            assert_eq!(crop.seq.len(), 6_000);
+        }
+        let trimmed = &crops[15];
+        assert!(
+            (3_950..=4_050).contains(&trimmed.seq.len()),
+            "unexpected trimmed len {}",
+            trimmed.seq.len()
+        );
+        assert_eq!(trimmed.orig_start, 100);
+        assert_eq!(trimmed.seq, mt[..trimmed.seq.len()]);
+    }
+
+    #[test]
+    fn trim_chimeric_mt_seed_tails_preserves_low_depth_and_tapered_flanks() {
+        let rare_seq = pseudo_random(6_000, 111);
+        let low_full = pseudo_random(6_000, 222);
+        let tapered = pseudo_random(6_000, 333);
+        let filler = pseudo_random(4_000, 444);
+
+        let mut crops = Vec::new();
+        // Rare single-read locus: count == 1 everywhere -> untouched.
+        crops.push(MtSeedCrop {
+            short_id: b"rare".to_vec(),
+            tag: "cluster=1".to_string(),
+            orig_start: 0,
+            core_lo: 2_000,
+            core_hi: 3_000,
+            seq: rare_seq.clone(),
+        });
+        // Low-depth locus (4 overlapping reads; one extends 2 kb further -> interior 4 < 10).
+        for i in 0..3 {
+            crops.push(MtSeedCrop {
+                short_id: format!("low_{i}").into_bytes(),
+                tag: "cluster=1".to_string(),
+                orig_start: 0,
+                core_lo: 1_000,
+                core_hi: 2_000,
+                seq: low_full[..4_000].to_vec(),
+            });
+        }
+        crops.push(MtSeedCrop {
+            short_id: b"low_ext".to_vec(),
+            tag: "cluster=1".to_string(),
+            orig_start: 0,
+            core_lo: 1_000,
+            core_hi: 2_000,
+            seq: low_full.clone(),
+        });
+        // High-depth locus with a gradually tapering 2-read shoulder between core (10x) and tip (1x).
+        for i in 0..8 {
+            crops.push(MtSeedCrop {
+                short_id: format!("tap_core_{i}").into_bytes(),
+                tag: "cluster=1".to_string(),
+                orig_start: 0,
+                core_lo: 1_000,
+                core_hi: 2_000,
+                seq: tapered[..3_000].to_vec(),
+            });
+        }
+        for i in 0..2 {
+            crops.push(MtSeedCrop {
+                short_id: format!("tap_mid_{i}").into_bytes(),
+                tag: "cluster=1".to_string(),
+                orig_start: 0,
+                core_lo: 1_000,
+                core_hi: 2_000,
+                seq: tapered[..4_000].to_vec(),
+            });
+        }
+        crops.push(MtSeedCrop {
+            short_id: b"tap_tip".to_vec(),
+            tag: "cluster=1".to_string(),
+            orig_start: 0,
+            core_lo: 1_000,
+            core_hi: 2_000,
+            seq: tapered.clone(),
+        });
+        crops.push(MtSeedCrop {
+            short_id: b"filler".to_vec(),
+            tag: "cluster=1".to_string(),
+            orig_start: 0,
+            core_lo: 1_000,
+            core_hi: 2_000,
+            seq: filler,
+        });
+
+        let orig_lens: Vec<usize> = crops.iter().map(|c| c.seq.len()).collect();
+        let (tails, dropped_bp) = trim_chimeric_mt_seed_tails(&mut crops);
+        assert_eq!(tails, 0);
+        assert_eq!(dropped_bp, 0);
+        let new_lens: Vec<usize> = crops.iter().map(|c| c.seq.len()).collect();
+        assert_eq!(new_lens, orig_lens);
+    }
+
+    #[test]
+    fn trim_chimeric_mt_seed_tails_trims_both_ends_and_protects_core() {
+        let mt_mid = pseudo_random(4_000, 999);
+        let left_chim = pseudo_random(2_000, 123);
+        let right_chim = pseudo_random(2_000, 456);
+        let chim_full = [left_chim.as_slice(), mt_mid.as_slice(), right_chim.as_slice()].concat();
+
+        let mut crops: Vec<MtSeedCrop> = (0..12)
+            .map(|i| MtSeedCrop {
+                short_id: format!("mid_{i}").into_bytes(),
+                tag: "cluster=1".to_string(),
+                orig_start: 0,
+                core_lo: 1_500,
+                core_hi: 2_500,
+                seq: mt_mid.clone(),
+            })
+            .collect();
+        let orig_core = chim_full[3_500..4_500].to_vec();
+        crops.push(MtSeedCrop {
+            short_id: b"both_chim".to_vec(),
+            tag: "rna_conserved=true".to_string(),
+            orig_start: 500,
+            core_lo: 3_500,
+            core_hi: 4_500,
+            seq: chim_full.clone(),
+        });
+
+        // Also test core clamping: even when a chimera boundary sits past core_lo, core is kept.
+        let mut clamp_crops: Vec<MtSeedCrop> = (0..12)
+            .map(|i| MtSeedCrop {
+                short_id: format!("clamp_mid_{i}").into_bytes(),
+                tag: "cluster=1".to_string(),
+                orig_start: 0,
+                core_lo: 1_500,
+                core_hi: 2_500,
+                seq: mt_mid.clone(),
+            })
+            .collect();
+        clamp_crops.push(MtSeedCrop {
+            short_id: b"clamped".to_vec(),
+            tag: "cluster=1".to_string(),
+            orig_start: 0,
+            core_lo: 1_200,
+            core_hi: 4_500,
+            seq: chim_full,
+        });
+
+        let (tails, _) = trim_chimeric_mt_seed_tails(&mut crops);
+        assert_eq!(tails, 2);
+        let c = &crops[12];
+        assert!(
+            (3_900..=4_100).contains(&c.seq.len()),
+            "expected ~4000 bp kept, got {}",
+            c.seq.len()
+        );
+        assert!(
+            (2_450..=2_550).contains(&c.orig_start),
+            "expected orig_start ~2500, got {}",
+            c.orig_start
+        );
+        assert_eq!(c.core_hi - c.core_lo, 1_000);
+        assert_eq!(&c.seq[c.core_lo..c.core_hi], orig_core.as_slice());
+
+        let (clamp_tails, _) = trim_chimeric_mt_seed_tails(&mut clamp_crops);
+        assert_eq!(clamp_tails, 2);
+        let cc = &clamp_crops[12];
+        assert!(cc.orig_start <= 1_200, "core_lo=1200 was violated: orig_start={}", cc.orig_start);
+        assert_eq!(cc.core_lo, 1_200 - cc.orig_start);
     }
 }
