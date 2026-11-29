@@ -567,7 +567,8 @@ pub struct GateReport {
     pub organelle_min_depth: f64,
     /// The organelle threshold over the nuclear peak (3, or `find recruit --gate-fold`).
     pub depth_fold: f64,
-    /// "reads" (`nuclear_read_depth`), or "kmers" where no read-depth peak stands for a nuclear
+    /// "reads" (`nuclear_read_depth`), "low-depth read boundary" at its censoring floor and
+    /// "low-depth k-mer ratio" below it (`censored_nuclear_depth`), or "kmers" where no read-depth peak stands for a nuclear
     /// genome (the mode of the read-context k-mer histogram); "given" (`find recruit
     /// --nuclear-depth`) or "genome size" (`--genome-size`) where it was not judged.
     pub nuclear_source: &'static str,
@@ -678,6 +679,45 @@ fn nuclear_read_depth(
         }
     }
     (None, histogram)
+}
+
+/// Distinct sketch k-mers at count 2 a censored library must hold for `censored_nuclear_depth`
+/// (times the sampling scale of 64: 0.64 Mb of twice-seen sequence).
+const MIN_CENSORED_PAIRS: u64 = 10_000;
+
+/// The nuclear depth of a library whose read-depth estimate stands at the censoring floor
+/// (`MIN_JUDGED_DEPTH`, source "low-depth read boundary"), from the sketch's own counts: a
+/// sequence read at Poisson depth L leaves L^2/2 e^-L of its k-mers at count 2 and L^3/6 e^-L at
+/// count 3, so L = 3 n3 / n2 whatever the genome's size. Sequencing errors stand at count 1 and do
+/// not enter; repeats and organelles add more to count 3 than to count 2 and can only raise it.
+/// Rounded, at least 1, and returned only below the floor: the read estimate is kept wherever
+/// the nucleus is at 3x or deeper, so nothing changes for a library whose nuclear peak is seen.
+///
+/// The read medians cannot tell 1x from 3x: they are taken over the k-mers seen twice or more
+/// (`features_of`), so the reads of a 1x nucleus stand at 2-3 and the estimate at the floor, the
+/// organelle threshold at 9x. ld1 depth ladder, nuclear tier 1x (2026-11-26): Potentilla
+/// anserina, mitochondrion at 8x, 11 of its ~175 reads passed the gate and the run failed;
+/// Carex laevigata, mitochondrion at 12x, 0.33 of 2.77 Mb. Their count-2 and count-3 k-mers give
+/// 1.01 and 1.06.
+fn censored_nuclear_depth(sketch: &Sketch) -> Option<u32> {
+    let (n2, n3) = sketch
+        .shards
+        .par_iter()
+        .map(|shard| {
+            shard.counts.values().fold((0u64, 0u64), |(a, b), &c| {
+                (a + u64::from(c == 2), b + u64::from(c == 3))
+            })
+        })
+        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    poisson_depth_from_pairs(n2, n3)
+}
+
+fn poisson_depth_from_pairs(n2: u64, n3: u64) -> Option<u32> {
+    if n2 < MIN_CENSORED_PAIRS {
+        return None;
+    }
+    let depth = ((3.0 * n3 as f64 / n2 as f64).round() as u32).max(1);
+    (depth < MIN_JUDGED_DEPTH).then_some(depth)
 }
 
 /// Diagnostic only: do not replace an uncertain read peak with the often spurious 2x
@@ -1021,6 +1061,15 @@ impl DepthGate {
             }
         },
         };
+        // At the censoring floor the read medians say only "3x or less": take the depth from
+        // the count-2 and count-3 k-mers instead (`censored_nuclear_depth`).
+        let (nuclear, nuclear_source) = match (nuclear_source == "low-depth read boundary")
+            .then(|| censored_nuclear_depth(&sketch))
+            .flatten()
+        {
+            Some(depth) => (depth, "low-depth k-mer ratio"),
+            None => (nuclear, nuclear_source),
+        };
         let single_copy_peak_depth = if nuclear_source == "reads" {
             candidate_single_copy_peak(&kmers, kmer_peak, nuclear, params.scale, min_genome)
         } else {
@@ -1031,6 +1080,8 @@ impl DepthGate {
             .then(|| read_peak_shape_supported(nuclear, &read_depth_histogram));
         let nuclear_depth_warning = if nuclear_source == "low-depth read boundary" {
             Some("automatic nuclear depth lies at the minimum judged read depth; lower depths are censored, so this boundary estimate is uncertain; use --nuclear-depth or --genome-size when independently known")
+        } else if nuclear_source == "low-depth k-mer ratio" {
+            Some("automatic nuclear depth is below the minimum judged read depth and was taken from the ratio of k-mers seen three times to those seen twice; the organelle threshold follows it; use --nuclear-depth or --genome-size when independently known")
         } else if low_peak.is_some() {
             Some("automatic nuclear depth uses a separate low-depth integer read peak because the original read estimate was an unsupported shoulder; this candidate is uncertain, inspect recruitment and use --nuclear-depth or --genome-size when independently known")
         } else { (nuclear_peak_shape_supported == Some(false)).then_some(
@@ -1764,6 +1815,67 @@ mod tests {
             (small.nuclear_peak_depth, small.report.nuclear_source),
             (2, "kmers")
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn censored_depth_comes_from_the_count_two_and_three_kmers() {
+        // ld1 nuclear tier 1x: Potentilla anserina and Carex laevigata (context-supported counts)
+        assert_eq!(poisson_depth_from_pairs(741_462, 248_884), Some(1));
+        assert_eq!(poisson_depth_from_pairs(551_751, 194_202), Some(1));
+        // 2x: n3 / n2 = 2 / 3
+        assert_eq!(poisson_depth_from_pairs(300_000, 200_000), Some(2));
+        // at the floor or deeper the read estimate stays
+        assert_eq!(poisson_depth_from_pairs(300_000, 300_000), None);
+        assert_eq!(poisson_depth_from_pairs(300_000, 900_000), None);
+        // never 0, and not from a handful of k-mers
+        assert_eq!(poisson_depth_from_pairs(300_000, 10), Some(1));
+        assert_eq!(poisson_depth_from_pairs(MIN_CENSORED_PAIRS - 1, 3_000), None);
+    }
+
+    /// A 1x nucleus beside a 12x organelle: the read medians stand at the floor, the gate takes
+    /// 1x from the k-mer counts and the threshold follows; with the nucleus at 6x nothing changes.
+    #[test]
+    fn a_censored_library_gets_its_nuclear_depth_from_kmer_counts() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let nuclear: Vec<u8> = (0..6_000_000).map(|_| b"ACGT"[(next() % 4) as usize]).collect();
+        let organelle: Vec<u8> = (0..100_000).map(|_| b"ACGT"[(next() % 4) as usize]).collect();
+        let dir = std::env::temp_dir().join(format!("ovasm-gate-censored-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut library = |depth: usize, name: &str| {
+            let mut text = String::new();
+            for (tag, g, d) in [("n", &nuclear, depth), ("o", &organelle, 12)] {
+                for i in 0..g.len() * d / 10_000 {
+                    let st = (next() % (g.len() - 10_000) as u64) as usize;
+                    text.push_str(&format!(">{tag}{i}\n{}\n", std::str::from_utf8(&g[st..st + 10_000]).unwrap()));
+                }
+            }
+            let fa = dir.join(name);
+            std::fs::write(&fa, text).unwrap();
+            fa
+        };
+        let (shallow, resolved) = (library(1, "shallow.fa"), library(6, "resolved.fa"));
+        // a 6 Mb genome stands in for a nuclear one here
+        let gate = DepthGate::long_reads_with(|| read_batches(&[shallow.clone()]), "inputs", 150_000).unwrap();
+        assert_eq!(
+            (gate.report.nuclear_source, gate.nuclear_peak_depth, gate.organelle_min_depth),
+            ("low-depth k-mer ratio", 1, 3.0),
+            "{:?}", gate.report.integer_read_depth_histogram
+        );
+        assert_eq!(gate.report.nuclear_peak_depth, 1);
+        assert!(gate.report.nuclear_depth_warning.is_some_and(|w| w.contains("ratio of k-mers")));
+        assert_eq!(gate.report.judged_peak_depth, MIN_JUDGED_DEPTH, "the read estimate, kept for the report");
+        let gate = DepthGate::long_reads_with(|| read_batches(&[resolved.clone()]), "inputs", 150_000).unwrap();
+        assert_eq!(gate.report.nuclear_source, "reads");
+        assert!((6..=8).contains(&gate.nuclear_peak_depth), "{}", gate.nuclear_peak_depth);
+        assert_eq!(gate.organelle_min_depth, 3.0 * f64::from(gate.nuclear_peak_depth));
+        assert!(gate.report.nuclear_depth_warning.is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 
