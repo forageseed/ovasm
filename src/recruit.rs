@@ -1329,23 +1329,6 @@ fn pair_key(id: &[u8]) -> u64 {
     name_key(sample_name(id, true))
 }
 
-#[cfg(test)]
-std::thread_local! {
-    static TEST_FORCE_MIN_INDEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-#[inline]
-fn test_force_min_index() -> bool {
-    TEST_FORCE_MIN_INDEX.with(|f| f.get())
-}
-
-#[cfg(not(test))]
-#[inline]
-fn test_force_min_index() -> bool {
-    false
-}
-
 #[derive(Default)]
 struct ScanPolicies<'a> {
     admission: Option<&'a mut crate::read_admission::Admission>,
@@ -4297,8 +4280,10 @@ pub(crate) fn run_with_options_and_gate(
     let mut extension_subsampled = vec![false; n_targets];
     let mut frontier_withheld = vec![false; n_targets];
     let mut bootstrap_budget_exhausted = vec![false; n_targets];
+    // Reads a pass whose bait did not change must look at again: every read but an `Other` of
+    // 1 kb or more that no target covers (a tandem read is judged again, `scan`); the others keep
+    // their calls.
     let mut always_check: Vec<u8> = Vec::new();
-    let mut min_index: Option<crate::minimizer_index::MinimizerIndex> = None;
     for it in 0..cfg.iterations.max(1) {
         let t0 = Instant::now();
         let bait_kmers = bait.len();
@@ -4313,78 +4298,17 @@ pub(crate) fn run_with_options_and_gate(
             .as_ref()
             .filter(|r| !r.calls.is_empty())
             .map(|_| bait.take_changes());
-        let force_min_idx = std::env::var_os("OVASM_FORCE_MIN_INDEX").is_some()
-            || test_force_min_index();
-        if force_min_idx && min_index.is_none() && it == 1 {
-            if let Some(cache) = replay.as_ref().filter(|r| r.ready && !r.calls.is_empty()) {
-                let eligible = !bait.high_error
-                    && bait.k == 21
-                    && cfg.params.numt_min_block >= 500
-                    && cfg.params.numt_min_block < usize::MAX
-                    && !mate_reach
-                    && exclusions.is_none()
-                    && admission.is_none();
-                if eligible {
-                    let t_idx = Instant::now();
-                    let budget = (18usize << 30)
-                        .saturating_sub(cache.ram_bytes())
-                        .saturating_sub(1536 << 20);
-                    match crate::minimizer_index::MinimizerIndex::build(cache, &always_check, budget) {
-                        Ok(Some(idx)) => {
-                            let check_reads: usize =
-                                always_check.iter().map(|b| b.count_ones() as usize).sum();
-                            eprintln!(
-                                "[ovasm] minimizer_index: built in {:.2}s for {} reads (always_check={}, budget={:.2} GiB)",
-                                t_idx.elapsed().as_secs_f64(),
-                                cache.total_reads(),
-                                check_reads,
-                                budget as f64 / (1024.0 * 1024.0 * 1024.0)
-                            );
-                            min_index = Some(idx);
-                        }
-                        Ok(None) => {
-                            eprintln!(
-                                "[ovasm] minimizer_index: skipped (exceeded {:.2} GiB memory budget)",
-                                budget as f64 / (1024.0 * 1024.0 * 1024.0)
-                            );
-                        }
-                        Err(e) => {
-                            eprintln!("[ovasm] minimizer_index: disabled ({e:#})");
-                        }
-                    }
-                }
-            }
-        }
         let candidate_bits: Option<std::sync::Arc<Vec<u8>>> = if it > 0
             && replay.as_ref().is_some_and(|r| r.ready && !r.calls.is_empty())
             && !mate_reach
             && exclusions.is_none()
             && admission.is_none()
         {
-            let total_reads = replay.as_ref().unwrap().total_reads();
-            match (delta.as_ref(), min_index.as_ref()) {
-                (Some(d), _) if d.len() == 0 && !always_check.is_empty() => {
+            // only a pass whose bait did not change skips reads: a changed k-mer can change any
+            // read that holds it, and only reading the read tells whether it does
+            match delta.as_ref() {
+                Some(d) if d.len() == 0 && !always_check.is_empty() => {
                     Some(std::sync::Arc::new(always_check.clone()))
-                }
-                (Some(d), Some(idx)) if d.len() <= 2_000_000 && !always_check.is_empty() => {
-                    let mut bits = always_check.clone();
-                    let tq = Instant::now();
-                    let max_scan = total_reads.saturating_mul(2).max(1_000_000);
-                    if idx.query_delta(d, &mut bits, max_scan) {
-                        let kept: usize = bits.iter().map(|b| b.count_ones() as usize).sum();
-                        eprintln!(
-                            "[ovasm] minimizer_index: pass {} selected {}/{} reads ({:.1}%) from {} delta k-mers in {:.3}s",
-                            it + 1,
-                            kept,
-                            total_reads,
-                            100.0 * kept as f64 / total_reads.max(1) as f64,
-                            d.len(),
-                            tq.elapsed().as_secs_f64()
-                        );
-                        Some(std::sync::Arc::new(bits))
-                    } else {
-                        None
-                    }
                 }
                 _ => None,
             }
@@ -5683,7 +5607,6 @@ pub(crate) fn run_with_options_and_gate(
             ));
         }
     }
-    drop(min_index);
     let mut res = result.expect("at least one iteration");
     // Emit final outputs after the final calls are known. Unless qualities must be restored
     // from original inputs (and cannot come from the in-memory compressed qual cache), stream
@@ -9770,51 +9693,6 @@ mod tests {
             assert_eq!(ir.final_output_input_passes, 0);
             assert!(!fast_rep.stages.is_empty());
         }
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn minimizer_index_sparse_replay_matches_baseline_exact() {
-        let dir = std::env::temp_dir().join(format!("ovasm-minidx-e2e-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let organ = pseudo_random(12_000, 313);
-        let nuc = pseudo_random(48_000, 317);
-        let fq_path = dir.join("reads.fastq");
-        let mut fastq = String::new();
-        for (i, win) in organ.windows(1600).step_by(120).enumerate() {
-            let q = "H".repeat(win.len());
-            fastq.push_str(&format!("@o{i}\n{}\n+\n{q}\n", std::str::from_utf8(win).unwrap()));
-        }
-        for (i, win) in nuc.windows(1600).step_by(1600).enumerate() {
-            let q = "F".repeat(win.len());
-            fastq.push_str(&format!("@n{i}\n{}\n+\n{q}\n", std::str::from_utf8(win).unwrap()));
-        }
-        std::fs::write(&fq_path, fastq).unwrap();
-        let bait = bait_from(&organ[..2400], 21);
-
-        let base_cfg = test_config(&fq_path, dir.join("base"), 4, false);
-        let base_rep = run(bait.clone(), base_cfg).unwrap();
-
-        let cache_dir = dir.join("shared");
-        let (prebuilt, _sketch, _stage) =
-            crate::replay::Replay::build_with_gate_sketch(&cache_dir, std::slice::from_ref(&fq_path)).unwrap();
-        let mut fast_cfg = test_config(&fq_path, dir.join("fast"), 4, false);
-        fast_cfg.prebuilt_replay = Some(prebuilt);
-        TEST_FORCE_MIN_INDEX.with(|f| f.set(true));
-        let fast_rep = run(bait, fast_cfg);
-        TEST_FORCE_MIN_INDEX.with(|f| f.set(false));
-        let fast_rep = fast_rep.unwrap();
-
-        assert_eq!(
-            std::fs::read(&base_rep.outputs[0].output).unwrap(),
-            std::fs::read(&fast_rep.outputs[0].output).unwrap(),
-            "byte-identical FASTQ (including qualities) with MinimizerIndex sparse replay"
-        );
-        assert_eq!(base_rep.numt_candidates, fast_rep.numt_candidates);
-        assert_eq!(base_rep.outputs[0].recruited_reads, fast_rep.outputs[0].recruited_reads);
-        assert_eq!(base_rep.outputs[0].recruited_bases, fast_rep.outputs[0].recruited_bases);
-        assert!(base_rep.outputs[0].recruited_reads > 5, "expected multi-pass recruitment");
         std::fs::remove_dir_all(&dir).ok();
     }
 

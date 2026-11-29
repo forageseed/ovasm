@@ -29,7 +29,6 @@ mod longread;
 mod master;
 mod metrics;
 mod methylation;
-mod minimizer_index;
 mod pan;
 mod pan_external;
 mod pan_backend;
