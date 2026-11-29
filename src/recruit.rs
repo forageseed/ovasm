@@ -24,6 +24,10 @@ pub static PROF_PARSE_NS: AtomicU64 = AtomicU64::new(0);
 /// sampled and written.
 pub static PROF_MATE_NS: AtomicU64 = AtomicU64::new(0);
 pub static PROF_TARGET_NS: AtomicU64 = AtomicU64::new(0);
+/// Replay passes by the cached call of a read: reads, bases, kept without reclassifying, and the
+/// change check's nanoseconds (classes: Other bound 0, Other bound > 0, single-target organelle
+/// without a flank, other organelle, NUMT candidate, tandem).
+pub static PROF_CLASS: [[AtomicU64; 4]; 6] = [const { [const { AtomicU64::new(0) }; 4] }; 6];
 fn prof_take(a: &AtomicU64) -> f64 { a.swap(0, Relaxed) as f64 / 1e9 }
 /// `OVASM_PROFILE` set: each recruitment pass reports where its time went.
 pub fn profiling() -> bool {
@@ -1688,7 +1692,20 @@ fn scan(
                             }
                         };
                         if let Some(td) = td {
-                            PROF_DELTA_NS.fetch_add(td.elapsed().as_nanos() as u64, Relaxed);
+                            let ns = td.elapsed().as_nanos() as u64;
+                            PROF_DELTA_NS.fetch_add(ns, Relaxed);
+                            let cls = match call {
+                                Call::Other if bound == 0 => 0,
+                                Call::Other => 1,
+                                Call::Organelle(m) if m.is_power_of_two() && cached_extra == 0 => 2,
+                                Call::Organelle(_) => 3,
+                                Call::NumtCandidate(_) => 4,
+                                _ => 5,
+                            };
+                            PROF_CLASS[cls][0].fetch_add(1, Relaxed);
+                            PROF_CLASS[cls][1].fetch_add(rec.len as u64, Relaxed);
+                            PROF_CLASS[cls][2].fetch_add(u64::from(kept.is_some()), Relaxed);
+                            PROF_CLASS[cls][3].fetch_add(ns, Relaxed);
                         }
                         match kept {
                             Some(bound) => (call, false, false, bound, None, 0, 0),
@@ -1942,6 +1959,14 @@ fn scan(
         prof_take(&PROF_READER_WORK_NS), prof_take(&PROF_READER_SEND_NS), prof_take(&PROF_PARSE_NS),
         prof_take(&PROF_MATE_NS), prof_take(&PROF_TARGET_NS)
     ); }
+    if profiling() && incremental && !final_outputs {
+        let names = ["other_b0", "other_b>0", "org_single", "org_multi/flank", "numt", "tandem"];
+        let parts: Vec<String> = names.iter().enumerate().map(|(i, n)| {
+            let v: Vec<u64> = PROF_CLASS[i].iter().map(|a| a.swap(0, Relaxed)).collect();
+            format!("{n}: reads={} Mb={:.0} kept={} check={:.1}s", v[0], v[1] as f64 / 1e6, v[2], v[3] as f64 / 1e9)
+        }).collect();
+        eprintln!("[ovasm] profile scan classes | {}", parts.join(" | "));
+    }
     let _ = t_loop;
     Ok(out)
 }
@@ -3194,18 +3219,26 @@ fn bootstrap_candidates_from_cache(
     exclusions: Option<&crate::read_admission::Exclusions>,
 ) -> Result<(Vec<Vec<u8>>, Vec<u64>)> {
     let (mut picked, mut keys) = (Vec::new(), Vec::new());
-    let (rx, reader) = cache.batches_lazy();
     let has_extra = !cache.extra_partial.is_empty();
     let n = bait.targets.len();
-    let mut offset = 0usize;
+    // Only the reads the calls below can take are read from the cache, in its order: the others
+    // were skipped one by one after every batch of the whole library had been copied out of it
+    // (a pass's worth of reading for a few thousand partial candidates).
+    let organelle_too = n > 1 && p.numt_min_block < usize::MAX;
+    let wanted = cache.select_calls(|call, extra| {
+        if has_extra {
+            matches!(call, Call::NumtCandidate(_)) || extra != 0
+        } else {
+            matches!(call, Call::NumtCandidate(_)) || (organelle_too && matches!(call, Call::Organelle(_)))
+        }
+    });
+    let (rx, reader) = cache.batches_lazy_selected(wanted);
     for batch in rx {
-        let first = offset;
-        offset += batch.len();
         let matched: Vec<Option<(Vec<u8>, u64)>> = batch
+            .items
             .par_iter()
-            .enumerate()
-            .map(|(j, entry)| {
-                let idx = first + j;
+            .map(|(idx, entry)| {
+                let idx = *idx;
                 let call = cache.calls[idx];
                 if has_extra {
                     let is_numt = matches!(call, Call::NumtCandidate(_))
@@ -4890,20 +4923,15 @@ pub(crate) fn run_with_options_and_gate(
                 let mut skipped_subsample_any = false;
                 if recount && stream_recount_from_cache {
                     let cache = replay.as_ref().expect("incremental cache");
-                    let (rx, reader) = cache.batches_lazy();
-                    let mut offset = 0usize;
                     let target_bit = 1u8 << t;
+                    // the target's reads as the last pass called them, and no other read of the
+                    // cache: its read set is taken from the calls, not collected again
+                    let wanted = cache.select_calls(|call, _| {
+                        matches!(call, Call::Organelle(mask) | Call::TandemArray(mask) if mask & target_bit != 0)
+                    });
+                    let (rx, reader) = cache.batches_lazy_selected(wanted);
                     for batch in rx {
-                        let first = offset;
-                        offset += batch.len();
-                        for (j, mut entry) in batch.into_iter().enumerate() {
-                            let recruited_t = matches!(
-                                cache.calls[first + j],
-                                Call::Organelle(mask) | Call::TandemArray(mask) if mask & target_bit != 0
-                            );
-                            if !recruited_t {
-                                continue;
-                            }
+                        for (_, mut entry) in batch.items {
                             if fraction < 1.0 && unit_hash(&entry.rec.id, EXTEND_SALT) >= fraction {
                                 skipped_subsample_keys.push(name_key(&entry.rec.id));
                                 skipped_subsample_any = true;

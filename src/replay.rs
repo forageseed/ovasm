@@ -410,6 +410,19 @@ impl Replay {
         self.mem_seq_bytes + self.mem_qual_bytes
     }
 
+    /// Bits of the reads whose last call (and trans-target flank mask, `extra_partial`) `pick`
+    /// selects, for `batches_lazy_selected`: a step that looks again at one target's reads, or at
+    /// the partial candidates, reads those from the cache and no others.
+    pub fn select_calls(&self, pick: impl Fn(crate::recruit::Call, u8) -> bool) -> Arc<Vec<u8>> {
+        let mut bits = vec![0u8; self.calls.len().div_ceil(8)];
+        for (rid, &call) in self.calls.iter().enumerate() {
+            if pick(call, self.extra_partial.get(rid).copied().unwrap_or(0)) {
+                bits[rid >> 3] |= 1 << (rid & 7);
+            }
+        }
+        Arc::new(bits)
+    }
+
     pub fn has_qual_cache(&self) -> bool {
         self.mem_quals.is_some()
     }
@@ -1492,6 +1505,86 @@ mod tests {
         assert_eq!(index, entries.len());
         cache.remove().unwrap();
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn calls_select_the_reads_a_full_stream_would_keep_in_ram_and_on_disk() {
+        use crate::recruit::Call;
+        let dir = std::env::temp_dir().join(format!("ovasm-select-calls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fq = dir.join("reads.fq");
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut fastq = String::new();
+        for i in 0..300usize {
+            let len = 40 + (i * 37) % 900;
+            let seq: String = (0..len)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    b"ACGT"[((s >> 60) & 3) as usize] as char
+                })
+                .collect();
+            fastq.push_str(&format!("@read{i}\n{seq}\n+\n{}\n", "I".repeat(len)));
+        }
+        std::fs::write(&fq, fastq).unwrap();
+        let (mut ram, _, _) =
+            Replay::build_with_gate_sketch(&dir.join("ram"), std::slice::from_ref(&fq)).unwrap();
+        assert!(ram.is_in_memory());
+        // the same reads in a cache on disk, in several batches
+        let mut disk = Replay::new(&dir.join("disk")).unwrap();
+        let (rx, reader) = source_batches(std::slice::from_ref(&fq));
+        for batch in rx {
+            for part in batch.chunks(50) {
+                disk.store(part).unwrap();
+            }
+        }
+        reader.join().unwrap().unwrap();
+        disk.finish().unwrap();
+        assert!(!disk.is_in_memory());
+        for cache in [&mut ram, &mut disk] {
+            cache.calls = (0..300)
+                .map(|i| match i % 7 {
+                    0 => Call::Organelle(1),
+                    1 => Call::NumtCandidate(0),
+                    2 => Call::Organelle(3),
+                    3 => Call::TandemArray(2),
+                    _ => Call::Other,
+                })
+                .collect();
+            cache.extra_partial = (0..300).map(|i| u8::from(i % 11 == 0)).collect();
+            let picks: [&dyn Fn(Call, u8) -> bool; 4] = [
+                &|call, _| matches!(call, Call::Organelle(m) | Call::TandemArray(m) if m & 2 != 0),
+                &|call, extra| matches!(call, Call::NumtCandidate(_)) || extra != 0,
+                &|_, _| false,
+                &|_, _| true,
+            ];
+            for pick in picks {
+                let (rx, reader) = cache.batches_lazy();
+                let want: Vec<(usize, Vec<u8>, Option<Vec<u8>>, usize)> = rx
+                    .iter()
+                    .flatten()
+                    .enumerate()
+                    .filter(|(rid, _)| pick(cache.calls[*rid], cache.extra_partial[*rid]))
+                    .map(|(rid, e)| (rid, e.rec.id, e.packed, e.len))
+                    .collect();
+                reader.join().unwrap().unwrap();
+                let (rx, reader) = cache.batches_lazy_selected(cache.select_calls(pick));
+                let (mut got, mut reads, mut bases) = (Vec::new(), 0u64, 0u64);
+                for sb in rx {
+                    reads += sb.skipped_reads + sb.items.len() as u64;
+                    bases += sb.skipped_bases;
+                    for (rid, e) in sb.items {
+                        bases += e.len as u64;
+                        got.push((rid, e.rec.id, e.packed, e.len));
+                    }
+                }
+                reader.join().unwrap().unwrap();
+                assert_eq!(got, want, "the selected stream is the full stream's selected reads, in order");
+                assert_eq!(reads, 300);
+                assert_eq!(bases, cache.read_lengths().iter().map(|&l| u64::from(l)).sum::<u64>());
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
