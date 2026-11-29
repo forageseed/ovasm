@@ -4048,6 +4048,8 @@ pub(crate) fn run_with_options_and_gate(
     let mut leftover_boot_bases = vec![0usize; n_targets];
     let mut leftover_boot_gain = vec![0usize; n_targets];
     let mut shallow_leftover_depth: Vec<Option<f64>> = vec![None; n_targets];
+    // `edge_min_count` under `extend_min_count` for the target: logged once
+    let mut edge_lowered = vec![false; n_targets];
     // the k-mer gate's table and each target's k-mer depth, from after the first pass
     let mut kmer_table: Option<crate::frontier::KmerCounts> = None;
     let mut kmer_target_depth: Vec<Option<f64>> = vec![None; n_targets];
@@ -4359,6 +4361,14 @@ pub(crate) fn run_with_options_and_gate(
             }
             if core_depth[t].is_some() {
                 tandem_core[t] = core_depth[t];
+            }
+            let edge = edge_min_count(&cfg, core_depth[t]);
+            if edge < cfg.extend_min_count && !edge_lowered[t] {
+                edge_lowered[t] = true;
+                eprintln!(
+                    "[ovasm] {}: edge support {edge} (of {}) from pass {}: core depth {:.0}x gives fewer than {EDGE_READS_FOR_THREE} reads past an edge",
+                    bait.targets[t].name, cfg.extend_min_count, it + 1, core_depth[t].unwrap_or(0.0)
+                );
             }
         }
         if let Some(stable) = &mut accepted_bait {
