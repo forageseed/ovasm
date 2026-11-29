@@ -11,7 +11,6 @@ use std::sync::Arc;
 use crate::recruit::{read_batches, Rec};
 use anyhow::{ensure, Context, Result};
 use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use rayon::prelude::*;
 
@@ -224,51 +223,129 @@ fn unpack(bytes: &[u8], len: usize) -> Vec<u8> {
     seq
 }
 
+/// Quality bytes (and their 4-byte lengths) one deflate stream of a batch's qualities holds at
+/// most, up to the read that reaches it: whole reads, a HiFi read to a stream and short reads
+/// together.
+const QUAL_STREAM_BYTES: usize = 8 << 10;
+
+/// The qualities of one batch, deflated: the number of streams (u32), each stream's reads, its
+/// compressed and its inflated length (three u32), then the streams, each holding consecutive
+/// whole reads (a read's length or `u32::MAX` for none, then its qualities).
+///
+/// One stream a batch was deflated on one thread while the reader waited: 159-161 s of the 165 s
+/// the shared cache of Galium aparine's 9.2 Gb took (8 threads; the input reader had a batch
+/// ready all but 1.2 s of them). Streams of whole reads deflate on every thread, and a pass that
+/// wants the qualities of a few reads (the final outputs: the organelle reads) inflates the
+/// streams that hold them and no other. A read's own stream is also smaller than its share of a
+/// batch's (the codes fit the read: 4% less over 160 Mb of Galium aparine qualities).
 fn encode_quals(batch: &[Entry]) -> Result<Vec<u8>> {
-    let mut raw = Vec::new();
-    for entry in batch {
-        match &entry.rec.qual {
-            Some(q) => {
-                raw.extend_from_slice(&(q.len() as u32).to_le_bytes());
-                raw.extend_from_slice(q);
-            }
-            None => raw.extend_from_slice(&u32::MAX.to_le_bytes()),
+    let mut starts = vec![0usize];
+    let mut held = 0usize;
+    for (i, entry) in batch.iter().enumerate() {
+        held += 4 + entry.rec.qual.as_ref().map_or(0, Vec::len);
+        if held >= QUAL_STREAM_BYTES && i + 1 < batch.len() {
+            starts.push(i + 1);
+            held = 0;
         }
     }
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
-    enc.write_all(&raw)?;
-    Ok(enc.finish()?.into_boxed_slice().into_vec())
+    // (reads, inflated length, stream) of each stream; a thread's deflate state serves all of its
+    let streams: Vec<(usize, usize, Vec<u8>)> = starts
+        .par_iter()
+        .enumerate()
+        .map_init(
+            || (flate2::Compress::new(Compression::fast(), true), Vec::new()),
+            |(deflate, raw), (c, &first)| -> Result<(usize, usize, Vec<u8>)> {
+                let end = starts.get(c + 1).copied().unwrap_or(batch.len());
+                raw.clear();
+                for entry in &batch[first..end] {
+                    match &entry.rec.qual {
+                        Some(q) => {
+                            raw.extend_from_slice(&(q.len() as u32).to_le_bytes());
+                            raw.extend_from_slice(q);
+                        }
+                        None => raw.extend_from_slice(&u32::MAX.to_le_bytes()),
+                    }
+                }
+                deflate.reset();
+                let mut stream = Vec::with_capacity(raw.len() / 2 + 64);
+                loop {
+                    let taken = deflate.total_in() as usize;
+                    let status = deflate.compress_vec(&raw[taken..], &mut stream, flate2::FlushCompress::Finish)?;
+                    if status == flate2::Status::StreamEnd {
+                        break;
+                    }
+                    stream.reserve(stream.capacity().max(1 << 10));
+                }
+                Ok((end - first, raw.len(), stream))
+            },
+        )
+        .collect::<Result<_>>()?;
+    let mut out = Vec::with_capacity(4 + streams.iter().map(|(_, _, s)| 12 + s.len()).sum::<usize>());
+    out.extend_from_slice(&(streams.len() as u32).to_le_bytes());
+    for (reads, inflated, stream) in &streams {
+        out.extend_from_slice(&(*reads as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(stream.len()).context("quality stream over 4 GB")?.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(*inflated).context("qualities over 4 GB in a stream")?.to_le_bytes());
+    }
+    for (_, _, stream) in &streams {
+        out.extend_from_slice(stream);
+    }
+    Ok(out)
 }
 
+/// The qualities `encode_quals` stored for a batch of `expected_count` reads; with `selected`
+/// (bits by read, and the batch's first read), `None` for the reads it leaves out, and no stream
+/// without a selected read is inflated.
 fn decode_quals_selected(
     blob: &[u8],
     expected_count: usize,
     selected: Option<(&[u8], usize)>,
 ) -> Result<Vec<Option<Vec<u8>>>> {
-    let mut dec = ZlibDecoder::new(blob);
-    let mut raw = Vec::new();
-    dec.read_to_end(&mut raw)?;
-    let mut out = Vec::with_capacity(expected_count);
-    let mut pos = 0usize;
-    for j in 0..expected_count {
-        ensure!(pos + 4 <= raw.len(), "truncated compressed quality header");
-        let qlen = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
-        pos += 4;
-        if qlen == u32::MAX {
-            out.push(None);
-        } else {
-            let n = qlen as usize;
-            ensure!(pos + n <= raw.len(), "truncated compressed quality body");
-            let keep = selected.map_or(true, |(bits, base_id)| bit_is_set(bits, base_id + j));
-            if keep {
-                out.push(Some(raw[pos..pos + n].to_vec()));
-            } else {
-                out.push(None);
-            }
-            pos += n;
-        }
+    let word = |at: usize| -> Result<usize> {
+        let bytes = blob.get(at..at + 4).context("truncated compressed quality index")?;
+        Ok(u32::from_le_bytes(bytes.try_into().unwrap()) as usize)
+    };
+    let n_streams = word(0)?;
+    ensure!(blob.len() / 12 >= n_streams, "truncated compressed quality index");
+    let mut streams = Vec::with_capacity(n_streams);
+    let (mut first, mut at) = (0usize, 4 + 12 * n_streams);
+    for c in 0..n_streams {
+        let (reads, bytes, inflated) = (word(4 + 12 * c)?, word(8 + 12 * c)?, word(12 + 12 * c)?);
+        let stream = blob.get(at..at + bytes).context("truncated compressed quality stream")?;
+        streams.push((first, reads, inflated, stream));
+        first += reads;
+        at += bytes;
     }
-    Ok(out)
+    ensure!(first == expected_count, "compressed qualities of another number of reads");
+    let decoded: Vec<Vec<Option<Vec<u8>>>> = streams
+        .par_iter()
+        .map(|&(first, reads, inflated, stream)| -> Result<Vec<Option<Vec<u8>>>> {
+            if selected.is_some_and(|(bits, base_id)| !any_bit_set(bits, base_id + first, reads)) {
+                return Ok(vec![None; reads]);
+            }
+            let mut raw = Vec::with_capacity(inflated);
+            ZlibDecoder::new(stream).read_to_end(&mut raw)?;
+            ensure!(raw.len() == inflated, "compressed qualities of another length");
+            let mut out = Vec::with_capacity(reads);
+            let mut pos = 0usize;
+            for j in first..first + reads {
+                ensure!(pos + 4 <= raw.len(), "truncated compressed quality header");
+                let qlen = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+                pos += 4;
+                if qlen == u32::MAX {
+                    out.push(None);
+                } else {
+                    let n = qlen as usize;
+                    ensure!(pos + n <= raw.len(), "truncated compressed quality body");
+                    let keep = selected.map_or(true, |(bits, base_id)| bit_is_set(bits, base_id + j));
+                    out.push(keep.then(|| raw[pos..pos + n].to_vec()));
+                    pos += n;
+                }
+            }
+            Ok(out)
+        })
+        .collect::<Result<_>>()?;
+    Ok(decoded.into_iter().flatten().collect())
 }
 
 #[inline]
@@ -646,22 +723,30 @@ impl Replay {
         });
         let (rx, reader) = source_batches(inputs);
         let mut compress_quals = replay.building_quals.is_some();
+        let (mut t_wait, mut t_work, mut t_enc, mut t_qual) = (0f64, 0f64, 0f64, 0f64);
+        let mut tw = std::time::Instant::now();
         for batch in rx {
+            t_wait += tw.elapsed().as_secs_f64();
+            let t1 = std::time::Instant::now();
             let bases: u64 = batch.iter().map(|r| r.len as u64).sum();
-            let ((encoded, qual_res), sampled_kmers) = rayon::join(
+            // A read is packed for the cache and its sketch k-mers are sampled from the packed
+            // form (the k-mers of its sequence, `kmer::PackedKmers`), both on the thread pool
+            // while the batch's qualities are deflated there too.
+            let (((encoded, sampled_kmers), d_enc), (qual_res, d_qual)) = rayon::join(
                 || {
-                    rayon::join(
-                        || Self::encode(&batch),
-                        || compress_quals.then(|| encode_quals(&batch)).transpose(),
-                    )
+                    let t = std::time::Instant::now();
+                    let e = Self::encode_and_sample(&batch, k, threshold);
+                    (e, t.elapsed().as_secs_f64())
                 },
                 || {
-                    batch
-                        .par_iter()
-                        .map(|r| crate::seedfree::GateSketch::sample(k, threshold, &r.rec.seq))
-                        .collect::<Vec<_>>()
+                    let t = std::time::Instant::now();
+                    let q = compress_quals.then(|| encode_quals(&batch)).transpose();
+                    (q, t.elapsed().as_secs_f64())
                 },
             );
+            t_enc += d_enc; t_qual += d_qual;
+            t_work += t1.elapsed().as_secs_f64();
+            tw = std::time::Instant::now();
             tx_sk
                 .send((sampled_kmers, bases))
                 .context("depth sketch thread stopped")?;
@@ -686,6 +771,12 @@ impl Replay {
             }
         }
         reader.join().expect("input reader panicked")?;
+        if crate::recruit::profiling() {
+            eprintln!(
+                "[ovasm] profile shared-cache build: wait_reader={t_wait:.1}s work={t_work:.1}s (wall of encode+sample={t_enc:.1}s quals={t_qual:.1}s); in RAM: sequences {} MB, qualities {} MB",
+                replay.mem_seq_bytes >> 20, replay.mem_qual_bytes >> 20
+            );
+        }
         drop(tx_sk);
         let sketch = sketch_thread.join().expect("depth sketch thread panicked");
         replay.finish()?;
@@ -708,6 +799,35 @@ impl Replay {
             flat.extend_from_slice(&bytes);
         }
         Encoded { flat, lengths }
+    }
+
+    /// `encode` of a batch and `GateSketch::sample` of each of its reads, a read packed once and
+    /// its k-mers sampled from the packed form (the unpacked sequence's when it holds another
+    /// letter than ACGT).
+    fn encode_and_sample(batch: &[Entry], k: usize, threshold: u64) -> (Encoded, Vec<Vec<u64>>) {
+        let per: Vec<(u32, Vec<u8>, Vec<u64>)> = batch
+            .par_iter()
+            .map(|e| {
+                let bytes = encode_one(&e.rec);
+                let sampled = if bytes[16] == 1 {
+                    let body = &bytes[17 + e.rec.id.len()..];
+                    crate::seedfree::GateSketch::sample_packed(k, threshold, body, e.rec.seq.len())
+                } else {
+                    crate::seedfree::GateSketch::sample(k, threshold, &e.rec.seq)
+                };
+                (u32::try_from(e.rec.seq.len()).unwrap_or(u32::MAX), bytes, sampled)
+            })
+            .collect();
+        let total_bytes: usize = per.iter().map(|(_, b, _)| b.len()).sum();
+        let mut flat = Vec::with_capacity(total_bytes);
+        let mut lengths = Vec::with_capacity(per.len());
+        let mut sampled = Vec::with_capacity(per.len());
+        for (len, bytes, s) in per {
+            lengths.push(len);
+            flat.extend_from_slice(&bytes);
+            sampled.push(s);
+        }
+        (Encoded { flat, lengths }, sampled)
     }
 
     pub fn write(&mut self, batch: Encoded) -> Result<()> {
@@ -1669,6 +1789,51 @@ mod tests {
         assert_eq!(read(&on_disk), read(&in_ram));
         assert_eq!(read(&on_disk).len(), 60);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn qualities_round_trip_through_their_streams_and_only_the_selected_come_back() {
+        let mut s = 7u64;
+        let mut next = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as usize
+        };
+        let entries: Vec<Entry> = (0..400usize)
+            .map(|i| {
+                let len = match i % 9 {
+                    0 => 0,
+                    1 => 70_000,
+                    _ => 200 + next() % 30_000,
+                };
+                let qual = (i % 13 != 5).then(|| (0..len).map(|_| b'!' + (next() % 60) as u8).collect::<Vec<u8>>());
+                Entry { rec: Rec { id: format!("q{i}").into_bytes(), seq: vec![b'A'; len], qual }, packed: None, len }
+            })
+            .collect();
+        for batch in [&entries[..], &entries[..1], &entries[..0], &entries[5..6], &entries[100..140]] {
+            let blob = encode_quals(batch).unwrap();
+            let streams = u32::from_le_bytes(blob[..4].try_into().unwrap()) as usize;
+            if batch.len() == 400 {
+                assert!(streams > 20, "the whole batch is in many streams ({streams})");
+            }
+            let all = decode_quals_selected(&blob, batch.len(), None).unwrap();
+            assert_eq!(all, batch.iter().map(|e| e.rec.qual.clone()).collect::<Vec<_>>());
+            // a selection is by read number: the batch's first read's and the read's place in it
+            for (base_id, every) in [(0usize, 3usize), (1234, 7), (77, 1), (5, 1000), (9, 61)] {
+                let mut bits = vec![0u8; (base_id + batch.len()).div_ceil(8) + 1];
+                for j in (0..batch.len()).filter(|j| j % every == 0) {
+                    bits[(base_id + j) >> 3] |= 1 << ((base_id + j) & 7);
+                }
+                let got = decode_quals_selected(&blob, batch.len(), Some((&bits, base_id))).unwrap();
+                let want: Vec<Option<Vec<u8>>> = batch
+                    .iter()
+                    .enumerate()
+                    .map(|(j, e)| if j % every == 0 { e.rec.qual.clone() } else { None })
+                    .collect();
+                assert_eq!(got, want, "first read {base_id}, every {every}th of {}", batch.len());
+            }
+            assert!(decode_quals_selected(&blob, batch.len() + 1, None).is_err());
+            assert!(decode_quals_selected(&blob[..blob.len() - 1], batch.len(), None).is_err());
+        }
     }
 
     #[test]
