@@ -1341,17 +1341,28 @@ impl Replay {
         let (tx, rx) = crossbeam_channel::bounded(8);
         let thread = std::thread::spawn(move || -> Result<()> {
             if let Some(batches) = mem_batches {
-                for &(count, ref flat) in batches.iter() {
+                // Packed batches are copied out of the cache a few at a time on the thread pool
+                // and sent in the cache's order: one thread copying them one by one is all a
+                // pass waits for once its reads are checked in a second or two.
+                let ahead = if decode { 1 } else { 4 };
+                for group in batches.chunks(ahead) {
                     let tw = std::time::Instant::now();
-                    let sb = decode_flat_batch(flat, count, None, 0, decode)?;
-                    let batch: Vec<Entry> = sb.items.into_iter().map(|(_, e)| e).collect();
+                    let decoded: Vec<Vec<Entry>> = group
+                        .par_iter()
+                        .map(|&(count, ref flat)| -> Result<Vec<Entry>> {
+                            let sb = decode_flat_batch(flat, count, None, 0, decode)?;
+                            Ok(sb.items.into_iter().map(|(_, e)| e).collect())
+                        })
+                        .collect::<Result<_>>()?;
                     crate::recruit::PROF_READER_WORK_NS.fetch_add(
                         tw.elapsed().as_nanos() as u64,
                         std::sync::atomic::Ordering::Relaxed,
                     );
                     let ts = std::time::Instant::now();
-                    if tx.send(batch).is_err() {
-                        return Ok(());
+                    for batch in decoded {
+                        if tx.send(batch).is_err() {
+                            return Ok(());
+                        }
                     }
                     crate::recruit::PROF_READER_SEND_NS.fetch_add(
                         ts.elapsed().as_nanos() as u64,

@@ -53,11 +53,86 @@ struct LookupIndex {
     keys: Vec<u64>,
     masks: Vec<u8>,
     table_mask: usize,
+    /// Of a small set (a pass's change set): where in a read one of its k-mers can start.
+    grid: Option<Grid>,
 }
 
 #[derive(Clone, Copy, Default)]
 #[repr(align(64))]
 struct BloomBlock([u64; 8]);
+
+/// One bit for every `s`-mer (`s` < k) of the set's k-mers, on both strands, as a packed read
+/// holds it (`grid_word`).
+///
+/// A k-mer holds `step` = k - s + 1 `s`-mers, one of them starting at a multiple of `step` in the
+/// read: a read is asked for its `s`-mer at every `step`-th base only, and the k-mers around one
+/// that is marked are then looked up as ever. So a read no k-mer of the set is in is cleared by a
+/// tenth of the lookups, each in a bitmap of 0.5-8 MB, and exactly the same k-mers are found.
+/// A replay pass asks every cached read for the k-mers the last extension changed: 216 of them
+/// against 9.2 Gb (Galium aparine's third pass, 15 s on 8 threads before).
+#[derive(Clone)]
+struct Grid {
+    bits: Vec<u64>,
+    s: usize,
+    step: usize,
+}
+
+impl Grid {
+    /// `s` by the set's size, so that a few percent of the bitmap at most is marked (each k-mer
+    /// marks `2 * step` words); none for a set the bitmap would not thin out, nor for a k whose
+    /// k-mer and a byte's offset do not fit one 64-bit load of the packed read.
+    fn build(map: &FxHashMap<u64, u8>, k: usize) -> Option<Self> {
+        let s = match map.len() {
+            0 => return None,
+            1..=4_000 => 11,
+            4_001..=25_000 => 12,
+            25_001..=100_000 => 13,
+            _ => return None,
+        };
+        if k < s + 4 || k > 29 {
+            return None;
+        }
+        let step = k - s + 1;
+        let mut bits = vec![0u64; 1usize << (2 * s - 6)];
+        let kmask = (1u64 << (2 * k)) - 1;
+        let smask = (1u64 << (2 * s)) - 1;
+        for &key in map.keys() {
+            // the k-mer and its reverse complement, first base lowest (`grid_word`)
+            for word in [group_reverse(key) >> (64 - 2 * k), !key & kmask] {
+                for offset in 0..step {
+                    let v = ((word >> (2 * offset)) & smask) as usize;
+                    bits[v >> 6] |= 1u64 << (v & 63);
+                }
+            }
+        }
+        Some(Self { bits, s, step })
+    }
+}
+
+/// The 2-bit groups of a word in reverse order.
+#[inline]
+fn group_reverse(x: u64) -> u64 {
+    let x = x.swap_bytes();
+    let x = ((x >> 4) & 0x0F0F_0F0F_0F0F_0F0F) | ((x & 0x0F0F_0F0F_0F0F_0F0F) << 4);
+    ((x >> 2) & 0x3333_3333_3333_3333) | ((x & 0x3333_3333_3333_3333) << 2)
+}
+
+/// The bases of a packed read from `base` on, the first one lowest (two bits a base): at least 29
+/// bases, zeros past the read's end.
+#[inline]
+fn grid_word(packed: &[u8], base: usize) -> u64 {
+    let byte = base >> 2;
+    let word = match packed.get(byte..byte + 8) {
+        Some(bytes) => u64::from_le_bytes(bytes.try_into().unwrap()),
+        None => {
+            let mut bytes = [0u8; 8];
+            let rest = packed.get(byte..).unwrap_or(&[]);
+            bytes[..rest.len()].copy_from_slice(rest);
+            u64::from_le_bytes(bytes)
+        }
+    };
+    word >> (2 * (base & 3))
+}
 
 /// No canonical k-mer (at most 62 bits, `MAX_K` 31) is all ones.
 const EMPTY: u64 = u64::MAX;
@@ -86,7 +161,7 @@ fn prefetch<T>(r: &T) {
 }
 
 impl LookupIndex {
-    fn build(map: &FxHashMap<u64, u8>) -> Self {
+    fn build(map: &FxHashMap<u64, u8>, k: usize) -> Self {
         let n = map.len();
         let blocks = (n * BLOOM_BITS_PER_KEY).div_ceil(512).max(1).next_power_of_two();
         // load at most 0.8: hits take a few probes; misses come here only past the filter
@@ -97,6 +172,7 @@ impl LookupIndex {
             keys: vec![EMPTY; slots],
             masks: vec![0; slots],
             table_mask: slots - 1,
+            grid: Grid::build(map, k),
         };
         for (&key, &mask) in map {
             let h = mix(key);
@@ -455,6 +531,132 @@ impl BaitSet {
         self.scan_masks_until(crate::kmer::PackedKmers::new(packed, len, self.k).enumerate(), f);
     }
 
+    /// `f(start, mask)` for the k-mers of a packed read (`kmer::PackedKmers`) that are in the set, in
+    /// order: the calls `scan_masks_packed_until` makes with a mask that is not zero, and no others.
+    /// A caller that does nothing for a zero mask gets the same result from either.
+    ///
+    /// Nearly every k-mer of nearly every read is absent from the set, and a call per absent k-mer
+    /// through the iterator and the caller's closure cost about 12 ns of thread time each (Galium
+    /// aparine HiFi, 9.2 Gb: 111-113 s of 8 threads a replay pass, 161 s for the first pass's
+    /// classification). Here an absent k-mer costs its two shifts, a multiplication and the
+    /// filter's block, and against a small set (`Grid`) one bitmap bit for `step` k-mers.
+    #[inline]
+    pub fn scan_hits_packed_until(
+        &self,
+        packed: &[u8],
+        len: usize,
+        mut f: impl FnMut(usize, u8) -> std::ops::ControlFlow<()>,
+    ) {
+        let k = self.k;
+        let Some(index) = self.lookup.as_ref().filter(|_| len >= k) else {
+            self.scan_masks_until(crate::kmer::PackedKmers::new(packed, len, k).enumerate(), |pos, mask| {
+                if mask == 0 {
+                    std::ops::ControlFlow::Continue(())
+                } else {
+                    f(pos, mask)
+                }
+            });
+            return;
+        };
+        assert!(packed.len() * 4 >= len, "packed sequence shorter than its length");
+        let kmask = (1u64 << (2 * k)) - 1;
+        if let Some(grid) = &index.grid {
+            let (s, step) = (grid.s, grid.step);
+            let smask = (1u64 << (2 * s)) - 1;
+            let last_start = len - k;
+            let mut at = 0usize;
+            while at + s <= len {
+                let v = (grid_word(packed, at) & smask) as usize;
+                if grid.bits[v >> 6] & (1u64 << (v & 63)) != 0 {
+                    // the k-mers that hold the `s`-mer at `at`: no other grid point's
+                    for start in at.saturating_sub(k - s)..=at.min(last_start) {
+                        let word = grid_word(packed, start) & kmask;
+                        let key = (group_reverse(word) >> (64 - 2 * k)).min(!word & kmask);
+                        let mask = index.get(key);
+                        if mask != 0 && f(start, mask).is_break() {
+                            return;
+                        }
+                    }
+                }
+                at += step;
+            }
+            return;
+        }
+        let shift = (2 * (k - 1)) as u32;
+        let (mut fwd, mut rev) = (0u64, 0u64);
+        // SAFETY: every index is below `len`, and `packed` holds `len` bases (asserted above).
+        let code = |i: usize| -> u64 { u64::from(unsafe { *packed.get_unchecked(i >> 2) } >> (2 * (i & 3))) & 3 };
+        for i in 0..k - 1 {
+            let c = code(i);
+            fwd = ((fwd << 2) | c) & kmask;
+            rev = (rev >> 2) | ((3 - c) << shift);
+        }
+        if index.bloom.len() * 64 + index.keys.len() * 9 < PREFETCH_FROM_BYTES {
+            for i in k - 1..len {
+                let c = code(i);
+                fwd = ((fwd << 2) | c) & kmask;
+                rev = (rev >> 2) | ((3 - c) << shift);
+                let key = fwd.min(rev);
+                let h = mix(key);
+                if index.may_contain(h) {
+                    let mask = index.exact(key, h);
+                    if mask != 0 && f(i + 1 - k, mask).is_break() {
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        // a large index: the filter blocks of a run of k-mers are fetched together, then the table
+        // slots of those that passed, so that the memory latencies overlap (as `scan_masks_until`)
+        const RUN: usize = 32;
+        let mut keys = [0u64; RUN];
+        let mut hashes = [0u64; RUN];
+        let mut i = k - 1;
+        while i < len {
+            let n = RUN.min(len - i);
+            for j in 0..n {
+                let c = code(i + j);
+                fwd = ((fwd << 2) | c) & kmask;
+                rev = (rev >> 2) | ((3 - c) << shift);
+                let key = fwd.min(rev);
+                let h = mix(key);
+                keys[j] = key;
+                hashes[j] = h;
+                prefetch(&index.bloom[h as usize & index.bloom_mask]);
+            }
+            let mut passed = 0u32;
+            for j in 0..n {
+                if index.may_contain(hashes[j]) {
+                    passed |= 1 << j;
+                    let slot = LookupIndex::slot(hashes[j], index.table_mask);
+                    prefetch(&index.keys[slot]);
+                    prefetch(&index.masks[slot]);
+                }
+            }
+            while passed != 0 {
+                let j = passed.trailing_zeros() as usize;
+                passed &= passed - 1;
+                let mask = index.exact(keys[j], hashes[j]);
+                if mask != 0 && f(i + j + 1 - k, mask).is_break() {
+                    return;
+                }
+            }
+            i += n;
+        }
+    }
+
+    /// Whether any k-mer of a packed read is in the set: `any_key` of its `kmer::PackedKmers`.
+    #[inline]
+    pub fn any_key_packed(&self, packed: &[u8], len: usize) -> bool {
+        let mut any = false;
+        self.scan_hits_packed_until(packed, len, |_, _| {
+            any = true;
+            std::ops::ControlFlow::Break(())
+        });
+        any
+    }
+
     /// Whether any of `keys` is in the set, as `keys.any(|km| self.get(km) != 0)` says, with the
     /// lookups of a large prepared index prefetched like `scan_masks`. The replay passes ask this
     /// of every cached read against the k-mers the last extension changed.
@@ -515,7 +717,7 @@ impl BaitSet {
     /// Rebuild after extension, before scanning reads (see `LookupIndex`).
     /// This changes lookup cost only: masks and all classification scores are exact.
     pub fn prepare_lookup(&mut self) {
-        self.lookup = Some(LookupIndex::build(&self.map));
+        self.lookup = Some(LookupIndex::build(&self.map, self.k));
     }
 
     /// Only replay needs mutation tracking. A new target bit on an existing key
@@ -881,6 +1083,110 @@ mod tests {
             wrong += usize::from(mask != bait.map.get(&km).copied().unwrap_or(0));
         });
         assert_eq!(wrong, 0);
+    }
+
+    /// 2-bit packing as the recruitment cache stores ACGT-only reads.
+    fn pack_for_test(seq: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; seq.len().div_ceil(4)];
+        for (i, &b) in seq.iter().enumerate() {
+            let v = match b {
+                b'A' => 0,
+                b'C' => 1,
+                b'G' => 2,
+                _ => 3,
+            };
+            out[i / 4] |= v << (2 * (i % 4));
+        }
+        out
+    }
+
+    #[test]
+    fn hits_only_scan_makes_the_nonzero_calls_of_the_full_scan_and_stops_where_it_does() {
+        // Sets with each grid (s 11, 12, 13), a small index without one, a large index (runs of
+        // 32, prefetched) and an unprepared set; reads shorter than k, of k, across run and grid
+        // boundaries, with hits at their first and last k-mers, single hits between mismatches,
+        // reverse complements, and reads sharing nothing with the set.
+        let other = genome(6_000, 12);
+        for (bait_len, prepared, grid_s) in [
+            (3_000usize, true, Some(11)),
+            (12_000, true, Some(12)),
+            (60_000, true, Some(13)),
+            (150_000, true, None),
+            (600_000, true, None),
+            (3_000, false, None),
+        ] {
+            let source = genome(bait_len, 11);
+            let mut bait = BaitSet::new(21);
+            let a = bait.target("a").unwrap();
+            let b = bait.target("b").unwrap();
+            bait.add_sequence(a, &source[..bait_len / 2 + 500]);
+            bait.add_sequence(b, &source[bait_len / 2 - 500..]);
+            if prepared {
+                bait.prepare_lookup();
+                let index = bait.lookup.as_ref().unwrap();
+                let large = index.bloom.len() * 64 + index.keys.len() * 9 >= PREFETCH_FROM_BYTES;
+                assert_eq!(large, bait_len > 200_000, "the test covers both index sizes");
+                assert_eq!(index.grid.as_ref().map(|g| g.s), grid_s, "and every grid ({bait_len})");
+            }
+            let mid = bait_len / 2;
+            let mut reads: Vec<Vec<u8>> = vec![
+                Vec::new(),
+                source[..20].to_vec(),
+                source[..21].to_vec(),
+                source[100..153].to_vec(),
+                other.clone(),
+                [&other[..777], &source[mid - 300..mid + 300], &other[777..]].concat(),
+                [&source[5..40], &other[..1000], &source[bait_len - 40..]].concat(),
+                source[mid - 800..mid + 800].to_vec(),
+                source.iter().rev().map(|&c| match c { b'A' => b'T', b'C' => b'G', b'G' => b'C', _ => b'A' }).take(2_500).collect(),
+            ];
+            for n in [8usize, 9, 10, 11, 12, 31, 32, 33, 63, 64, 65, 95, 96, 97] {
+                reads.push(source[200..200 + 20 + n].to_vec());
+                reads.push([&other[..n], &source[300..330]].concat());
+                reads.push([&source[400..421], &other[..n]].concat());
+            }
+            // mismatches every 22-40 bases: single k-mers of the set between them
+            for (r, every) in [22usize, 23, 25, 31, 40].into_iter().enumerate() {
+                let mut read = source[1_000 + 37 * r..2_600 + 37 * r].to_vec();
+                for i in (r..read.len()).step_by(every) {
+                    read[i] = match read[i] { b'A' => b'C', b'C' => b'G', b'G' => b'T', _ => b'A' };
+                }
+                reads.push(read);
+            }
+            for read in &reads {
+                let packed = pack_for_test(read);
+                let mut full = Vec::new();
+                bait.scan_masks_packed(&packed, read.len(), |pos, mask| {
+                    if mask != 0 {
+                        full.push((pos, mask));
+                    }
+                });
+                let mut hits = Vec::new();
+                bait.scan_hits_packed_until(&packed, read.len(), |pos, mask| {
+                    hits.push((pos, mask));
+                    std::ops::ControlFlow::Continue(())
+                });
+                assert_eq!(hits, full, "bait {bait_len} prepared {prepared} read {}", read.len());
+                assert_eq!(bait.any_key_packed(&packed, read.len()), !full.is_empty());
+                assert_eq!(
+                    bait.any_key_packed(&packed, read.len()),
+                    bait.any_key(crate::kmer::PackedKmers::new(&packed, read.len(), bait.k))
+                );
+                // stopping at the n-th hit makes exactly the first n calls
+                for stop in [1usize, 2, 7, 40] {
+                    let mut seen = Vec::new();
+                    bait.scan_hits_packed_until(&packed, read.len(), |pos, mask| {
+                        seen.push((pos, mask));
+                        if seen.len() == stop {
+                            std::ops::ControlFlow::Break(())
+                        } else {
+                            std::ops::ControlFlow::Continue(())
+                        }
+                    });
+                    assert_eq!(seen[..], full[..stop.min(full.len())]);
+                }
+            }
+        }
     }
 
     #[test]

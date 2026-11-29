@@ -287,7 +287,17 @@ fn target_hits(seq: &[u8], bait: &BaitSet, block_gap: usize) -> TargetHits {
 }
 
 fn target_hits_packed(packed: &[u8], len: usize, bait: &BaitSet, block_gap: usize) -> TargetHits {
-    target_hits_with_scan(bait, block_gap, None, |f| bait.scan_masks_packed(packed, len, f))
+    // Only the k-mers the bait holds are reported (`BaitSet::scan_hits_packed_until`): the others
+    // change nothing but the count of the read's k-mers, and a packed read has one at each of its
+    // positions.
+    let mut hits = target_hits_with_scan(bait, block_gap, None, |f| {
+        bait.scan_hits_packed_until(packed, len, |pos, mask| {
+            f(pos, mask);
+            std::ops::ControlFlow::Continue(())
+        })
+    });
+    hits.total = (len + 1).saturating_sub(bait.k);
+    hits
 }
 
 /// What a bait change can add to a read's coverage, for `still_other`: `None` when no k-mer of the
@@ -441,7 +451,7 @@ fn delta_still_other_packed(
     p: &ClassifyParams,
 ) -> Option<u16> {
     delta_still_other_with_scan(bound, len, p, delta.k, |f| {
-        delta.scan_masks_packed_until(packed, len, f)
+        delta.scan_hits_packed_until(packed, len, f)
     })
 }
 
@@ -1666,7 +1676,7 @@ fn scan(
                             };
                             let other_hit = match other_deltas.get(t).and_then(|o| o.as_ref()) {
                                 Some(other_d) if other_d.len() > 0 => match &rec.packed {
-                                    Some(packed) => other_d.any_key(PackedKmers::new(packed, rec.len, other_d.k)),
+                                    Some(packed) => other_d.any_key_packed(packed, rec.len),
                                     None => other_d.any_key(CanonicalKmers::new(&rec.rec.seq, other_d.k).map(|(_, key)| key)),
                                 },
                                 _ => false,
@@ -1682,7 +1692,7 @@ fn scan(
                         } else {
                             let changed = match (on_gpu.as_ref().and_then(|v| v[i]), &rec.packed) {
                                 (Some(changed), _) => changed,
-                                (None, Some(packed)) => delta.any_key(PackedKmers::new(packed, rec.len, bait.k)),
+                                (None, Some(packed)) => delta.any_key_packed(packed, rec.len),
                                 (None, None) => delta.any_key(CanonicalKmers::new(&rec.rec.seq, bait.k).map(|(_, key)| key)),
                             };
                             if !changed && !judged {
