@@ -1498,7 +1498,8 @@ fn run(mut args: RunArgs) -> Result<()> {
     }
     let report = report?;
     let status = result["status"].as_str().unwrap_or("failed");
-    let freed = pipeline::finish_intermediates(&out, status, keep_intermediates)?;
+    // never fails the run: its results are written (warnings go to stderr and summary.json)
+    let freed = pipeline::finish_intermediates(&out, status, keep_intermediates);
     if freed > 0 {
         eprintln!(
             "[ovasm] run: removed {:.2} GB of recruitment intermediates, listed in summary.json (--keep-intermediates keeps them)",

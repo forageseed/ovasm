@@ -3986,11 +3986,15 @@ const SHALLOW_GATE_FOLD: f64 = 1.5;
 ///
 /// A 9.2 Gb Galium aparine run kept 117 MB of these besides 183 MB of recruited reads, Carpobrotus
 /// edulis (12.7 Gb of HiFi) 42 GB besides 2.1 GB, and the data disks filled with them.
-pub(crate) fn remove_intermediates(out: &Path) -> Result<(Vec<PathBuf>, u64)> {
+///
+/// What cannot be read or removed (a `recruit.json` that does not parse, a permission) is the
+/// third value, one message each, and the rest is still removed: the run's results are written
+/// by then, and the cleanup never fails it.
+pub(crate) fn remove_intermediates(out: &Path) -> (Vec<PathBuf>, u64, Vec<String>) {
     remove_intermediates_of(out, std::process::id())
 }
 
-fn remove_intermediates_of(out: &Path, pid: u32) -> Result<(Vec<PathBuf>, u64)> {
+fn remove_intermediates_of(out: &Path, pid: u32) -> (Vec<PathBuf>, u64, Vec<String>) {
     fn size(path: &Path) -> u64 {
         match fs::symlink_metadata(path) {
             Ok(m) if m.is_dir() => fs::read_dir(path)
@@ -4013,11 +4017,16 @@ fn remove_intermediates_of(out: &Path, pid: u32) -> Result<(Vec<PathBuf>, u64)> 
             Some(s) => parent == dir.join(s),
         }
     }
-    fn recruit_dir(dir: &Path, removed: &mut Vec<PathBuf>, freed: &mut u64) -> Result<()> {
+    fn recruit_dir(dir: &Path, removed: &mut Vec<PathBuf>, freed: &mut u64, errors: &mut Vec<String>) {
         let mut files: Vec<PathBuf> = Vec::new();
         if let Ok(text) = fs::read_to_string(dir.join("recruit.json")) {
-            let report: Value = serde_json::from_str(&text)
-                .with_context(|| format!("cannot read {}", dir.join("recruit.json").display()))?;
+            let report: Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    errors.push(format!("cannot read {}: {e}", dir.join("recruit.json").display()));
+                    Value::Null
+                }
+            };
             let named = |v: &Value| v.as_str().map(PathBuf::from);
             if let Some(p) = named(&report["numt_output"]).filter(|p| inside(dir, p, None)) {
                 files.push(p);
@@ -4032,8 +4041,8 @@ fn remove_intermediates_of(out: &Path, pid: u32) -> Result<(Vec<PathBuf>, u64)> 
                 }
             }
             for t in report["targets"].as_array().into_iter().flatten() {
-                if let Some(name) = t["name"].as_str() {
-                    files.push(crate::recruit::pass_path_of(dir, name));
+                if let Some(p) = t["name"].as_str().map(|name| crate::recruit::pass_path_of(dir, name)).filter(|p| inside(dir, p, None)) {
+                    files.push(p);
                 }
             }
         }
@@ -4042,27 +4051,42 @@ fn remove_intermediates_of(out: &Path, pid: u32) -> Result<(Vec<PathBuf>, u64)> 
         for p in files {
             if let Ok(m) = fs::symlink_metadata(&p) {
                 if !m.is_dir() {
-                    fs::remove_file(&p)?;
-                    *freed += m.len();
-                    removed.push(p);
+                    match fs::remove_file(&p) {
+                        Ok(()) => {
+                            *freed += m.len();
+                            removed.push(p);
+                        }
+                        Err(e) => errors.push(format!("cannot remove {}: {e}", p.display())),
+                    }
                 }
             }
         }
         let cache = dir.join("input-cache");
         if fs::symlink_metadata(&cache).is_ok_and(|m| m.is_dir()) {
-            *freed += size(&cache);
-            fs::remove_dir_all(&cache)?;
-            removed.push(cache);
+            let bytes = size(&cache);
+            match fs::remove_dir_all(&cache) {
+                Ok(()) => {
+                    *freed += bytes;
+                    removed.push(cache);
+                }
+                Err(e) => errors.push(format!("cannot remove {}: {e}", cache.display())),
+            }
         }
-        Ok(())
     }
-    fn run_tree(top: &Path, removed: &mut Vec<PathBuf>, freed: &mut u64) -> Result<()> {
+    fn run_tree(top: &Path, removed: &mut Vec<PathBuf>, freed: &mut u64, errors: &mut Vec<String>) {
         let recruit = top.join("recruit");
         if !fs::symlink_metadata(&recruit).is_ok_and(|m| m.is_dir()) {
-            return Ok(());
+            return;
         }
-        recruit_dir(&recruit, removed, freed)?;
-        let mut rounds: Vec<PathBuf> = fs::read_dir(&recruit)?
+        recruit_dir(&recruit, removed, freed, errors);
+        let entries = match fs::read_dir(&recruit) {
+            Ok(entries) => entries,
+            Err(e) => {
+                errors.push(format!("cannot list {}: {e}", recruit.display()));
+                return;
+            }
+        };
+        let mut rounds: Vec<PathBuf> = entries
             .flatten()
             .filter(|e| {
                 let name = e.file_name();
@@ -4074,17 +4098,23 @@ fn remove_intermediates_of(out: &Path, pid: u32) -> Result<(Vec<PathBuf>, u64)> 
             .collect();
         rounds.sort();
         for r in rounds {
-            recruit_dir(&r, removed, freed)?;
+            recruit_dir(&r, removed, freed, errors);
         }
-        Ok(())
     }
-    let (mut removed, mut freed) = (Vec::new(), 0u64);
+    let (mut removed, mut freed, mut errors) = (Vec::new(), 0u64, Vec::new());
     if !out.is_dir() {
-        return Ok((removed, freed));
+        return (removed, freed, errors);
     }
-    run_tree(out, &mut removed, &mut freed)?;
+    run_tree(out, &mut removed, &mut freed, &mut errors);
     let own = format!("{RUN_DIR_PREFIX}{pid}");
-    let mut staged: Vec<PathBuf> = fs::read_dir(out)?
+    let entries = match fs::read_dir(out) {
+        Ok(entries) => entries,
+        Err(e) => {
+            errors.push(format!("cannot list {}: {e}", out.display()));
+            return (removed, freed, errors);
+        }
+    };
+    let mut staged: Vec<PathBuf> = entries
         .flatten()
         .filter(|e| {
             let name = e.file_name();
@@ -4098,45 +4128,63 @@ fn remove_intermediates_of(out: &Path, pid: u32) -> Result<(Vec<PathBuf>, u64)> 
     staged.sort();
     for dir in staged {
         // an attempt's folder: its own recruitment, and an organelle's folder in it
-        run_tree(&dir, &mut removed, &mut freed)?;
-        for e in fs::read_dir(&dir)?.flatten() {
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                run_tree(&e.path(), &mut removed, &mut freed)?;
+        run_tree(&dir, &mut removed, &mut freed, &mut errors);
+        match fs::read_dir(&dir) {
+            Ok(entries) => {
+                for e in entries.flatten() {
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        run_tree(&e.path(), &mut removed, &mut freed, &mut errors);
+                    }
+                }
             }
+            Err(e) => errors.push(format!("cannot list {}: {e}", dir.display())),
         }
     }
-    Ok((removed, freed))
+    (removed, freed, errors)
 }
 
 /// After a run: when its `result.json` status is `complete` or `partial` and intermediates are not
 /// kept, remove them (`remove_intermediates`) and list them in `summary.json` as
 /// `intermediates_removed` (the report still names the paths they had). A `failed` or
 /// `no_molecule` run keeps everything for debugging. Returns the bytes removed.
-pub(crate) fn finish_intermediates(out: &Path, status: &str, keep: bool) -> Result<u64> {
+///
+/// The run's results are written by then: what goes wrong here (a report that does not parse, a
+/// file that cannot be removed or rewritten) is a warning on stderr and, where summary.json can
+/// take it, an `errors` list beside the removed paths; the run still ends as it did.
+pub(crate) fn finish_intermediates(out: &Path, status: &str, keep: bool) -> u64 {
     if keep || !matches!(status, "complete" | "partial") {
-        return Ok(0);
+        return 0;
     }
-    let (removed, freed) = remove_intermediates(out)?;
-    if removed.is_empty() {
-        return Ok(0);
+    let (removed, freed, mut errors) = remove_intermediates(out);
+    if removed.is_empty() && errors.is_empty() {
+        return 0;
     }
     let summary = out.join("summary.json");
     if let Ok(text) = fs::read_to_string(&summary) {
-        let mut report: Value = serde_json::from_str(&text)
-            .with_context(|| format!("cannot read {}", summary.display()))?;
-        if let Some(map) = report.as_object_mut() {
-            map.insert(
-                "intermediates_removed".into(),
-                json!({
-                    "paths": removed.iter().map(|p| path_str(p)).collect::<Vec<_>>(),
-                    "bytes": freed,
-                    "kept_with": "--keep-intermediates",
-                }),
-            );
-            write_json(&summary, &report)?;
+        match serde_json::from_str::<Value>(&text) {
+            Ok(mut report) => {
+                if let Some(map) = report.as_object_mut() {
+                    let mut entry = json!({
+                        "paths": removed.iter().map(|p| path_str(p)).collect::<Vec<_>>(),
+                        "bytes": freed,
+                        "kept_with": "--keep-intermediates",
+                    });
+                    if !errors.is_empty() {
+                        entry["errors"] = json!(errors);
+                    }
+                    map.insert("intermediates_removed".into(), entry);
+                    if let Err(e) = write_json(&summary, &report) {
+                        errors.push(format!("{e:#}"));
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("cannot read {}: {e}", summary.display())),
         }
     }
-    Ok(freed)
+    for e in &errors {
+        eprintln!("[ovasm] warning: removing the recruitment intermediates: {e}");
+    }
+    freed
 }
 
 /// Where a staged run (`staged_run`) makes its attempts: `<out>/.ovasm_run_<pid>[-n]/`, a folder
@@ -6186,7 +6234,8 @@ mod tests {
         let stray = out.join("recruit/round3");
         write(&stray.join("x"), 1);
         write_json(&stray.join("recruit.json"), &json!({"numt_output": base.join("elsewhere.fastq")})).unwrap();
-        let (removed, freed) = remove_intermediates_of(&out, pid).unwrap();
+        let (removed, freed, errors) = remove_intermediates_of(&out, pid);
+        assert!(errors.is_empty(), "{errors:?}");
         let ours = |dir: &Path| {
             vec![
                 dir.join("numt_candidates.fastq"),
@@ -6221,17 +6270,64 @@ mod tests {
         }
         assert!(base.join("elsewhere.fastq").exists(), "a path outside the folder is not removed");
         // nothing left of ours a second time; a missing folder is no error
-        assert_eq!(remove_intermediates_of(&out, pid).unwrap().1, 0);
-        assert_eq!(remove_intermediates_of(&base.join("absent"), pid).unwrap().1, 0);
+        assert_eq!(remove_intermediates_of(&out, pid).1, 0);
+        assert_eq!(remove_intermediates_of(&base.join("absent"), pid).1, 0);
         // a link is removed, not what it points at
         #[cfg(unix)]
         {
             let target = base.join("target.fastq");
             fs::write(&target, b"@x").unwrap();
             std::os::unix::fs::symlink(&target, out.join("recruit/numt_candidates.fastq")).unwrap();
-            remove_intermediates_of(&out, pid).unwrap();
+            remove_intermediates_of(&out, pid);
             assert!(target.exists() && fs::symlink_metadata(out.join("recruit/numt_candidates.fastq")).is_err());
         }
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn only_this_pids_staging_folders_are_cleaned_and_a_bad_report_is_a_warning() {
+        let base = std::env::temp_dir().join(format!("ovasm-intermediates-pid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let out = base.join("run");
+        let numt = |name: &str| out.join(name).join("recruit/numt_candidates.fastq");
+        for name in [".ovasm_run_12", ".ovasm_run_12-3", ".ovasm_run_123", ".ovasm_run_12x", ".ovasm_run_12-", ".ovasm_run_12-3x"] {
+            let p = numt(name);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"@r\n").unwrap();
+            write_json(&p.parent().unwrap().join("recruit.json"), &json!({"numt_output": p, "targets": [{"name": "../escape"}]})).unwrap();
+        }
+        // a target name that would lead out of the folder is not followed
+        fs::write(out.join(".ovasm_run_12/escape.fastq"), b"x").unwrap();
+        fs::write(out.join(".ovasm_run_12/recruit/..escape.fastq"), b"x").unwrap();
+        let (removed, _, errors) = remove_intermediates_of(&out, 12);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut got = removed;
+        got.sort();
+        assert_eq!(got, vec![numt(".ovasm_run_12"), numt(".ovasm_run_12-3")]);
+        for name in [".ovasm_run_123", ".ovasm_run_12x", ".ovasm_run_12-", ".ovasm_run_12-3x"] {
+            assert!(numt(name).exists(), "{name} untouched");
+        }
+        assert!(out.join(".ovasm_run_12/escape.fastq").exists());
+        // a recruit.json that does not parse: a warning, the rest still removed, the run unharmed
+        let bad = out.join("recruit");
+        fs::create_dir_all(bad.join("input-cache")).unwrap();
+        fs::write(bad.join("input-cache/sequence.bin"), b"0123").unwrap();
+        fs::write(bad.join("recruit.json"), b"{ not json").unwrap();
+        fs::write(bad.join("numt_candidates.fastq"), b"@r\n").unwrap();
+        write_json(&out.join("summary.json"), &json!({"backend": "ovasm"})).unwrap();
+        let (removed, freed, errors) = remove_intermediates_of(&out, 99);
+        assert_eq!(removed, vec![bad.join("input-cache")]);
+        assert_eq!(freed, 4);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(bad.join("numt_candidates.fastq").exists(), "unnamed by a report, kept");
+        fs::create_dir_all(bad.join("input-cache")).unwrap();
+        let _ = finish_intermediates(&out, "complete", false);
+        let summary: Value = serde_json::from_str(&fs::read_to_string(out.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(summary["intermediates_removed"]["errors"].as_array().unwrap().len(), 1);
+        // a summary.json that does not parse is left as it is
+        fs::write(out.join("summary.json"), b"[broken").unwrap();
+        let _ = finish_intermediates(&out, "complete", false);
+        assert_eq!(fs::read(out.join("summary.json")).unwrap(), b"[broken");
         fs::remove_dir_all(&base).ok();
     }
 
@@ -6249,9 +6345,9 @@ mod tests {
         };
         for status in ["failed", "no_molecule", "", "complete", "partial"] {
             make();
-            assert_eq!(finish_intermediates(&out, status, true).unwrap(), 0, "--keep-intermediates keeps them ({status})");
+            assert_eq!(finish_intermediates(&out, status, true), 0, "--keep-intermediates keeps them ({status})");
             assert!(numt.exists());
-            let freed = finish_intermediates(&out, status, false).unwrap();
+            let freed = finish_intermediates(&out, status, false);
             let summary: Value = serde_json::from_str(&fs::read_to_string(out.join("summary.json")).unwrap()).unwrap();
             if matches!(status, "complete" | "partial") {
                 assert!(freed > 0 && !numt.exists(), "{status}: removed");
