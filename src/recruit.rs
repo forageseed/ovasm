@@ -2739,6 +2739,27 @@ fn leftover_bootstrap_deep(g: &DepthGate, own: f64) -> f64 {
     }
 }
 
+/// Reads expected past a bait edge (a read joins when the bait covers `min_cover` of it, so it
+/// reaches `1 - min_cover` of its length past the edge: `core * (1 - min_cover)` reads, Poisson)
+/// under which three of them are not there at 95% of the edges (P(N >= 3) = 0.95 at 6.3).
+const EDGE_READS_FOR_THREE: f64 = 6.3;
+
+/// Reads a new k-mer needs to join a target's bait in extension: `extend_min_count`, but 2 under
+/// the HiFi automatic policy (`auto_shallow_edge_support`) for a target whose measured core depth
+/// gives fewer than `EDGE_READS_FOR_THREE` reads past an edge (under ~32x at min_cover 0.8). Two
+/// distinct reads still (`solid_kmers_with` counts a k-mer once a read), so a read's own error
+/// never joins. At three, extension stops wherever two reads reach past the edge: ld1 depth
+/// ladder, Carex laevigata at nuclear 2x (mitochondrion 23x), 3,438 reads and recall 0.61 of the
+/// 2.77 Mb at 3, 5,658 reads and 0.98 at 2; Potentilla anserina at nuclear 1x (8x), 0.70 to 0.85.
+fn edge_min_count(cfg: &RecruitConfig, core: Option<f64>) -> u32 {
+    match core {
+        Some(c) if cfg.auto_shallow_edge_support && c * (1.0 - cfg.params.min_cover) < EDGE_READS_FOR_THREE => {
+            cfg.extend_min_count.min(2)
+        }
+        _ => cfg.extend_min_count,
+    }
+}
+
 /// See `extension_deep`: three quarters of a target's core depth leaves nearly all k-mers of its
 /// reads above the deep threshold (at 72x, 97% of Poisson counts are at least 54).
 const EXTEND_NEAR_CORE: f64 = 0.75;
@@ -4627,7 +4648,7 @@ pub(crate) fn run_with_options_and_gate(
                     || (extend_gate.is_some() && shallow_leftover_depth[t].is_some());
                 if run_guard || pt_guard.is_some() {
                     let reads: Vec<&[u8]> = picked.iter().map(Vec::as_slice).collect();
-                    let mut new = bait.new_from_reads(t, reads.iter().copied(), cfg.extend_min_count);
+                    let mut new = bait.new_from_reads(t, reads.iter().copied(), edge_min_count(&cfg, core_depth[t]));
                     if let (Some(g), Some(d)) = (extend_gate, shallow_leftover_depth[t]) {
                         new.extend(shallow_edge_kmers(&bait, t, &reads, g, d,
                             cfg.params.min_cover, cfg.extend_min_count));
@@ -4676,7 +4697,7 @@ pub(crate) fn run_with_options_and_gate(
                     added[t] += bait.extend_from_reads(
                         t,
                         picked.iter().map(Vec::as_slice),
-                        cfg.extend_min_count,
+                        edge_min_count(&cfg, core_depth[t]),
                     );
                 }
                 // The mates the k-mer gate took in this pass's scan (`MateReach`), step by step
@@ -4738,7 +4759,7 @@ pub(crate) fn run_with_options_and_gate(
                         if ready.is_empty() {
                             break;
                         }
-                        let mut new = bait.new_from_reads(t, ready.iter().copied(), cfg.extend_min_count);
+                        let mut new = bait.new_from_reads(t, ready.iter().copied(), edge_min_count(&cfg, core_depth[t]));
                         keep_at_target_depth(kmer_table.as_ref(), kmer_target_depth[t], kmer_floor[t], &mut new);
                         if let Some((table, d, p)) = &ends_band {
                             let (kept, n, pieces) = crate::frontier::keep_closing_pieces(table, &mut known, &new, *d, p);
@@ -4891,7 +4912,7 @@ pub(crate) fn run_with_options_and_gate(
                         || (kmer_target_depth[t].is_some() && kmer_table.is_some())
                         || shallow_leftover_depth[t].is_some();
                     let more = if run_frontier_guard || pt_guard.is_some() {
-                        let mut new = bait.new_from_reads(t, picked.iter().copied(), cfg.extend_min_count);
+                        let mut new = bait.new_from_reads(t, picked.iter().copied(), edge_min_count(&cfg, core_depth[t]));
                         if let Some(d) = shallow_leftover_depth[t] {
                             new.extend(shallow_edge_kmers(&bait, t, &picked, g, d,
                                 cfg.params.min_cover, cfg.extend_min_count));
@@ -4921,7 +4942,7 @@ pub(crate) fn run_with_options_and_gate(
                         }
                         bait.add_kmers(t, &new)
                     } else {
-                        bait.extend_from_reads(t, picked.iter().copied(), cfg.extend_min_count)
+                        bait.extend_from_reads(t, picked.iter().copied(), edge_min_count(&cfg, core_depth[t]))
                     };
                     if !frontier_withheld[t] {
                         frontier_withheld[t] = picked.iter().any(|seq| has_unbaited_kmer(&bait, t, seq));
@@ -7020,6 +7041,23 @@ mod tests {
         cfg.bootstrap = true;
         cfg.nuclear_depth = Some(5);
         assert_eq!(cfg.extend_min_count, 3, "exercise the default support threshold");
+        {
+            // a shallow target's edges take k-mers two reads hold, under the automatic policy only
+            let mut c = test_config(&fa, dir.join("edge"), 40, true);
+            c.params.min_cover = 0.8;
+            c.extend_min_count = 3;
+            c.auto_shallow_edge_support = true;
+            assert_eq!(edge_min_count(&c, Some(23.0)), 2);
+            assert_eq!(edge_min_count(&c, Some(8.0)), 2);
+            assert_eq!(edge_min_count(&c, Some(32.0)), 3);
+            assert_eq!(edge_min_count(&c, Some(300.0)), 3);
+            assert_eq!(edge_min_count(&c, None), 3, "unmeasured: as given");
+            c.extend_min_count = 1;
+            assert_eq!(edge_min_count(&c, Some(8.0)), 1, "never above the floor given");
+            c.auto_shallow_edge_support = false;
+            c.extend_min_count = 3;
+            assert_eq!(edge_min_count(&c, Some(8.0)), 3);
+        }
         cfg.extend_depth = 200.0;
         cfg.saturation = 0.05;
         let mut hard = test_config(&fa, dir.join("hard10"), 40, true);
