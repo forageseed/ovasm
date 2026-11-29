@@ -1311,13 +1311,17 @@ const PARTIAL_MIN_RECRUITED_BASES: u64 = 30_000;
 fn below_minimum(organelle: &str, reads: u64, bases: u64, source: &str, min: u64) -> Result<Option<Value>> {
     match require_enough(organelle, reads, bases, source, min) {
         Ok(()) => Ok(None),
-        Err(e) if bases >= PARTIAL_MIN_RECRUITED_BASES.min(min) => {
+        // the refusal is for runs under both floors; this one is assembled, and says so
+        Err(_) if bases >= PARTIAL_MIN_RECRUITED_BASES.min(min) => {
             log(&format!(
                 "{organelle}: {reads} reads ({bases} bp) recruited, under the {min} bp a genome \
                  needs: assembling them anyway, as a partial result"
             ));
             Ok(Some(json!({"recruited_bases": bases, "recruited_reads": reads, "min_bases": min,
-                "note": format!("{e:#}")})))
+                "note": format!("assembled from {reads} reads ({bases} bp) for the {organelle} from \
+                    {source}, fewer than the {min} bp a whole genome needs: the result is partial \
+                    (its contigs show where recruitment stopped); closer seeds (--seeds), seed-free \
+                    discovery (--recruit discover) or deeper reads may recruit the rest")})))
         }
         Err(e) => Err(e),
     }
@@ -7078,7 +7082,9 @@ mod tests {
         assert!(below_minimum("plastid", 900, min, "seed.fa", min).unwrap().is_none());
         let note = below_minimum("mitochondrion", 11, 77_606, "seed.fa", min).unwrap().unwrap();
         assert_eq!((note["recruited_bases"].as_u64(), note["min_bases"].as_u64()), (Some(77_606), Some(min)));
-        assert!(note["note"].as_str().unwrap().contains("too little to assemble anything"));
+        let text = note["note"].as_str().unwrap();
+        assert!(text.contains("assembled from 11 reads (77606 bp)") && text.contains("partial"), "{text}");
+        assert!(!text.contains("too little to assemble anything"), "{text}");
         assert!(below_minimum("mitochondrion", 4, 4000, "seed.fa", min).is_err());
         assert!(below_minimum("mitochondrion", 4, 29_999, "seed.fa", 30_000).is_err());
     }
