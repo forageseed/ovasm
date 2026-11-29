@@ -585,6 +585,10 @@ pub struct GateReport {
     pub peak_window_bases: u64,
     /// The mode of the read-context k-mer histogram, the nuclear peak up to 0.2.1.
     pub kmer_peak_depth: u32,
+    /// At the censoring floor: the count-2 and count-3 k-mers and the depth they gave
+    /// (`censored_nuclear_depth`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub censored_depth: Option<CensoredDepth>,
     /// Candidate single-copy peak in a resolved two-population spectrum.
     /// The read-median peak still sets the global depth gate.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -681,15 +685,20 @@ fn nuclear_read_depth(
     (None, histogram)
 }
 
-/// Distinct sketch k-mers at count 2 a censored library must hold for `censored_nuclear_depth`
+/// Context-supported k-mers at count 2 a censored library must hold for `censored_nuclear_depth`
 /// (times the sampling scale of 64: 0.64 Mb of twice-seen sequence).
 const MIN_CENSORED_PAIRS: u64 = 10_000;
 
 /// The nuclear depth of a library whose read-depth estimate stands at the censoring floor
-/// (`MIN_JUDGED_DEPTH`, source "low-depth read boundary"), from the sketch's own counts: a
-/// sequence read at Poisson depth L leaves L^2/2 e^-L of its k-mers at count 2 and L^3/6 e^-L at
-/// count 3, so L = 3 n3 / n2 whatever the genome's size. Sequencing errors stand at count 1 and do
-/// not enter; repeats and organelles add more to count 3 than to count 2 and can only raise it.
+/// (`MIN_JUDGED_DEPTH`, source "low-depth read boundary"), from the context-supported k-mer
+/// histogram of the nuclear pass (`context_supported_keys`): a sequence read at Poisson depth L
+/// leaves L^2/2 e^-L of its k-mers at count 2 and L^3/6 e^-L at count 3, so L = 3 n3 / n2 whatever
+/// the genome's size. Supported counts, not the raw sketch's: a k-mer counts only where its count
+/// lies in the middle half of a carrier read's depths, so a sequencing error that recurs twice
+/// in the reads of a deep organelle (count 2 among reads at 100x or more) is left out; in the raw
+/// counts such errors add to n2 and lower L, the direction that loosens the gate. Errors seen once
+/// do not enter either way; repeats and organelles add more to count 3 than to count 2 and can
+/// only raise it.
 /// Rounded, at least 1, and returned only below the floor: the read estimate is kept wherever
 /// the nucleus is at 3x or deeper, so nothing changes for a library whose nuclear peak is seen.
 ///
@@ -697,19 +706,29 @@ const MIN_CENSORED_PAIRS: u64 = 10_000;
 /// (`features_of`), so the reads of a 1x nucleus stand at 2-3 and the estimate at the floor, the
 /// organelle threshold at 9x. ld1 depth ladder, nuclear tier 1x (2026-11-26): Potentilla
 /// anserina, mitochondrion at 8x, 11 of its ~175 reads passed the gate and the run failed;
-/// Carex laevigata, mitochondrion at 12x, 0.33 of 2.77 Mb. Their count-2 and count-3 k-mers give
-/// 1.01 and 1.06.
-fn censored_nuclear_depth(sketch: &Sketch) -> Option<u32> {
-    let (n2, n3) = sketch
-        .shards
-        .par_iter()
-        .map(|shard| {
-            shard.counts.values().fold((0u64, 0u64), |(a, b), &c| {
-                (a + u64::from(c == 2), b + u64::from(c == 3))
-            })
-        })
-        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-    poisson_depth_from_pairs(n2, n3)
+/// Carex laevigata, mitochondrion at 12x, 0.33 of 2.77 Mb. Their supported count-2 and count-3
+/// k-mers (741,462 and 248,884; 551,751 and 194,202) give 1.01 and 1.06.
+fn censored_nuclear_depth(supported: &FxHashMap<u32, u64>) -> CensoredDepth {
+    let at = |c| supported.get(&c).copied().unwrap_or(0);
+    let (n2, n3) = (at(2), at(3));
+    CensoredDepth {
+        n2,
+        n3,
+        ratio_depth: (n2 > 0).then(|| 3.0 * n3 as f64 / n2 as f64),
+        depth: poisson_depth_from_pairs(n2, n3),
+    }
+}
+
+/// The counts `censored_nuclear_depth` judged a censored library by, for `recruit.json`.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct CensoredDepth {
+    /// Context-supported distinct sketch k-mers at count 2 and 3.
+    pub n2: u64,
+    pub n3: u64,
+    /// 3 n3 / n2, the Poisson depth they stand for.
+    pub ratio_depth: Option<f64>,
+    /// The nuclear depth taken (rounded, under the floor), or None: the read estimate stays.
+    pub depth: Option<u32>,
 }
 
 fn poisson_depth_from_pairs(n2: u64, n3: u64) -> Option<u32> {
@@ -1063,10 +1082,8 @@ impl DepthGate {
         };
         // At the censoring floor the read medians say only "3x or less": take the depth from
         // the count-2 and count-3 k-mers instead (`censored_nuclear_depth`).
-        let (nuclear, nuclear_source) = match (nuclear_source == "low-depth read boundary")
-            .then(|| censored_nuclear_depth(&sketch))
-            .flatten()
-        {
+        let censored = (nuclear_source == "low-depth read boundary").then(|| censored_nuclear_depth(&kmers));
+        let (nuclear, nuclear_source) = match censored.and_then(|c| c.depth) {
             Some(depth) => (depth, "low-depth k-mer ratio"),
             None => (nuclear, nuclear_source),
         };
@@ -1110,6 +1127,7 @@ impl DepthGate {
             judged_reads:read_depth_histogram.iter().map(|h| h.1).sum(),
             peak_window_bases: window_bases,
             kmer_peak_depth: kmer_peak,
+            censored_depth: censored,
             single_copy_peak_depth,
             read_depth_histogram,
             integer_read_depth_histogram,
@@ -1871,11 +1889,15 @@ mod tests {
         assert_eq!(gate.report.nuclear_peak_depth, 1);
         assert!(gate.report.nuclear_depth_warning.is_some_and(|w| w.contains("ratio of k-mers")));
         assert_eq!(gate.report.judged_peak_depth, MIN_JUDGED_DEPTH, "the read estimate, kept for the report");
+        let c = gate.report.censored_depth.expect("the counts are reported");
+        assert_eq!(c.depth, Some(1));
+        assert!(c.n2 >= MIN_CENSORED_PAIRS && c.ratio_depth.is_some_and(|r| r < 1.5), "{c:?}");
         let gate = DepthGate::long_reads_with(|| read_batches(&[resolved.clone()]), "inputs", 150_000).unwrap();
         assert_eq!(gate.report.nuclear_source, "reads");
         assert!((6..=8).contains(&gate.nuclear_peak_depth), "{}", gate.nuclear_peak_depth);
         assert_eq!(gate.organelle_min_depth, 3.0 * f64::from(gate.nuclear_peak_depth));
         assert!(gate.report.nuclear_depth_warning.is_none());
+        assert!(gate.report.censored_depth.is_none(), "not judged away from the floor");
         std::fs::remove_dir_all(&dir).ok();
     }
 
