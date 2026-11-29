@@ -132,7 +132,8 @@ pub struct Replay {
     disk_written: u64,
     total_reads: usize,
     batch_file_offsets: Vec<(u64, usize, usize)>,
-    read_lengths: Vec<u32>,
+    /// Each cached read's length, shared with the threads of the selected readers.
+    read_lengths: Arc<Vec<u32>>,
 
     pub ready: bool,
     pub prebuilt: bool,
@@ -348,6 +349,16 @@ fn decode_quals_selected(
     Ok(decoded.into_iter().flatten().collect())
 }
 
+/// The bases of `count` reads from `first` on that a selected reader skips. Every cache it reads
+/// batches of, in memory or by their offsets on disk, has all its reads' lengths (`write`); a
+/// cache without them is read record by record (`batches_lazy_selected`'s fallback).
+fn skipped_bases(read_lengths: &[u32], first: usize, count: usize) -> Result<u64> {
+    let lengths = read_lengths
+        .get(first..first + count)
+        .context("the recruitment cache lacks the lengths of the reads it skips")?;
+    Ok(lengths.iter().map(|&l| u64::from(l)).sum())
+}
+
 #[inline]
 fn bit_is_set(bits: &[u8], idx: usize) -> bool {
     bits.get(idx >> 3)
@@ -474,7 +485,7 @@ impl Replay {
             disk_written: 0,
             total_reads: 0,
             batch_file_offsets: Vec::new(),
-            read_lengths: Vec::new(),
+            read_lengths: Arc::new(Vec::new()),
             ready: false,
             prebuilt: false,
             calls: Vec::new(),
@@ -546,11 +557,15 @@ impl Replay {
         }
     }
 
-    pub fn set_defer_remove(&mut self, defer: bool) {
-        self.defer_remove = defer;
+    /// Keep the cache after `remove` for a later reader (`open_ready`): an in-memory cache is
+    /// written to `sequence.bin` first. A write that fails (a full disk) leaves the cache in
+    /// memory as it was, removes the partial file and is the error.
+    pub fn set_defer_remove(&mut self, defer: bool) -> Result<()> {
         if defer && self.mem_batches.is_some() {
-            let _ = self.flush_mem_batches_to_disk(self.ready);
+            self.flush_mem_batches_to_disk(self.ready)?;
         }
+        self.defer_remove = defer;
+        Ok(())
     }
 
     pub fn remove_dir(dir: &Path) -> Result<()> {
@@ -662,33 +677,40 @@ impl Replay {
         Ok(())
     }
 
+    /// Write the in-memory batches to `sequence.bin` and read them from there from now on. The
+    /// batches stay in memory, and nothing else changes, unless the whole file was written.
     fn flush_mem_batches_to_disk(&mut self, write_terminal: bool) -> Result<()> {
-        let Some(batches) = self.mem_batches.take() else {
+        let Some(batches) = self.mem_batches.clone() else {
             return Ok(());
         };
         let seq_path = self.dir.join("sequence.bin");
-        if seq_path.exists() {
-            self.mem_seq_bytes = 0;
-            return Ok(());
+        ensure!(
+            !seq_path.exists(),
+            "{} exists beside an in-memory recruitment cache",
+            seq_path.display()
+        );
+        let (mut offsets, mut written) = (Vec::with_capacity(batches.len()), 0u64);
+        let wrote = (|| -> Result<()> {
+            let mut w = Self::open_sequence_writer(&self.dir)?;
+            let mut first_read = 0usize;
+            for (count, flat) in batches.iter() {
+                Self::write_batch_to_disk_writer(&mut w, &mut offsets, &mut written, first_read, *count, flat)?;
+                first_read += *count;
+            }
+            if write_terminal {
+                number(&mut w, 0)?;
+                written += 8;
+            }
+            w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = wrote {
+            let _ = std::fs::remove_file(&seq_path);
+            return Err(e.context(format!("cannot write the recruitment cache to {}", seq_path.display())));
         }
-        let mut w = Self::open_sequence_writer(&self.dir)?;
-        let mut first_read = 0usize;
-        for (count, flat) in batches.iter() {
-            Self::write_batch_to_disk_writer(
-                &mut w,
-                &mut self.batch_file_offsets,
-                &mut self.disk_written,
-                first_read,
-                *count,
-                flat,
-            )?;
-            first_read += *count;
-        }
-        if write_terminal {
-            number(&mut w, 0)?;
-            self.disk_written += 8;
-        }
-        w.flush()?;
+        self.batch_file_offsets.extend(offsets);
+        self.disk_written += written;
+        self.mem_batches = None;
         self.mem_seq_bytes = 0;
         Ok(())
     }
@@ -837,7 +859,7 @@ impl Replay {
         let first_read = self.total_reads;
         self.sequence_bytes += batch_bytes as u64;
         self.total_reads += count;
-        self.read_lengths.extend(batch.lengths);
+        Arc::make_mut(&mut self.read_lengths).extend(batch.lengths);
         if self.building_batches.is_some()
             && self.mem_seq_bytes + batch_bytes <= self.max_ram_seq_bytes
         {
@@ -1025,20 +1047,13 @@ impl Replay {
                     base_offsets.push(acc);
                     acc += count;
                 }
-                let read_lengths = self.read_lengths.clone();
+                let read_lengths = Arc::clone(&self.read_lengths);
                 let (tx, rx) = crossbeam_channel::bounded::<SelectedBatch>(8);
                 let thread = std::thread::spawn(move || -> Result<()> {
                     let mut pending_skip_reads = 0u64;
                     let mut pending_skip_bases = 0u64;
-                    let sum_skipped = |base_id: usize, count: usize| -> u64 {
-                        if base_id + count <= read_lengths.len() {
-                            read_lengths[base_id..base_id + count]
-                                .iter()
-                                .map(|&l| u64::from(l))
-                                .sum()
-                        } else {
-                            0
-                        }
+                    let sum_skipped = |base_id: usize, count: usize| -> Result<u64> {
+                        skipped_bases(&read_lengths, base_id, count)
                     };
                     for chunk_start in (0..mem_batches.len()).step_by(8) {
                         let chunk_end = (chunk_start + 8).min(mem_batches.len());
@@ -1075,7 +1090,7 @@ impl Replay {
                             match maybe_sb {
                                 None => {
                                     pending_skip_reads += count as u64;
-                                    pending_skip_bases += sum_skipped(base_id, count);
+                                    pending_skip_bases += sum_skipped(base_id, count)?;
                                 }
                                 Some(mut sb) => {
                                     sb.skipped_reads += pending_skip_reads;
@@ -1143,28 +1158,21 @@ impl Replay {
         let mem_batches = self.mem_batches.clone();
         let path = self.dir.join("sequence.bin");
         let offsets = self.batch_file_offsets.clone();
-        let read_lengths = self.read_lengths.clone();
+        let read_lengths = Arc::clone(&self.read_lengths);
         let total_reads = self.total_reads;
         let (tx, rx) = crossbeam_channel::bounded::<SelectedBatch>(8);
         let thread = std::thread::spawn(move || -> Result<()> {
             let mut pending_skip_reads = 0u64;
             let mut pending_skip_bases = 0u64;
-            let sum_skipped = |base_id: usize, count: usize| -> u64 {
-                if base_id + count <= read_lengths.len() {
-                    read_lengths[base_id..base_id + count]
-                        .iter()
-                        .map(|&l| u64::from(l))
-                        .sum()
-                } else {
-                    0
-                }
+            let sum_skipped = |base_id: usize, count: usize| -> Result<u64> {
+                skipped_bases(&read_lengths, base_id, count)
             };
             if let Some(batches) = mem_batches {
                 let mut base_id = 0usize;
                 for &(count, ref flat) in batches.iter() {
                     if !any_bit_set(&selected, base_id, count) {
                         pending_skip_reads += count as u64;
-                        pending_skip_bases += sum_skipped(base_id, count);
+                        pending_skip_bases += sum_skipped(base_id, count)?;
                         base_id += count;
                         continue;
                     }
@@ -1194,7 +1202,7 @@ impl Replay {
                 for &(file_offset, base_id, count) in &offsets {
                     if !any_bit_set(&selected, base_id, count) {
                         pending_skip_reads += count as u64;
-                        pending_skip_bases += sum_skipped(base_id, count);
+                        pending_skip_bases += sum_skipped(base_id, count)?;
                         need_seek = true;
                         continue;
                     }
@@ -1845,6 +1853,47 @@ mod tests {
             assert!(decode_quals_selected(&blob, batch.len() + 1, None).is_err());
             assert!(decode_quals_selected(&blob[..blob.len() - 1], batch.len(), None).is_err());
         }
+    }
+
+    #[test]
+    fn a_failed_spill_keeps_the_cache_in_memory_and_a_good_one_reads_the_same_from_disk() {
+        let dir = std::env::temp_dir().join(format!("ovasm-spill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fq = dir.join("reads.fq");
+        let mut fastq = String::new();
+        for i in 0..80usize {
+            let seq: String = (0..200 + i).map(|j| b"ACGT"[(i * 5 + j * 7 + j / 3) % 4] as char).collect();
+            fastq.push_str(&format!("@s{i}\n{seq}\n+\n{}\n", "G".repeat(200 + i)));
+        }
+        std::fs::write(&fq, fastq).unwrap();
+        let read = |cache: &Replay| -> Vec<(Vec<u8>, Vec<u8>)> {
+            let (rx, reader) = cache.batches();
+            let all = rx.iter().flatten().map(|e| (e.rec.id, e.rec.seq)).collect();
+            reader.join().unwrap().unwrap();
+            all
+        };
+        let (mut cache, _, _) =
+            Replay::build_with_gate_sketch_within(&dir.join("cache"), std::slice::from_ref(&fq), Some((1 << 30, 2 << 30))).unwrap();
+        assert!(cache.is_in_memory());
+        let want = read(&cache);
+        // a file in the way: the spill fails, and the cache is still whole in memory
+        std::fs::write(cache.dir().join("sequence.bin"), b"not ours").unwrap();
+        assert!(cache.set_defer_remove(true).is_err());
+        assert!(cache.is_in_memory());
+        assert!(!cache.defer_remove);
+        assert_eq!(read(&cache), want);
+        std::fs::remove_file(cache.dir().join("sequence.bin")).unwrap();
+        // the spill writes a cache `open_ready` reads back the same
+        cache.set_defer_remove(true).unwrap();
+        assert!(!cache.is_in_memory() && cache.defer_remove);
+        assert_eq!(read(&cache), want);
+        let reopened = Replay::open_ready(cache.dir().to_path_buf()).unwrap();
+        assert_eq!(read(&reopened), want);
+        // a selection over a cache that lacks the read lengths is an error, not a wrong count
+        assert!(skipped_bases(&[], 0, 3).is_err());
+        assert_eq!(skipped_bases(&[4, 5, 6], 1, 2).unwrap(), 11);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

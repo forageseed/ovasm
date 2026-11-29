@@ -3156,7 +3156,15 @@ fn rescue_autonomous_closed_circles(
         }
         Ok(())
     };
-    if let Some(replay) = retained_replay_dir.and_then(|dir| crate::replay::Replay::open_ready(dir.to_path_buf()).ok()) {
+    // a retained cache was written whole (`Replay::set_defer_remove`): one that cannot be read
+    // is an error, not a reason to read the inputs instead (their reads carry their qualities)
+    let retained = retained_replay_dir
+        .map(|dir| {
+            crate::replay::Replay::open_ready(dir.to_path_buf())
+                .with_context(|| format!("cannot read the retained recruitment cache {}", dir.display()))
+        })
+        .transpose()?;
+    if let Some(replay) = retained {
         let (rx, reader) = replay.batches_lazy();
         for batch in rx {
             let classified: Vec<Option<(u8, Vec<u8>)>> = batch
@@ -5804,15 +5812,16 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
         && cfg.gated_recruit
         && cfg.placeholder_recruit_qualities
     {
-        cfg.shared_replay
-            .as_ref()
-            .and_then(|m| m.lock().ok())
-            .and_then(|mut g| {
-                g.as_mut().map(|r| {
-                    r.set_defer_remove(true);
-                    r.dir().to_path_buf()
-                })
-            })
+        match cfg.shared_replay.as_ref().and_then(|m| m.lock().ok()) {
+            Some(mut g) => match g.as_mut() {
+                Some(r) => {
+                    r.set_defer_remove(true)?;
+                    Some(r.dir().to_path_buf())
+                }
+                None => None,
+            },
+            None => None,
+        }
     } else {
         None
     };
