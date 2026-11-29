@@ -909,6 +909,13 @@ struct RunArgs {
     /// Never cache the reads for recruitment (see --recruit-cache).
     #[arg(long, conflicts_with = "recruit_cache", hide_short_help = true)]
     no_recruit_cache: bool,
+    /// Keep the recruitment intermediates of a finished run: recruit/numt_candidates.fastq, the
+    /// read pools of recruit/source_candidates/ and the passes' files (tens of GB on a large
+    /// library). By default a run that finishes (complete or partial) removes them after writing
+    /// its results; the recruited reads (recruit/<organelle>.fastq), every report and every
+    /// smaller file stay, and a failed run keeps everything.
+    #[arg(long)]
+    keep_intermediates: bool,
     /// Keep the HiFi recruitment cache (the reads' packed sequences and their qualities) in up
     /// to this many GiB of memory instead of on disk: the passes and the final outputs then read
     /// no file, for that much more peak memory (15.5 held the reads of up to ~15 GB of
@@ -1425,6 +1432,7 @@ fn run(mut args: RunArgs) -> Result<()> {
     }
     let out = args.out.clone();
     let json_out = args.json;
+    let keep_intermediates = args.keep_intermediates;
     let report = pipeline::run(&pipeline::RunConfig {
         reads: args.reads,
         high_error: false,
@@ -1487,6 +1495,7 @@ fn run(mut args: RunArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&result)?);
     }
     let report = report?;
+    finish_intermediates(&out, keep_intermediates)?;
     eprintln!(
         "[ovasm] run: {} -> {}; peak RSS {}",
         result["status"].as_str().unwrap_or(""),
@@ -1495,6 +1504,22 @@ fn run(mut args: RunArgs) -> Result<()> {
             .as_f64()
             .map_or("n/a".into(), |m| format!("{m:.0} MB"))
     );
+    Ok(())
+}
+
+/// After a run that finished: remove its recruitment intermediates (`pipeline::remove_intermediates`)
+/// unless `--keep-intermediates`.
+fn finish_intermediates(out: &Path, keep: bool) -> Result<()> {
+    if keep {
+        return Ok(());
+    }
+    let freed = pipeline::remove_intermediates(out)?;
+    if freed > 0 {
+        eprintln!(
+            "[ovasm] run: removed {:.2} GB of recruitment intermediates (--keep-intermediates keeps them)",
+            freed as f64 / 1e9
+        );
+    }
     Ok(())
 }
 
@@ -3371,6 +3396,21 @@ mod tests {
         };
         // default (v5 behaviour): real qualities are restored
         assert!(!hifi(&[]).placeholder_qualities);
+        // intermediates go at the end of a run unless asked for
+        assert!(!hifi(&[]).keep_intermediates);
+        assert!(hifi(&["--keep-intermediates"]).keep_intermediates);
+        let out = std::env::temp_dir().join(format!("ovasm-keep-intermediates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(out.join("recruit")).unwrap();
+        for f in ["recruit/numt_candidates.fastq", "recruit/mitochondrion.fastq"] {
+            std::fs::write(out.join(f), b"@r\nA\n+\nI\n").unwrap();
+        }
+        super::finish_intermediates(&out, true).unwrap();
+        assert!(out.join("recruit/numt_candidates.fastq").exists(), "--keep-intermediates keeps them");
+        super::finish_intermediates(&out, false).unwrap();
+        assert!(!out.join("recruit/numt_candidates.fastq").exists(), "removed by default");
+        assert!(out.join("recruit/mitochondrion.fastq").exists(), "the recruited reads stay");
+        std::fs::remove_dir_all(&out).ok();
         // the old opt-in flag still parses and changes nothing
         let a = hifi(&["--keep-recruit-qualities"]);
         assert!(a.keep_recruit_qualities && !a.placeholder_qualities);

@@ -119,6 +119,8 @@ ovasm pan cohort --samples cohort_samples.tsv --out cohort_out
 
 ### 输出目录结构
 
+运行结束（`complete` 或 `partial`）后默认删除招募的大体积中间文件（`recruit/numt_candidates.fastq`、`recruit/source_candidates/` 下的读段池与各轮招募的临时文件；大文库可达数十 GB），保留各细胞器的招募读段 `recruit/<organelle>.fastq`、全部报告和其他小文件；`--keep-intermediates` 保留全部，运行失败时也全部保留以便排查。
+
 每次 `ovasm run` 均输出固定结构的 `result/result.json`（`ovasm.result.v1`，加 `--json` 可同步输出到标准输出），记录运行状态（`complete`、`partial`、`no_molecule`、`failed`）、分子长度与环状标记、文件路径、耗时与峰值内存。`-G all` 下每个细胞器子目录包含：
 
 - `molecules.fasta`：组装序列（环状叶绿体自动规范为 `LSC-IRb-SSC-IRa`）；

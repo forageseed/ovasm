@@ -3970,6 +3970,65 @@ const SHALLOW_CORRECTED_MAX_DEPTH: f64 = 10.0;
 /// The depth gate's organelle threshold for `shallow_gate_retry`, in multiples of the nuclear
 /// peak: half the default 3, still above the nucleus.
 const SHALLOW_GATE_FOLD: f64 = 1.5;
+/// Remove the large recomputable intermediates of a finished run under every `recruit/` folder of
+/// `out` (its rounds and any staged attempt's): `numt_candidates.fastq`, the passes' `.pass.*.fastq`,
+/// the `source_candidates/*.fastq` read pools and a leftover `input-cache/`. Returns the bytes
+/// removed. Kept: each organelle's recruited reads (`recruit/<organelle>.fastq`, a round's too: the
+/// reads its assembly was built from, which `run` reports and `reconstruct --target-reads`,
+/// `pan sharing` and graph re-assembly read again) and every other file (json, jsonl, tsv, fasta,
+/// gfa, logs). Links are removed, never followed.
+///
+/// A 9.2 Gb Galium aparine run kept 117 MB of these besides 183 MB of recruited reads, Carpobrotus
+/// edulis (12.7 Gb of HiFi) 42 GB besides 2.1 GB, and the data disks filled with them.
+pub(crate) fn remove_intermediates(out: &Path) -> Result<u64> {
+    fn size(path: &Path) -> u64 {
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.is_dir() => fs::read_dir(path)
+                .map(|entries| entries.flatten().map(|e| size(&e.path())).sum())
+                .unwrap_or(0),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        }
+    }
+    fn walk(dir: &Path, in_recruit: bool, freed: &mut u64) -> Result<()> {
+        let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        for entry in entries {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                let recruit = in_recruit || name == "recruit";
+                if in_recruit && name == "input-cache" {
+                    *freed += size(&path);
+                    fs::remove_dir_all(&path)?;
+                } else {
+                    walk(&path, recruit, freed)?;
+                }
+                continue;
+            }
+            let fastq = name.ends_with(".fastq");
+            let intermediate = in_recruit
+                && fastq
+                && (name == "numt_candidates.fastq"
+                    || name.starts_with(".pass.")
+                    || dir_name == "source_candidates");
+            if intermediate {
+                *freed += fs::symlink_metadata(&path).map_or(0, |m| m.len());
+                fs::remove_file(&path)?;
+            }
+        }
+        Ok(())
+    }
+    let mut freed = 0u64;
+    if out.is_dir() {
+        walk(out, false, &mut freed)?;
+    }
+    Ok(freed)
+}
+
 /// Where a staged run (`staged_run`) makes its attempts: `<out>/.ovasm_run_<pid>[-n]/`, a folder
 /// the run creates itself (never one that was there before it) and removes when it is done.
 const RUN_DIR_PREFIX: &str = ".ovasm_run_";
@@ -5965,6 +6024,73 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_finished_run_loses_its_recruitment_intermediates_and_keeps_its_results() {
+        let out = std::env::temp_dir().join(format!("ovasm-intermediates-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out);
+        let gone = [
+            "recruit/numt_candidates.fastq",
+            "recruit/.pass.mitochondrion.fastq",
+            "recruit/.pass.plastid.fastq",
+            "recruit/source_candidates/mitochondrion.fastq",
+            "recruit/source_candidates/plastid.fastq",
+            "recruit/source_candidates/mt-pt-shared-reads.fastq",
+            "recruit/input-cache/sequence.bin",
+            "recruit/round1/numt_candidates.fastq",
+            "recruit/round2/source_candidates/plastid.fastq",
+            ".ovasm_run_1/k1001/recruit/numt_candidates.fastq",
+            "plastid/recruit/numt_candidates.fastq",
+        ];
+        let kept = [
+            "recruit/mitochondrion.fastq",
+            "recruit/plastid.fastq",
+            "recruit/recruit.json",
+            "recruit/source_candidates/summary.json",
+            "recruit/source_candidates/nuclear-insertion-candidates.jsonl",
+            "recruit/source_candidates/accepted-partial.json",
+            "recruit/round1/mitochondrion.fastq",
+            "recruit/round1/recruit.json",
+            "summary.json",
+            "result.json",
+            "molecules.fasta",
+            "organelle.gfa",
+            "mitochondrion/open_end_rescue/reads.fastq",
+            "source_candidates/mt-pt-shared-words.jsonl",
+            "protein-seeds/protein_seeds.mitochondrion.fasta",
+            "numt_candidates.fastq",
+        ];
+        let make = |out: &Path| {
+            for (i, f) in gone.iter().chain(&kept).enumerate() {
+                let p = out.join(f);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(&p, vec![b'@'; 100 + i]).unwrap();
+            }
+        };
+        make(&out);
+        let want: u64 = gone.iter().enumerate().map(|(i, _)| 100 + i as u64).sum();
+        assert_eq!(remove_intermediates(&out).unwrap(), want);
+        for f in gone {
+            assert!(!out.join(f).exists(), "{f} removed");
+        }
+        assert!(!out.join("recruit/input-cache").exists());
+        for (i, f) in kept.iter().enumerate() {
+            assert_eq!(fs::read(out.join(f)).unwrap().len(), 100 + gone.len() + i, "{f} kept as it was");
+        }
+        // a second time there is nothing left to remove, and a missing folder is no error
+        assert_eq!(remove_intermediates(&out).unwrap(), 0);
+        assert_eq!(remove_intermediates(&out.join("absent")).unwrap(), 0);
+        // a link is removed, not what it points at
+        #[cfg(unix)]
+        {
+            let target = out.join("elsewhere.fastq");
+            fs::write(&target, b"@x").unwrap();
+            std::os::unix::fs::symlink(&target, out.join("recruit/numt_candidates.fastq")).unwrap();
+            remove_intermediates(&out).unwrap();
+            assert!(target.exists() && !out.join("recruit/numt_candidates.fastq").exists());
+        }
+        fs::remove_dir_all(&out).ok();
+    }
+
     /// A test `--out` with an attempt writer: `write(dir, fasta)` writes what a single-organelle
     /// attempt leaves at the top of its folder (the FASTA, linearization, evidence, graph and a
     /// summary naming them by path) and returns the summary.
