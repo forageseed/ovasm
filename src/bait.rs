@@ -1190,6 +1190,57 @@ mod tests {
     }
 
     #[test]
+    fn hits_only_scan_is_exact_for_every_k_of_the_read_platforms() {
+        // k 15-29 (ONT, CLR and short-read presets): grids of s 11-13 where k allows one, none
+        // where it does not; reads shorter than k, of k and k + 1 bases, across grid points,
+        // with single hits between mismatches and on the other strand
+        let other = genome(3_000, 77);
+        for k in 15..=29usize {
+            for bait_len in [1_500usize, 9_000, 40_000] {
+                let source = genome(bait_len, 100 + k as u64);
+                let mut bait = BaitSet::new(k);
+                let a = bait.target("a").unwrap();
+                let b = bait.target("b").unwrap();
+                bait.add_sequence(a, &source[..bait_len * 2 / 3]);
+                bait.add_sequence(b, &source[bait_len / 3..]);
+                bait.prepare_lookup();
+                let grid = bait.lookup.as_ref().unwrap().grid.as_ref().map(|g| (g.s, g.step));
+                if let Some((s, step)) = grid {
+                    assert!(k >= s + 4 && step == k - s + 1);
+                }
+                let mut reads: Vec<Vec<u8>> = Vec::new();
+                for len in [0usize, 1, k - 1, k, k + 1, k + 2, 2 * k, 3 * k + 5] {
+                    reads.push(source[50..50 + len].to_vec());
+                    reads.push(other[..len].to_vec());
+                }
+                reads.push([&other[..13], &source[90..90 + k], &other[13..40]].concat());
+                reads.push(source[..600].iter().rev().map(|&c| match c { b'A' => b'T', b'C' => b'G', b'G' => b'C', _ => b'A' }).collect());
+                let mut read = source[700..1_400].to_vec();
+                for i in (3..read.len()).step_by(k + 3) {
+                    read[i] = match read[i] { b'A' => b'C', b'C' => b'G', b'G' => b'T', _ => b'A' };
+                }
+                reads.push(read);
+                for read in &reads {
+                    let packed = pack_for_test(read);
+                    let mut full = Vec::new();
+                    bait.scan_masks_packed(&packed, read.len(), |pos, mask| {
+                        if mask != 0 {
+                            full.push((pos, mask));
+                        }
+                    });
+                    let mut hits = Vec::new();
+                    bait.scan_hits_packed_until(&packed, read.len(), |pos, mask| {
+                        hits.push((pos, mask));
+                        std::ops::ControlFlow::Continue(())
+                    });
+                    assert_eq!(hits, full, "k {k} bait {bait_len} grid {grid:?} read {}", read.len());
+                    assert_eq!(bait.any_key_packed(&packed, read.len()), !full.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn any_key_is_any_lookup_at_every_position_of_the_hit() {
         let mut bait = BaitSet::new(21);
         let target = bait.target("t").unwrap();

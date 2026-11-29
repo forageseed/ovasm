@@ -505,6 +505,13 @@ pub struct GateCandidate {
     pub deep_from: u32,
 }
 
+/// Most reads the nuclear pass keeps candidates of (`GateCandidate::read` is a u32); a library of
+/// more is read again by the protein seeds' pass 3.
+#[cfg(not(test))]
+const MAX_CANDIDATE_READS: usize = u32::MAX as usize;
+#[cfg(test)]
+const MAX_CANDIDATE_READS: usize = 5_000;
+
 /// The deepest threshold at which a read's share of deep k-mers is `min_high_frac`, from its
 /// counted depths in ascending order: `features_of` counts `high` k-mers at `organelle_min` or
 /// deeper and `passes` asks `high / n >= min_high_frac`; the least such `high` is `need` (the
@@ -911,14 +918,23 @@ fn nuclear_pass_entries(
     p: &DiscoverParams,
     threshold: u64,
     mut candidates: Option<&mut Vec<GateCandidate>>,
+    kept_candidates: Option<&mut bool>,
 ) -> Result<NuclearPass> {
     let (rx, reader) = batches;
     let mut supported: Vec<MixHashSet<u64>> =
         (0..N_SHARDS).map(|_| MixHashSet::default()).collect();
     let mut medians: FxHashMap<u32, (u64, u64)> = FxHashMap::default();
-    let collect = candidates.is_some() && p.min_high_frac > 0.0;
+    let mut collect = candidates.is_some() && p.min_high_frac > 0.0;
     let mut first = 0usize;
     for batch in rx.iter() {
+        // a candidate's read is numbered in a u32: past that many reads none is kept, and the
+        // caller reads the reads again instead (`organelle_like_candidates` is not offered)
+        if collect && first + batch.len() > MAX_CANDIDATE_READS {
+            collect = false;
+            if let Some(all) = candidates.as_deref_mut() {
+                *all = Vec::new();
+            }
+        }
         let chunk_sz = (batch.len() / (rayon::current_num_threads() * 2).max(1)).max(16);
         let chunks: Vec<(Vec<Vec<u64>>, FxHashMap<u32, (u64, u64)>, Vec<GateCandidate>)> = batch
             .par_chunks(chunk_sz)
@@ -984,11 +1000,9 @@ fn nuclear_pass_entries(
         });
     }
     reader.join().expect("reader thread panicked")?;
-    anyhow::ensure!(!collect || first <= u32::MAX as usize, "more reads than the depth gate numbers");
-    if !collect {
-        if let Some(all) = candidates {
-            all.clear();
-        }
+    let kept = collect;
+    if let Some(flag) = kept_candidates {
+        *flag = kept;
     }
     let histogram = finalize_nuclear_histogram(&supported, sketch);
     Ok((histogram, medians))
@@ -1142,7 +1156,7 @@ impl DepthGate {
         Self::finish_with_nuclear(
             Instant::now(),
             sketch,
-            |sk, p| nuclear_pass_entries(source(), sk, p, threshold, None),
+            |sk, p| nuclear_pass_entries(source(), sk, p, threshold, None, None),
             params,
             threshold,
             label,
@@ -1161,12 +1175,12 @@ impl DepthGate {
         let params = long_read_gate_params();
         let threshold = u64::MAX / params.scale;
         let sketch = sketch.sketch;
-        let kept = params.min_high_frac > 0.0;
+        let mut kept = false;
         let mut candidates = Vec::new();
         let gate = Self::finish_with_nuclear(
             Instant::now(),
             sketch,
-            |sk, p| nuclear_pass_entries(source(), sk, p, threshold, Some(&mut candidates)),
+            |sk, p| nuclear_pass_entries(source(), sk, p, threshold, Some(&mut candidates), Some(&mut kept)),
             params,
             threshold,
             label,
@@ -1843,6 +1857,7 @@ mod tests {
         let (mut gate, candidates) =
             DepthGate::long_reads_from_entries_sketch_with_candidates(sketch, || replay.batches_lazy(), "test").unwrap();
         let candidates = candidates.expect("the long-read gate keeps candidates");
+        assert!(reads.len() <= MAX_CANDIDATE_READS, "the test library is under the candidates' limit");
         let mut sizes = Vec::new();
         for fold in [0.5, 1.5, 3.0, 8.0, 20.0, 60.0, 500.0] {
             gate.set_depth_fold(fold);
@@ -1865,6 +1880,41 @@ mod tests {
         assert!(sizes.len() >= 3, "the thresholds tell different sets of reads apart: {sizes:?}");
         assert!(sizes[0] > 0 && *sizes.last().unwrap() == 0);
         replay.remove().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_library_past_the_candidates_limit_keeps_none_and_its_gate_is_the_same() {
+        let dir = std::env::temp_dir().join(format!("ovasm-gate-candidates-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fq = dir.join("reads.fq");
+        let mut s = 0xfeed_beef_u64;
+        let genome: Vec<u8> = (0..30_000)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                b"ACGT"[((s >> 60) & 3) as usize]
+            })
+            .collect();
+        let mut fastq = String::new();
+        for i in 0..(MAX_CANDIDATE_READS + 500) {
+            let start = (i * 37) % (genome.len() - 1_500);
+            let read = std::str::from_utf8(&genome[start..start + 1_500]).unwrap();
+            fastq.push_str(&format!("@x{i}\n{read}\n+\n{}\n", "I".repeat(1_500)));
+        }
+        std::fs::write(&fq, fastq).unwrap();
+        let (replay, sketch, _) =
+            crate::replay::Replay::build_with_gate_sketch(&dir.join("cache"), std::slice::from_ref(&fq)).unwrap();
+        assert!(replay.total_reads() > MAX_CANDIDATE_READS);
+        let (with, candidates) =
+            DepthGate::long_reads_from_entries_sketch_with_candidates(sketch, || replay.batches_lazy(), "test").unwrap();
+        assert!(candidates.is_none(), "past the limit no candidates are offered");
+        let (_, sketch2, _) =
+            crate::replay::Replay::build_with_gate_sketch(&dir.join("cache2"), std::slice::from_ref(&fq)).unwrap();
+        let without = DepthGate::long_reads_from_entries_sketch(sketch2, || replay.batches_lazy(), "test").unwrap();
+        assert_eq!(with.nuclear_peak_depth, without.nuclear_peak_depth);
+        assert_eq!(with.organelle_min_depth, without.organelle_min_depth);
+        assert_eq!(with.report.read_depth_histogram, without.report.read_depth_histogram);
         std::fs::remove_dir_all(&dir).ok();
     }
 
