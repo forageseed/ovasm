@@ -1298,6 +1298,31 @@ fn recruitment_summary(report: &Value, index: usize, organelle: &str, gated: boo
     Value::Object(out)
 }
 
+/// Recruited bases under `min_recruited_bases` still assembled, as a partial result
+/// (`below_minimum`): two animal mitogenomes' worth, enough for contigs. ld1 depth ladder, nuclear
+/// tier 1x (2026-11-26): the Potentilla anserina mitochondrion (295 kb) recruited 11 reads, 78 kb,
+/// and the run stopped with nothing; under the 100 kb land-plant floor the reads are too few for
+/// the genome but not for its pieces, and contigs say where recruitment stopped.
+const PARTIAL_MIN_RECRUITED_BASES: u64 = 30_000;
+
+/// `require_enough`, failing soft: under `min` but at `PARTIAL_MIN_RECRUITED_BASES` or more the
+/// reads are assembled and the result can only be partial (`result::organelle`); the note says
+/// so in `summary.json` (`seed_database.below_minimum`). Under both floors, the error as before.
+fn below_minimum(organelle: &str, reads: u64, bases: u64, source: &str, min: u64) -> Result<Option<Value>> {
+    match require_enough(organelle, reads, bases, source, min) {
+        Ok(()) => Ok(None),
+        Err(e) if bases >= PARTIAL_MIN_RECRUITED_BASES.min(min) => {
+            log(&format!(
+                "{organelle}: {reads} reads ({bases} bp) recruited, under the {min} bp a genome \
+                 needs: assembling them anyway, as a partial result"
+            ));
+            Ok(Some(json!({"recruited_bases": bases, "recruited_reads": reads, "min_bases": min,
+                "note": format!("{e:#}")})))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Stop before assembly when recruitment left too little to assemble anything.
 fn require_enough(organelle: &str, reads: u64, bases: u64, source: &str, min: u64) -> Result<()> {
     if bases >= min {
@@ -1802,13 +1827,15 @@ fn recruit_all(
                 }
                 (None, None) => unreachable!("recruitment uses seeds, discovery or both"),
             };
-            require_enough(
+            if let Some(note) = below_minimum(
                 organelle,
                 n_reads,
                 n_bases,
                 &source,
                 min_recruited_bases(cfg.seed_lineage),
-            )?;
+            )? {
+                seed_info.insert("below_minimum".into(), note);
+            }
             Ok(Recruited {
                 reads: vec![reads],
                 kept: Some((n_reads, n_bases)),
@@ -7047,6 +7074,13 @@ mod tests {
         assert!(e.contains("recruited 4 reads (4000 bp) for the mitochondrion from seed.fa"));
         assert!(e.contains("too little to assemble anything"));
         assert!(e.contains("closer reference seed") && e.contains("seed-free discovery"));
+        // under the floor but with enough for contigs: assembled, noted as below the minimum
+        assert!(below_minimum("plastid", 900, min, "seed.fa", min).unwrap().is_none());
+        let note = below_minimum("mitochondrion", 11, 77_606, "seed.fa", min).unwrap().unwrap();
+        assert_eq!((note["recruited_bases"].as_u64(), note["min_bases"].as_u64()), (Some(77_606), Some(min)));
+        assert!(note["note"].as_str().unwrap().contains("too little to assemble anything"));
+        assert!(below_minimum("mitochondrion", 4, 4000, "seed.fa", min).is_err());
+        assert!(below_minimum("mitochondrion", 4, 29_999, "seed.fa", 30_000).is_err());
     }
 
     #[test]
