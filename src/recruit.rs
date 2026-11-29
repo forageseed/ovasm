@@ -9711,6 +9711,29 @@ mod tests {
             assert_eq!(ir_drop.source_classification_passes, 0);
             assert_eq!(ir_drop.final_output_input_passes, 1);
 
+            // the shared cache on disk, as it is without `--ram-cache-gb`
+            let cache_dir_disk = dir.join(format!("shared-disk-{iters}"));
+            let (prebuilt_disk, _sketch_disk, _stage_disk) = crate::replay::Replay::build_with_gate_sketch_within(
+                &cache_dir_disk,
+                std::slice::from_ref(&fq_path),
+                Some((0, 0)),
+            )
+            .unwrap();
+            assert!(!prebuilt_disk.is_in_memory() && !prebuilt_disk.has_qual_cache());
+            let fast_cfg_disk = RecruitConfig {
+                prebuilt_replay: Some(prebuilt_disk),
+                ..test_config(&fq_path, dir.join(format!("fast-disk-{iters}")), iters, false)
+            };
+            let fast_rep_disk = run(bait.clone(), fast_cfg_disk).unwrap();
+            assert_eq!(
+                std::fs::read(&base_rep.outputs[0].output).unwrap(),
+                std::fs::read(&fast_rep_disk.outputs[0].output).unwrap(),
+                "byte-identical FASTQ (including qualities) from the cache on disk for iterations={iters}"
+            );
+            let ir_disk = fast_rep_disk.input_replay.as_ref().expect("input_replay recorded");
+            assert_eq!(ir_disk.source_classification_passes, 0);
+            assert_eq!(ir_disk.final_output_input_passes, 1);
+
             let cache_dir2 = dir.join(format!("shared-noq-{iters}"));
             let (prebuilt2, _sketch2, _stage2) =
                 crate::replay::Replay::build_with_gate_sketch(&cache_dir2, std::slice::from_ref(&fq_path)).unwrap();

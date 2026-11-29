@@ -15,8 +15,36 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use rayon::prelude::*;
 
-const DEFAULT_MAX_RAM_SEQ_BYTES: usize = 11 << 30;
-const DEFAULT_MAX_RAM_TOTAL_BYTES: usize = 15_872 << 20;
+/// The RAM the shared cache held by default before it became a choice (`set_ram_cache_gb`): the
+/// tests still build it in memory, as `--ram-cache-gb 15.5` does.
+#[cfg(test)]
+const TEST_RAM_CACHE_BYTES: usize = 15_872 << 20;
+#[cfg(not(test))]
+const TEST_RAM_CACHE_BYTES: usize = 0;
+
+/// Bytes of RAM the shared recruitment cache (`Replay::build_with_gate_sketch`) may hold, packed
+/// sequences and deflated qualities together: 0, the default, keeps the cache on disk.
+///
+/// In memory the cache saved the passes their reading (Carpobrotus edulis and Bryoerythrophyllum
+/// caledonicum HiFi), but it was the default and the runs peaked at 17-19 GB where they had peaked
+/// at a few: a laptop's memory. It is now asked for (`ovasm run --ram-cache-gb`).
+static RAM_CACHE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(TEST_RAM_CACHE_BYTES);
+
+/// `--ram-cache-gb`: the shared recruitment cache in up to `gb` GiB of RAM; 0 for on disk.
+pub fn set_ram_cache_gb(gb: f64) {
+    let bytes = if gb.is_finite() && gb > 0.0 { (gb * (1u64 << 30) as f64) as usize } else { 0 };
+    RAM_CACHE_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The cache's RAM budgets, (packed sequences, sequences and qualities together), from the
+/// configured total and the environment's overrides in MB (`OVASM_REPLAY_RAM_MB`,
+/// `OVASM_REPLAY_TOTAL_RAM_MB`): the sequences get 22/31 of the total unless told (11 of 15.5 GiB,
+/// the budgets the cache had while it was the default).
+fn ram_budgets(configured: usize, env_seq_mb: Option<usize>, env_total_mb: Option<usize>) -> (usize, usize) {
+    let total = env_total_mb.map_or(configured, |mb| mb.saturating_mul(1 << 20));
+    let seq = env_seq_mb.map_or(total / 31 * 22, |mb| mb.saturating_mul(1 << 20));
+    (seq, total)
+}
 
 fn trim_heap_after_spill() {
     #[cfg(target_os = "linux")]
@@ -28,11 +56,8 @@ fn trim_heap_after_spill() {
     }
 }
 
-fn env_budget_bytes(name: &str, default_bytes: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .map_or(default_bytes, |mb| mb.saturating_mul(1 << 20))
+fn env_mb(name: &str) -> Option<usize> {
+    std::env::var(name).ok().and_then(|s| s.parse::<usize>().ok())
 }
 
 pub struct Entry {
@@ -351,12 +376,17 @@ impl Replay {
     }
 
     fn base_struct(dir: PathBuf) -> Self {
+        let (max_ram_seq_bytes, max_ram_total_bytes) = ram_budgets(
+            RAM_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+            env_mb("OVASM_REPLAY_RAM_MB"),
+            env_mb("OVASM_REPLAY_TOTAL_RAM_MB"),
+        );
         Self {
             dir,
             sequence: None,
             defer_remove: false,
-            max_ram_seq_bytes: env_budget_bytes("OVASM_REPLAY_RAM_MB", DEFAULT_MAX_RAM_SEQ_BYTES),
-            max_ram_total_bytes: env_budget_bytes("OVASM_REPLAY_TOTAL_RAM_MB", DEFAULT_MAX_RAM_TOTAL_BYTES),
+            max_ram_seq_bytes,
+            max_ram_total_bytes,
             building_batches: None,
             mem_seq_bytes: 0,
             mem_batches: None,
@@ -486,9 +516,12 @@ impl Replay {
         Ok(r)
     }
 
-    fn new_bounded_ram_for_inputs(dir: &Path, inputs: &[PathBuf]) -> Result<Self> {
+    fn new_bounded_ram_for_inputs(dir: &Path, inputs: &[PathBuf], budgets: Option<(usize, usize)>) -> Result<Self> {
         Self::create_dir_checked(dir)?;
         let mut r = Self::base_struct(dir.into());
+        if let Some((seq, total)) = budgets {
+            (r.max_ram_seq_bytes, r.max_ram_total_bytes) = (seq, total);
+        }
         let est_compressed_bytes: u64 = inputs
             .iter()
             .filter_map(|p| {
@@ -589,8 +622,18 @@ impl Replay {
         dir: &Path,
         inputs: &[PathBuf],
     ) -> Result<(Self, crate::seedfree::GateSketch, crate::metrics::StageRecord)> {
+        Self::build_with_gate_sketch_within(dir, inputs, None)
+    }
+
+    /// `build_with_gate_sketch` within the given RAM budgets (`ram_budgets`) instead of the
+    /// configured ones: (0, 0) for a cache on disk.
+    pub(crate) fn build_with_gate_sketch_within(
+        dir: &Path,
+        inputs: &[PathBuf],
+        budgets: Option<(usize, usize)>,
+    ) -> Result<(Self, crate::seedfree::GateSketch, crate::metrics::StageRecord)> {
         let stage_guard = crate::metrics::StageGuard::start("shared_cache_and_sketch");
-        let mut replay = Self::new_bounded_ram_for_inputs(dir, inputs)?;
+        let mut replay = Self::new_bounded_ram_for_inputs(dir, inputs, budgets)?;
         let sketch = crate::seedfree::GateSketch::default();
         let (k, threshold) = sketch.sampling();
         let (tx_sk, rx_sk) = crossbeam_channel::bounded::<(Vec<Vec<u64>>, u64)>(4);
@@ -1584,6 +1627,47 @@ mod tests {
                 assert_eq!(bases, cache.read_lengths().iter().map(|&l| u64::from(l)).sum::<u64>());
             }
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_ram_cache_is_asked_for_and_the_environment_overrides_it() {
+        // not asked for: on disk
+        assert_eq!(ram_budgets(0, None, None), (0, 0));
+        // --ram-cache-gb 15.5: the budgets of the time the cache was in memory by default
+        assert_eq!(ram_budgets(15_872 << 20, None, None), (11 << 30, 15_872 << 20));
+        assert_eq!(ram_budgets(31 << 30, None, None), (22 << 30, 31 << 30));
+        // the environment's megabytes override the option, each its own budget
+        assert_eq!(ram_budgets(0, None, Some(3100)), (2200 << 20, 3100 << 20));
+        assert_eq!(ram_budgets(31 << 30, Some(512), None), (512 << 20, 31 << 30));
+        assert_eq!(ram_budgets(31 << 30, Some(0), Some(0)), (0, 0));
+
+        let dir = std::env::temp_dir().join(format!("ovasm-ram-cache-choice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fq = dir.join("reads.fq");
+        let mut fastq = String::new();
+        for i in 0..60usize {
+            let seq: String = (0..300).map(|j| b"ACGT"[(i * 7 + j * 3 + j / 5 + i * j) % 4] as char).collect();
+            fastq.push_str(&format!("@r{i}\n{seq}\n+\n{}\n", "F".repeat(300)));
+        }
+        std::fs::write(&fq, fastq).unwrap();
+        let inputs = std::slice::from_ref(&fq);
+        let (on_disk, _, _) = Replay::build_with_gate_sketch_within(&dir.join("disk"), inputs, Some((0, 0))).unwrap();
+        assert!(!on_disk.is_in_memory() && !on_disk.has_qual_cache() && on_disk.ram_bytes() == 0);
+        assert!(dir.join("disk/sequence.bin").exists());
+        let (in_ram, _, _) =
+            Replay::build_with_gate_sketch_within(&dir.join("ram"), inputs, Some((1 << 30, 2 << 30))).unwrap();
+        assert!(in_ram.is_in_memory() && in_ram.has_qual_cache());
+        // the same reads either way
+        let read = |cache: &Replay| -> Vec<(Vec<u8>, Vec<u8>)> {
+            let (rx, reader) = cache.batches();
+            let all = rx.iter().flatten().map(|e| (e.rec.id, e.rec.seq)).collect();
+            reader.join().unwrap().unwrap();
+            all
+        };
+        assert_eq!(read(&on_disk), read(&in_ram));
+        assert_eq!(read(&on_disk).len(), 60);
         std::fs::remove_dir_all(&dir).ok();
     }
 

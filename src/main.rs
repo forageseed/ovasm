@@ -910,6 +910,14 @@ struct RunArgs {
     /// Never cache the reads for recruitment (see --recruit-cache).
     #[arg(long, conflicts_with = "recruit_cache", hide_short_help = true)]
     no_recruit_cache: bool,
+    /// Keep the HiFi recruitment cache (the reads' packed sequences and their qualities) in up
+    /// to this many GiB of memory instead of on disk: the passes and the final outputs then read
+    /// no file, for that much more peak memory (15.5 held the reads of up to ~15 GB of
+    /// .fastq.gz and runs peaked at 17-19 GB). 0, the default, keeps the cache on disk. The
+    /// results are the same either way. OVASM_REPLAY_TOTAL_RAM_MB and OVASM_REPLAY_RAM_MB
+    /// (megabytes; all, and the sequences' share) override it.
+    #[arg(long, default_value_t = 0.0, value_name = "GiB", hide_short_help = true)]
+    ram_cache_gb: f64,
     /// Write placeholder FASTQ qualities ('I', Phred Q40) for the recruited reads instead of
     /// restoring the input qualities, which saves the final .fastq.gz pass when HiFi recruitment
     /// reads its cache. The qualities are placeholder values (Q40): do not use the recruited
@@ -1105,6 +1113,7 @@ fn seed_organelle(name: &str) -> &str {
 }
 
 fn run(mut args: RunArgs) -> Result<()> {
+    replay::set_ram_cache_gb(args.ram_cache_gb);
     let run_started = std::time::Instant::now();
     if let Some(n) = args.threads {
         rayon::ThreadPoolBuilder::new()
