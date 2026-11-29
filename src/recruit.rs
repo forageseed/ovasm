@@ -9609,9 +9609,16 @@ mod tests {
         for iters in [4usize, 1usize] {
             let base_rep = run(bait.clone(), test_config(&fq_path, dir.join(format!("base-{iters}")), iters, false)).unwrap();
             let cache_dir = dir.join(format!("shared-{iters}"));
-            let (prebuilt, _sketch, _stage) =
-                crate::replay::Replay::build_with_gate_sketch(&cache_dir, std::slice::from_ref(&fq_path)).unwrap();
+            let (prebuilt, _sketch, _stage) = crate::replay::Replay::build_with_gate_sketch_within(
+                &cache_dir,
+                std::slice::from_ref(&fq_path),
+                crate::replay::TEST_RAM,
+                true,
+            )
+            .unwrap();
+            assert!(prebuilt.is_in_memory());
             let has_qcache = prebuilt.has_qual_cache();
+            assert!(has_qcache, "the in-memory cache holds the qualities");
             let fast_cfg = RecruitConfig {
                 prebuilt_replay: Some(prebuilt),
                 ..test_config(&fq_path, dir.join(format!("fast-{iters}")), iters, false)
@@ -9627,8 +9634,13 @@ mod tests {
             assert_eq!(ir_keep.final_output_input_passes, usize::from(!has_qcache));
 
             let cache_dir_drop = dir.join(format!("shared-dropq-{iters}"));
-            let (mut prebuilt_drop, _sketch_drop, _stage_drop) =
-                crate::replay::Replay::build_with_gate_sketch(&cache_dir_drop, std::slice::from_ref(&fq_path)).unwrap();
+            let (mut prebuilt_drop, _sketch_drop, _stage_drop) = crate::replay::Replay::build_with_gate_sketch_within(
+                &cache_dir_drop,
+                std::slice::from_ref(&fq_path),
+                crate::replay::TEST_RAM,
+                true,
+            )
+            .unwrap();
             prebuilt_drop.drop_qual_cache();
             let fast_cfg_drop = RecruitConfig {
                 prebuilt_replay: Some(prebuilt_drop),
@@ -9650,6 +9662,7 @@ mod tests {
                 &cache_dir_disk,
                 std::slice::from_ref(&fq_path),
                 Some((0, 0)),
+                true,
             )
             .unwrap();
             assert!(!prebuilt_disk.is_in_memory() && !prebuilt_disk.has_qual_cache());
@@ -9668,8 +9681,15 @@ mod tests {
             assert_eq!(ir_disk.final_output_input_passes, 1);
 
             let cache_dir2 = dir.join(format!("shared-noq-{iters}"));
-            let (prebuilt2, _sketch2, _stage2) =
-                crate::replay::Replay::build_with_gate_sketch(&cache_dir2, std::slice::from_ref(&fq_path)).unwrap();
+            // placeholder qualities: an in-memory cache without them
+            let (prebuilt2, _sketch2, _stage2) = crate::replay::Replay::build_with_gate_sketch_within(
+                &cache_dir2,
+                std::slice::from_ref(&fq_path),
+                crate::replay::TEST_RAM,
+                false,
+            )
+            .unwrap();
+            assert!(prebuilt2.is_in_memory() && !prebuilt2.has_qual_cache());
             let fast_cfg_noq = RecruitConfig {
                 prebuilt_replay: Some(prebuilt2),
                 restore_qualities: false,

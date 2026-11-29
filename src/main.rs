@@ -914,7 +914,9 @@ struct RunArgs {
     /// no file, for that much more peak memory (15.5 held the reads of up to ~15 GB of
     /// .fastq.gz and runs peaked at 17-19 GB). 0, the default, keeps the cache on disk. The
     /// results are the same either way. OVASM_REPLAY_TOTAL_RAM_MB and OVASM_REPLAY_RAM_MB
-    /// (megabytes; all, and the sequences' share) override it.
+    /// (megabytes; all, and the sequences' share) override it; OVASM_REPLAY_RAM_MB alone raises
+    /// the total to 31/22 of it when that is more. With --placeholder-qualities no qualities are
+    /// held.
     #[arg(long, default_value_t = 0.0, value_name = "GiB", hide_short_help = true)]
     ram_cache_gb: f64,
     /// Write placeholder FASTQ qualities ('I', Phred Q40) for the recruited reads instead of
@@ -1302,7 +1304,9 @@ fn run(mut args: RunArgs) -> Result<()> {
                     )?,
                 };
                 if let Some(dir) = cache_dir {
-                    let (r, s, st) = replay::Replay::build_with_gate_sketch(&dir, &args.reads)?;
+                    // placeholder qualities (`--no-restore-qualities` below) want none cached
+                    let quals = !(args.placeholder_qualities && !args.keep_recruit_qualities);
+                    let (r, s, st) = replay::Replay::build_with_gate_sketch_for(&dir, &args.reads, quals)?;
                     (Some(r), Some(s), Some(st))
                 } else {
                     (None, None, None)

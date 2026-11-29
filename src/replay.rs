@@ -14,12 +14,10 @@ use flate2::read::ZlibDecoder;
 use flate2::Compression;
 use rayon::prelude::*;
 
-/// The RAM the shared cache held by default before it became a choice (`set_ram_cache_gb`): the
-/// tests still build it in memory, as `--ram-cache-gb 15.5` does.
+/// RAM budgets a test gives the shared cache to build it in memory whatever the environment says
+/// (`Replay::build_with_gate_sketch_within`): 1 GiB of sequences, 2 GiB in all.
 #[cfg(test)]
-const TEST_RAM_CACHE_BYTES: usize = 15_872 << 20;
-#[cfg(not(test))]
-const TEST_RAM_CACHE_BYTES: usize = 0;
+pub(crate) const TEST_RAM: Option<(usize, usize)> = Some((1 << 30, 2 << 30));
 
 /// Bytes of RAM the shared recruitment cache (`Replay::build_with_gate_sketch`) may hold, packed
 /// sequences and deflated qualities together: 0, the default, keeps the cache on disk.
@@ -27,7 +25,7 @@ const TEST_RAM_CACHE_BYTES: usize = 0;
 /// In memory the cache saved the passes their reading (Carpobrotus edulis and Bryoerythrophyllum
 /// caledonicum HiFi), but it was the default and the runs peaked at 17-19 GB where they had peaked
 /// at a few: a laptop's memory. It is now asked for (`ovasm run --ram-cache-gb`).
-static RAM_CACHE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(TEST_RAM_CACHE_BYTES);
+static RAM_CACHE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `--ram-cache-gb`: the shared recruitment cache in up to `gb` GiB of RAM; 0 for on disk.
 pub fn set_ram_cache_gb(gb: f64) {
@@ -38,10 +36,17 @@ pub fn set_ram_cache_gb(gb: f64) {
 /// The cache's RAM budgets, (packed sequences, sequences and qualities together), from the
 /// configured total and the environment's overrides in MB (`OVASM_REPLAY_RAM_MB`,
 /// `OVASM_REPLAY_TOTAL_RAM_MB`): the sequences get 22/31 of the total unless told (11 of 15.5 GiB,
-/// the budgets the cache had while it was the default).
+/// the budgets the cache had while it was the default). A sequence budget alone, larger than the
+/// total, raises the total to 31/22 of it: the sequences in memory, and their qualities as they
+/// were beside them.
 fn ram_budgets(configured: usize, env_seq_mb: Option<usize>, env_total_mb: Option<usize>) -> (usize, usize) {
-    let total = env_total_mb.map_or(configured, |mb| mb.saturating_mul(1 << 20));
-    let seq = env_seq_mb.map_or(total / 31 * 22, |mb| mb.saturating_mul(1 << 20));
+    let seq_env = env_seq_mb.map(|mb| mb.saturating_mul(1 << 20));
+    let total = match (env_total_mb, seq_env) {
+        (Some(mb), _) => mb.saturating_mul(1 << 20),
+        (None, Some(seq)) if seq > configured => (seq / 22).saturating_mul(31),
+        (None, _) => configured,
+    };
+    let seq = seq_env.unwrap_or(total / 31 * 22);
     (seq, total)
 }
 
@@ -608,7 +613,12 @@ impl Replay {
         Ok(r)
     }
 
-    fn new_bounded_ram_for_inputs(dir: &Path, inputs: &[PathBuf], budgets: Option<(usize, usize)>) -> Result<Self> {
+    fn new_bounded_ram_for_inputs(
+        dir: &Path,
+        inputs: &[PathBuf],
+        budgets: Option<(usize, usize)>,
+        quals: bool,
+    ) -> Result<Self> {
         Self::create_dir_checked(dir)?;
         let mut r = Self::base_struct(dir.into());
         if let Some((seq, total)) = budgets {
@@ -629,7 +639,7 @@ impl Replay {
             && est_compressed_bytes <= (r.max_ram_total_bytes as u64).saturating_mul(2);
         if can_fit_ram {
             r.building_batches = Some(Vec::new());
-            if r.max_ram_total_bytes > 0 {
+            if r.max_ram_total_bytes > 0 && quals {
                 r.building_quals = Some(Vec::new());
             }
         } else {
@@ -721,18 +731,29 @@ impl Replay {
         dir: &Path,
         inputs: &[PathBuf],
     ) -> Result<(Self, crate::seedfree::GateSketch, crate::metrics::StageRecord)> {
-        Self::build_with_gate_sketch_within(dir, inputs, None)
+        Self::build_with_gate_sketch_for(dir, inputs, true)
     }
 
-    /// `build_with_gate_sketch` within the given RAM budgets (`ram_budgets`) instead of the
+    /// `build_with_gate_sketch`, an in-memory cache holding the reads' qualities only when
+    /// `quals` says they are wanted: placeholder qualities (`--placeholder-qualities`) need none.
+    pub fn build_with_gate_sketch_for(
+        dir: &Path,
+        inputs: &[PathBuf],
+        quals: bool,
+    ) -> Result<(Self, crate::seedfree::GateSketch, crate::metrics::StageRecord)> {
+        Self::build_with_gate_sketch_within(dir, inputs, None, quals)
+    }
+
+    /// `build_with_gate_sketch_for` within the given RAM budgets (`ram_budgets`) instead of the
     /// configured ones: (0, 0) for a cache on disk.
     pub(crate) fn build_with_gate_sketch_within(
         dir: &Path,
         inputs: &[PathBuf],
         budgets: Option<(usize, usize)>,
+        quals: bool,
     ) -> Result<(Self, crate::seedfree::GateSketch, crate::metrics::StageRecord)> {
         let stage_guard = crate::metrics::StageGuard::start("shared_cache_and_sketch");
-        let mut replay = Self::new_bounded_ram_for_inputs(dir, inputs, budgets)?;
+        let mut replay = Self::new_bounded_ram_for_inputs(dir, inputs, budgets, quals)?;
         let sketch = crate::seedfree::GateSketch::default();
         let (k, threshold) = sketch.sampling();
         let (tx_sk, rx_sk) = crossbeam_channel::bounded::<(Vec<Vec<u64>>, u64)>(4);
@@ -1593,7 +1614,7 @@ mod tests {
 
         let direct = crate::seedfree::DepthGate::long_reads(std::slice::from_ref(&fq)).unwrap();
         let (replay, sketch, stage) =
-            Replay::build_with_gate_sketch(&cache_dir, std::slice::from_ref(&fq)).unwrap();
+            Replay::build_with_gate_sketch_within(&cache_dir, std::slice::from_ref(&fq), TEST_RAM, true).unwrap();
         assert_eq!(stage.stage, "shared_cache_and_sketch");
         assert!(replay.prebuilt && replay.ready);
         assert!(replay.is_in_memory());
@@ -1710,7 +1731,7 @@ mod tests {
         }
         std::fs::write(&fq, fastq).unwrap();
         let (mut ram, _, _) =
-            Replay::build_with_gate_sketch(&dir.join("ram"), std::slice::from_ref(&fq)).unwrap();
+            Replay::build_with_gate_sketch_within(&dir.join("ram"), std::slice::from_ref(&fq), TEST_RAM, true).unwrap();
         assert!(ram.is_in_memory());
         // the same reads in a cache on disk, in several batches
         let mut disk = Replay::new(&dir.join("disk")).unwrap();
@@ -1780,6 +1801,13 @@ mod tests {
         assert_eq!(ram_budgets(0, None, Some(3100)), (2200 << 20, 3100 << 20));
         assert_eq!(ram_budgets(31 << 30, Some(512), None), (512 << 20, 31 << 30));
         assert_eq!(ram_budgets(31 << 30, Some(0), Some(0)), (0, 0));
+        // a sequence budget alone turns the cache on: the total grows to 31/22 of it
+        assert_eq!(ram_budgets(0, Some(2200), None), (2200 << 20, 3100 << 20));
+        assert_eq!(ram_budgets(0, Some(0), None), (0, 0));
+        assert_eq!(ram_budgets(1 << 20, Some(2200), None), (2200 << 20, 3100 << 20));
+        // ...and that cache is built in memory
+        let (seq, total) = ram_budgets(0, Some(2200), None);
+        assert!(seq > 0 && total >= seq);
 
         let dir = std::env::temp_dir().join(format!("ovasm-ram-cache-choice-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1792,11 +1820,10 @@ mod tests {
         }
         std::fs::write(&fq, fastq).unwrap();
         let inputs = std::slice::from_ref(&fq);
-        let (on_disk, _, _) = Replay::build_with_gate_sketch_within(&dir.join("disk"), inputs, Some((0, 0))).unwrap();
+        let (on_disk, _, _) = Replay::build_with_gate_sketch_within(&dir.join("disk"), inputs, Some((0, 0)), true).unwrap();
         assert!(!on_disk.is_in_memory() && !on_disk.has_qual_cache() && on_disk.ram_bytes() == 0);
         assert!(dir.join("disk/sequence.bin").exists());
-        let (in_ram, _, _) =
-            Replay::build_with_gate_sketch_within(&dir.join("ram"), inputs, Some((1 << 30, 2 << 30))).unwrap();
+        let (in_ram, _, _) = Replay::build_with_gate_sketch_within(&dir.join("ram"), inputs, TEST_RAM, true).unwrap();
         assert!(in_ram.is_in_memory() && in_ram.has_qual_cache());
         // the same reads either way
         let read = |cache: &Replay| -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -1807,6 +1834,14 @@ mod tests {
         };
         assert_eq!(read(&on_disk), read(&in_ram));
         assert_eq!(read(&on_disk).len(), 60);
+        // a sequence budget alone builds it in memory too
+        let (in_ram_seq, _, _) =
+            Replay::build_with_gate_sketch_within(&dir.join("ram-seq"), inputs, Some(ram_budgets(0, Some(64), None)), true).unwrap();
+        assert!(in_ram_seq.is_in_memory() && in_ram_seq.has_qual_cache());
+        // placeholder qualities: the sequences in memory, no qualities held
+        let (no_quals, _, _) = Replay::build_with_gate_sketch_within(&dir.join("ram-noq"), inputs, TEST_RAM, false).unwrap();
+        assert!(no_quals.is_in_memory() && !no_quals.has_qual_cache());
+        assert_eq!(read(&no_quals), read(&in_ram));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1874,7 +1909,7 @@ mod tests {
             all
         };
         let (mut cache, _, _) =
-            Replay::build_with_gate_sketch_within(&dir.join("cache"), std::slice::from_ref(&fq), Some((1 << 30, 2 << 30))).unwrap();
+            Replay::build_with_gate_sketch_within(&dir.join("cache"), std::slice::from_ref(&fq), TEST_RAM, true).unwrap();
         assert!(cache.is_in_memory());
         let want = read(&cache);
         // a file in the way: the spill fails, and the cache is still whole in memory
