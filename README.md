@@ -126,7 +126,7 @@ Every `ovasm run` writes `result/result.json` (schema `ovasm.result.v1`; `--json
 - `evidence.json` and `assessment.json`: per-junction spanning read support, copy numbers, conserved gene inventory and graph complexity;
 - `methylation.bed`, `reads.methylation.tsv` and `methylation.json` (when `--methylation` is enabled).
 
-A run that finishes (`complete` or `partial`) then removes its large recruitment intermediates (`recruit/numt_candidates.fastq`, the read pools of `recruit/source_candidates/` and the passes' files; tens of GB on a large library). The recruited reads `recruit/<organelle>.fastq`, every report and every smaller file stay; `--keep-intermediates` keeps everything, and a failed run keeps everything for debugging.
+A run whose status is `complete` or `partial` then removes the large recruitment intermediates it recorded (`recruit/numt_candidates.fastq`, the read pools of `recruit/source_candidates/` and the passes' files; tens of GB on a large library) and lists them in `summary.json` under `intermediates_removed`. The recruited reads `recruit/<organelle>.fastq`, every report and every smaller file stay; `--keep-intermediates` keeps everything, and a `failed` or `no_molecule` run keeps everything for debugging. Other runs' folders under the same `--out` are not touched.
 
 ---
 

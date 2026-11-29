@@ -3970,17 +3970,27 @@ const SHALLOW_CORRECTED_MAX_DEPTH: f64 = 10.0;
 /// The depth gate's organelle threshold for `shallow_gate_retry`, in multiples of the nuclear
 /// peak: half the default 3, still above the nucleus.
 const SHALLOW_GATE_FOLD: f64 = 1.5;
-/// Remove the large recomputable intermediates of a finished run under every `recruit/` folder of
-/// `out` (its rounds and any staged attempt's): `numt_candidates.fastq`, the passes' `.pass.*.fastq`,
-/// the `source_candidates/*.fastq` read pools and a leftover `input-cache/`. Returns the bytes
-/// removed. Kept: each organelle's recruited reads (`recruit/<organelle>.fastq`, a round's too: the
-/// reads its assembly was built from, which `run` reports and `reconstruct --target-reads`,
-/// `pan sharing` and graph re-assembly read again) and every other file (json, jsonl, tsv, fasta,
-/// gfa, logs). Links are removed, never followed.
+/// Remove the large recomputable intermediates this run recorded, and return them (paths as the
+/// run recorded them) with the bytes they took. Only the run's own recruitment folders are
+/// looked at: `<out>/recruit/` and its `round<N>/` folders, and the same under this process's
+/// staging folders (`<out>/.ovasm_run_<pid>[-n]/`, `RUN_DIR_PREFIX`; another process's are left
+/// alone). In each, the files its `recruit.json` names as `numt_output` and as the read pools of
+/// `source_candidates` (`mt_pt_shared_fastq`, `target_files[].fastq`), its targets' pass files
+/// (`.pass.<target>.fastq`) and its `input-cache/`, each only where it lies in that folder. Other
+/// runs under the same `--out` (another sample's folder, an old run's tree) are not walked. Links
+/// are removed, never followed.
+///
+/// Kept: each organelle's recruited reads (`recruit/<organelle>.fastq`, a round's too: the reads
+/// its assembly was built from, which `run` reports and `reconstruct --target-reads`,
+/// `pan sharing` and graph re-assembly read again), and every other file.
 ///
 /// A 9.2 Gb Galium aparine run kept 117 MB of these besides 183 MB of recruited reads, Carpobrotus
 /// edulis (12.7 Gb of HiFi) 42 GB besides 2.1 GB, and the data disks filled with them.
-pub(crate) fn remove_intermediates(out: &Path) -> Result<u64> {
+pub(crate) fn remove_intermediates(out: &Path) -> Result<(Vec<PathBuf>, u64)> {
+    remove_intermediates_of(out, std::process::id())
+}
+
+fn remove_intermediates_of(out: &Path, pid: u32) -> Result<(Vec<PathBuf>, u64)> {
     fn size(path: &Path) -> u64 {
         match fs::symlink_metadata(path) {
             Ok(m) if m.is_dir() => fs::read_dir(path)
@@ -3990,41 +4000,141 @@ pub(crate) fn remove_intermediates(out: &Path) -> Result<u64> {
             Err(_) => 0,
         }
     }
-    fn walk(dir: &Path, in_recruit: bool, freed: &mut u64) -> Result<()> {
-        let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
-        entries.sort_by_key(|e| e.file_name());
-        let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        for entry in entries {
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                let recruit = in_recruit || name == "recruit";
-                if in_recruit && name == "input-cache" {
-                    *freed += size(&path);
-                    fs::remove_dir_all(&path)?;
-                } else {
-                    walk(&path, recruit, freed)?;
+    /// `path` names a file of `dir` itself, or of its `sub` folder.
+    fn inside(dir: &Path, path: &Path, sub: Option<&str>) -> bool {
+        let (Some(parent), Ok(dir)) = (path.parent(), dir.canonicalize()) else {
+            return false;
+        };
+        let Ok(parent) = parent.canonicalize() else {
+            return false;
+        };
+        match sub {
+            None => parent == dir,
+            Some(s) => parent == dir.join(s),
+        }
+    }
+    fn recruit_dir(dir: &Path, removed: &mut Vec<PathBuf>, freed: &mut u64) -> Result<()> {
+        let mut files: Vec<PathBuf> = Vec::new();
+        if let Ok(text) = fs::read_to_string(dir.join("recruit.json")) {
+            let report: Value = serde_json::from_str(&text)
+                .with_context(|| format!("cannot read {}", dir.join("recruit.json").display()))?;
+            let named = |v: &Value| v.as_str().map(PathBuf::from);
+            if let Some(p) = named(&report["numt_output"]).filter(|p| inside(dir, p, None)) {
+                files.push(p);
+            }
+            let sc = &report["source_candidates"];
+            if let Some(p) = named(&sc["mt_pt_shared_fastq"]).filter(|p| inside(dir, p, Some("source_candidates"))) {
+                files.push(p);
+            }
+            for t in sc["target_files"].as_array().into_iter().flatten() {
+                if let Some(p) = named(&t["fastq"]).filter(|p| inside(dir, p, Some("source_candidates"))) {
+                    files.push(p);
                 }
-                continue;
             }
-            let fastq = name.ends_with(".fastq");
-            let intermediate = in_recruit
-                && fastq
-                && (name == "numt_candidates.fastq"
-                    || name.starts_with(".pass.")
-                    || dir_name == "source_candidates");
-            if intermediate {
-                *freed += fs::symlink_metadata(&path).map_or(0, |m| m.len());
-                fs::remove_file(&path)?;
+            for t in report["targets"].as_array().into_iter().flatten() {
+                if let Some(name) = t["name"].as_str() {
+                    files.push(crate::recruit::pass_path_of(dir, name));
+                }
             }
+        }
+        files.sort();
+        files.dedup();
+        for p in files {
+            if let Ok(m) = fs::symlink_metadata(&p) {
+                if !m.is_dir() {
+                    fs::remove_file(&p)?;
+                    *freed += m.len();
+                    removed.push(p);
+                }
+            }
+        }
+        let cache = dir.join("input-cache");
+        if fs::symlink_metadata(&cache).is_ok_and(|m| m.is_dir()) {
+            *freed += size(&cache);
+            fs::remove_dir_all(&cache)?;
+            removed.push(cache);
         }
         Ok(())
     }
-    let mut freed = 0u64;
-    if out.is_dir() {
-        walk(out, false, &mut freed)?;
+    fn run_tree(top: &Path, removed: &mut Vec<PathBuf>, freed: &mut u64) -> Result<()> {
+        let recruit = top.join("recruit");
+        if !fs::symlink_metadata(&recruit).is_ok_and(|m| m.is_dir()) {
+            return Ok(());
+        }
+        recruit_dir(&recruit, removed, freed)?;
+        let mut rounds: Vec<PathBuf> = fs::read_dir(&recruit)?
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.strip_prefix("round").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                    && e.file_type().is_ok_and(|t| t.is_dir())
+            })
+            .map(|e| e.path())
+            .collect();
+        rounds.sort();
+        for r in rounds {
+            recruit_dir(&r, removed, freed)?;
+        }
+        Ok(())
+    }
+    let (mut removed, mut freed) = (Vec::new(), 0u64);
+    if !out.is_dir() {
+        return Ok((removed, freed));
+    }
+    run_tree(out, &mut removed, &mut freed)?;
+    let own = format!("{RUN_DIR_PREFIX}{pid}");
+    let mut staged: Vec<PathBuf> = fs::read_dir(out)?
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            (name == own.as_str()
+                || name.strip_prefix(own.as_str()).and_then(|r| r.strip_prefix('-')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+                && e.file_type().is_ok_and(|t| t.is_dir())
+        })
+        .map(|e| e.path())
+        .collect();
+    staged.sort();
+    for dir in staged {
+        // an attempt's folder: its own recruitment, and an organelle's folder in it
+        run_tree(&dir, &mut removed, &mut freed)?;
+        for e in fs::read_dir(&dir)?.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                run_tree(&e.path(), &mut removed, &mut freed)?;
+            }
+        }
+    }
+    Ok((removed, freed))
+}
+
+/// After a run: when its `result.json` status is `complete` or `partial` and intermediates are not
+/// kept, remove them (`remove_intermediates`) and list them in `summary.json` as
+/// `intermediates_removed` (the report still names the paths they had). A `failed` or
+/// `no_molecule` run keeps everything for debugging. Returns the bytes removed.
+pub(crate) fn finish_intermediates(out: &Path, status: &str, keep: bool) -> Result<u64> {
+    if keep || !matches!(status, "complete" | "partial") {
+        return Ok(0);
+    }
+    let (removed, freed) = remove_intermediates(out)?;
+    if removed.is_empty() {
+        return Ok(0);
+    }
+    let summary = out.join("summary.json");
+    if let Ok(text) = fs::read_to_string(&summary) {
+        let mut report: Value = serde_json::from_str(&text)
+            .with_context(|| format!("cannot read {}", summary.display()))?;
+        if let Some(map) = report.as_object_mut() {
+            map.insert(
+                "intermediates_removed".into(),
+                json!({
+                    "paths": removed.iter().map(|p| path_str(p)).collect::<Vec<_>>(),
+                    "bytes": freed,
+                    "kept_with": "--keep-intermediates",
+                }),
+            );
+            write_json(&summary, &report)?;
+        }
     }
     Ok(freed)
 }
@@ -6025,68 +6135,132 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_finished_run_loses_its_recruitment_intermediates_and_keeps_its_results() {
-        let out = std::env::temp_dir().join(format!("ovasm-intermediates-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&out);
-        let gone = [
-            "recruit/numt_candidates.fastq",
-            "recruit/.pass.mitochondrion.fastq",
-            "recruit/.pass.plastid.fastq",
-            "recruit/source_candidates/mitochondrion.fastq",
-            "recruit/source_candidates/plastid.fastq",
-            "recruit/source_candidates/mt-pt-shared-reads.fastq",
-            "recruit/input-cache/sequence.bin",
-            "recruit/round1/numt_candidates.fastq",
-            "recruit/round2/source_candidates/plastid.fastq",
-            ".ovasm_run_1/k1001/recruit/numt_candidates.fastq",
-            "plastid/recruit/numt_candidates.fastq",
-        ];
-        let kept = [
-            "recruit/mitochondrion.fastq",
-            "recruit/plastid.fastq",
-            "recruit/recruit.json",
-            "recruit/source_candidates/summary.json",
-            "recruit/source_candidates/nuclear-insertion-candidates.jsonl",
-            "recruit/source_candidates/accepted-partial.json",
-            "recruit/round1/mitochondrion.fastq",
-            "recruit/round1/recruit.json",
-            "summary.json",
-            "result.json",
-            "molecules.fasta",
-            "organelle.gfa",
-            "mitochondrion/open_end_rescue/reads.fastq",
-            "source_candidates/mt-pt-shared-words.jsonl",
-            "protein-seeds/protein_seeds.mitochondrion.fasta",
-            "numt_candidates.fastq",
-        ];
-        let make = |out: &Path| {
-            for (i, f) in gone.iter().chain(&kept).enumerate() {
-                let p = out.join(f);
-                fs::create_dir_all(p.parent().unwrap()).unwrap();
-                fs::write(&p, vec![b'@'; 100 + i]).unwrap();
-            }
+    fn a_finished_run_loses_only_its_own_recorded_intermediates() {
+        let base = std::env::temp_dir().join(format!("ovasm-intermediates-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let out = base.join("run");
+        let write = |p: &Path, n: usize| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, vec![b'@'; n]).unwrap();
         };
-        make(&out);
-        let want: u64 = gone.iter().enumerate().map(|(i, _)| 100 + i as u64).sum();
-        assert_eq!(remove_intermediates(&out).unwrap(), want);
-        for f in gone {
-            assert!(!out.join(f).exists(), "{f} removed");
+        // a recruitment folder as recruit writes it, its recruit.json naming its files
+        let recruit_tree = |dir: &Path| {
+            let sc = dir.join("source_candidates");
+            for (f, n) in [
+                ("numt_candidates.fastq", 1000),
+                (".pass.mitochondrion.fastq", 300),
+                ("mitochondrion.fastq", 500),
+                ("plastid.fastq", 400),
+                ("recruit.json", 0),
+                ("source_candidates/mitochondrion.fastq", 200),
+                ("source_candidates/plastid.fastq", 100),
+                ("source_candidates/mt-pt-shared-reads.fastq", 50),
+                ("source_candidates/summary.json", 20),
+                ("source_candidates/nuclear-insertion-candidates.jsonl", 30),
+                ("input-cache/sequence.bin", 700),
+            ] {
+                write(&dir.join(f), n);
+            }
+            let report = json!({
+                "numt_output": dir.join("numt_candidates.fastq"),
+                "targets": [{"name": "mitochondrion"}, {"name": "plastid"}],
+                "outputs": [{"output": dir.join("mitochondrion.fastq")}, {"output": dir.join("plastid.fastq")}],
+                "source_candidates": {
+                    "mt_pt_shared_fastq": sc.join("mt-pt-shared-reads.fastq"),
+                    "original_merged_pool": dir.join("numt_candidates.fastq"),
+                    "target_files": [{"fastq": sc.join("mitochondrion.fastq")}, {"fastq": sc.join("plastid.fastq")}],
+                },
+            });
+            write_json(&dir.join("recruit.json"), &report).unwrap();
+        };
+        recruit_tree(&out.join("recruit"));
+        recruit_tree(&out.join("recruit/round2"));
+        let pid = 4242u32;
+        recruit_tree(&out.join(format!("{RUN_DIR_PREFIX}{pid}-1/recruit")));
+        // left alone: another process's staging folder, another sample's run, an old tree, and a
+        // recruit.json naming a file outside its folder
+        recruit_tree(&out.join(format!("{RUN_DIR_PREFIX}{}/recruit", pid + 1)));
+        recruit_tree(&out.join("other-sample/recruit"));
+        recruit_tree(&out.join("old/recruit/round1"));
+        write(&base.join("elsewhere.fastq"), 10);
+        let stray = out.join("recruit/round3");
+        write(&stray.join("x"), 1);
+        write_json(&stray.join("recruit.json"), &json!({"numt_output": base.join("elsewhere.fastq")})).unwrap();
+        let (removed, freed) = remove_intermediates_of(&out, pid).unwrap();
+        let ours = |dir: &Path| {
+            vec![
+                dir.join("numt_candidates.fastq"),
+                dir.join(".pass.mitochondrion.fastq"),
+                dir.join("source_candidates/mitochondrion.fastq"),
+                dir.join("source_candidates/plastid.fastq"),
+                dir.join("source_candidates/mt-pt-shared-reads.fastq"),
+                dir.join("input-cache"),
+            ]
+        };
+        let mut want: Vec<PathBuf> = Vec::new();
+        for d in [out.join("recruit"), out.join("recruit/round2"), out.join(format!("{RUN_DIR_PREFIX}{pid}-1/recruit"))] {
+            want.extend(ours(&d));
         }
-        assert!(!out.join("recruit/input-cache").exists());
-        for (i, f) in kept.iter().enumerate() {
-            assert_eq!(fs::read(out.join(f)).unwrap().len(), 100 + gone.len() + i, "{f} kept as it was");
+        let mut got = removed.clone();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(freed, 3 * (1000 + 300 + 200 + 100 + 50 + 700));
+        for p in &want {
+            assert!(fs::symlink_metadata(p).is_err(), "{} removed", p.display());
         }
-        // a second time there is nothing left to remove, and a missing folder is no error
-        assert_eq!(remove_intermediates(&out).unwrap(), 0);
-        assert_eq!(remove_intermediates(&out.join("absent")).unwrap(), 0);
+        for d in [out.join("recruit"), out.join("recruit/round2")] {
+            for f in ["mitochondrion.fastq", "plastid.fastq", "recruit.json", "source_candidates/summary.json", "source_candidates/nuclear-insertion-candidates.jsonl"] {
+                assert!(d.join(f).exists(), "{} kept", d.join(f).display());
+            }
+        }
+        for d in [out.join(format!("{RUN_DIR_PREFIX}{}/recruit", pid + 1)), out.join("other-sample/recruit"), out.join("old/recruit/round1")] {
+            for f in ["numt_candidates.fastq", ".pass.mitochondrion.fastq", "source_candidates/plastid.fastq", "input-cache/sequence.bin"] {
+                assert!(d.join(f).exists(), "{} untouched", d.join(f).display());
+            }
+        }
+        assert!(base.join("elsewhere.fastq").exists(), "a path outside the folder is not removed");
+        // nothing left of ours a second time; a missing folder is no error
+        assert_eq!(remove_intermediates_of(&out, pid).unwrap().1, 0);
+        assert_eq!(remove_intermediates_of(&base.join("absent"), pid).unwrap().1, 0);
         // a link is removed, not what it points at
         #[cfg(unix)]
         {
-            let target = out.join("elsewhere.fastq");
+            let target = base.join("target.fastq");
             fs::write(&target, b"@x").unwrap();
             std::os::unix::fs::symlink(&target, out.join("recruit/numt_candidates.fastq")).unwrap();
-            remove_intermediates(&out).unwrap();
-            assert!(target.exists() && !out.join("recruit/numt_candidates.fastq").exists());
+            remove_intermediates_of(&out, pid).unwrap();
+            assert!(target.exists() && fs::symlink_metadata(out.join("recruit/numt_candidates.fastq")).is_err());
+        }
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn only_a_complete_or_partial_run_removes_intermediates_and_says_so() {
+        let out = std::env::temp_dir().join(format!("ovasm-finish-intermediates-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out);
+        let numt = out.join("recruit/numt_candidates.fastq");
+        let make = || {
+            fs::create_dir_all(out.join("recruit")).unwrap();
+            fs::write(&numt, b"@r\nA\n+\nI\n").unwrap();
+            fs::write(out.join("recruit/mitochondrion.fastq"), b"@m\nA\n+\nI\n").unwrap();
+            write_json(&out.join("recruit/recruit.json"), &json!({"numt_output": numt})).unwrap();
+            write_json(&out.join("summary.json"), &json!({"backend": "ovasm"})).unwrap();
+        };
+        for status in ["failed", "no_molecule", "", "complete", "partial"] {
+            make();
+            assert_eq!(finish_intermediates(&out, status, true).unwrap(), 0, "--keep-intermediates keeps them ({status})");
+            assert!(numt.exists());
+            let freed = finish_intermediates(&out, status, false).unwrap();
+            let summary: Value = serde_json::from_str(&fs::read_to_string(out.join("summary.json")).unwrap()).unwrap();
+            if matches!(status, "complete" | "partial") {
+                assert!(freed > 0 && !numt.exists(), "{status}: removed");
+                assert_eq!(summary["intermediates_removed"]["paths"][0], path_str(&numt));
+            } else {
+                assert!(freed == 0 && numt.exists(), "{status}: kept for debugging");
+                assert!(summary.get("intermediates_removed").is_none());
+            }
+            assert!(out.join("recruit/mitochondrion.fastq").exists());
         }
         fs::remove_dir_all(&out).ok();
     }
@@ -6121,6 +6295,7 @@ mod tests {
     /// linearization.json and evidence.json included, and every report names `--out`; when the
     /// second attempt fails after writing part of its files, the same. The second stays when it
     /// is preferred, whole.
+
     #[test]
     fn shallow_retry_runs_for_a_few_linear_molecules_only() {
         assert_eq!(shallow_retry_plan(0), RetryPlan::NotNeeded);

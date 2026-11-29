@@ -967,6 +967,11 @@ pub(crate) fn pre_downsample_path(out_dir: &Path, target: &str) -> PathBuf {
     out_dir.join(format!("pre-downsample-{target}.fastq"))
 }
 
+/// The pass file of `target` in a recruitment folder (`pass_path`), for the run's cleanup.
+pub(crate) fn pass_path_of(out_dir: &Path, target: &str) -> PathBuf {
+    pass_path(out_dir, target)
+}
+
 fn pass_path(out_dir: &Path, target: &str) -> PathBuf {
     out_dir.join(format!(".pass.{target}.fastq"))
 }

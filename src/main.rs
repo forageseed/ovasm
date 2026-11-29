@@ -911,9 +911,10 @@ struct RunArgs {
     no_recruit_cache: bool,
     /// Keep the recruitment intermediates of a finished run: recruit/numt_candidates.fastq, the
     /// read pools of recruit/source_candidates/ and the passes' files (tens of GB on a large
-    /// library). By default a run that finishes (complete or partial) removes them after writing
-    /// its results; the recruited reads (recruit/<organelle>.fastq), every report and every
-    /// smaller file stay, and a failed run keeps everything.
+    /// library). By default a run whose status is complete or partial removes those it recorded
+    /// after writing its results and lists them in summary.json (intermediates_removed); the
+    /// recruited reads (recruit/<organelle>.fastq), every report and every smaller file stay, and
+    /// a failed or no_molecule run keeps everything.
     #[arg(long)]
     keep_intermediates: bool,
     /// Keep the HiFi recruitment cache (the reads' packed sequences and their qualities) in up
@@ -923,7 +924,8 @@ struct RunArgs {
     /// results are the same either way. OVASM_REPLAY_TOTAL_RAM_MB and OVASM_REPLAY_RAM_MB
     /// (megabytes; all, and the sequences' share) override it; OVASM_REPLAY_RAM_MB alone raises
     /// the total to 31/22 of it when that is more. With --placeholder-qualities no qualities are
-    /// held.
+    /// held, and the cache is written to disk for the later steps that reread it: a disk too
+    /// full for it then stops the run with that error.
     #[arg(long, default_value_t = 0.0, value_name = "GiB", hide_short_help = true)]
     ram_cache_gb: f64,
     /// Write placeholder FASTQ qualities ('I', Phred Q40) for the recruited reads instead of
@@ -1495,7 +1497,14 @@ fn run(mut args: RunArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&result)?);
     }
     let report = report?;
-    finish_intermediates(&out, keep_intermediates)?;
+    let status = result["status"].as_str().unwrap_or("failed");
+    let freed = pipeline::finish_intermediates(&out, status, keep_intermediates)?;
+    if freed > 0 {
+        eprintln!(
+            "[ovasm] run: removed {:.2} GB of recruitment intermediates, listed in summary.json (--keep-intermediates keeps them)",
+            freed as f64 / 1e9
+        );
+    }
     eprintln!(
         "[ovasm] run: {} -> {}; peak RSS {}",
         result["status"].as_str().unwrap_or(""),
@@ -1504,22 +1513,6 @@ fn run(mut args: RunArgs) -> Result<()> {
             .as_f64()
             .map_or("n/a".into(), |m| format!("{m:.0} MB"))
     );
-    Ok(())
-}
-
-/// After a run that finished: remove its recruitment intermediates (`pipeline::remove_intermediates`)
-/// unless `--keep-intermediates`.
-fn finish_intermediates(out: &Path, keep: bool) -> Result<()> {
-    if keep {
-        return Ok(());
-    }
-    let freed = pipeline::remove_intermediates(out)?;
-    if freed > 0 {
-        eprintln!(
-            "[ovasm] run: removed {:.2} GB of recruitment intermediates (--keep-intermediates keeps them)",
-            freed as f64 / 1e9
-        );
-    }
     Ok(())
 }
 
@@ -3399,18 +3392,6 @@ mod tests {
         // intermediates go at the end of a run unless asked for
         assert!(!hifi(&[]).keep_intermediates);
         assert!(hifi(&["--keep-intermediates"]).keep_intermediates);
-        let out = std::env::temp_dir().join(format!("ovasm-keep-intermediates-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&out);
-        std::fs::create_dir_all(out.join("recruit")).unwrap();
-        for f in ["recruit/numt_candidates.fastq", "recruit/mitochondrion.fastq"] {
-            std::fs::write(out.join(f), b"@r\nA\n+\nI\n").unwrap();
-        }
-        super::finish_intermediates(&out, true).unwrap();
-        assert!(out.join("recruit/numt_candidates.fastq").exists(), "--keep-intermediates keeps them");
-        super::finish_intermediates(&out, false).unwrap();
-        assert!(!out.join("recruit/numt_candidates.fastq").exists(), "removed by default");
-        assert!(out.join("recruit/mitochondrion.fastq").exists(), "the recruited reads stay");
-        std::fs::remove_dir_all(&out).ok();
         // the old opt-in flag still parses and changes nothing
         let a = hifi(&["--keep-recruit-qualities"]);
         assert!(a.keep_recruit_qualities && !a.placeholder_qualities);
