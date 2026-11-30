@@ -2779,9 +2779,18 @@ fn shallow_cover_targets(
         .collect()
 }
 
-/// Most a target's recruited bases may grow in a pass after the first scanned at the lowered
-/// cover (the pass before is then at it too): Carex laevigata d1 grew 1.2-1.4x a pass after the
-/// jump the cover itself makes (1.65 to 8-10 Mb), Potentilla anserina 1.0-1.1x.
+/// Passes from the first scanned at the lowered cover that are not judged for growth: the cover's
+/// own gain takes two passes to come in, the bait of the first reaching the islands the reads of
+/// the second join (Carex laevigata d1: 157 reads, then 429, then 942, then 1,314).
+const RELAXED_FREE_PASSES: usize = 2;
+
+/// Most a target's recruited bases may grow in a later pass at the lowered cover
+/// (`RELAXED_FREE_PASSES`). Carex laevigata d1, whose 2,945 reads are the genome's, grew 1.39x at
+/// most in a pass after the first two (1,314 reads after 942, 1,602 after 1,314, then under
+/// 1.13x; the run's passes 12-13, a new stretch reached, 1.13x), Potentilla anserina 1.0-1.1x.
+/// A pass that doubles is the bait leaving the genome. Rolled back by the existing rollback
+/// (`AcceptedBait`); seen end to end on Carex d1 with a first guard that judged the pass after
+/// the jump (2.2x there), which the run restored to its 429 reads.
 const RELAXED_MAX_GROWTH: u64 = 2;
 
 fn relaxed_overgrown(previous: u64, current: u64) -> bool {
@@ -4227,7 +4236,7 @@ pub(crate) fn run_with_options_and_gate(
 
         // Inspect the trial before letting it change depth, seed the frontier, or
         // bootstrap another round. An enlarged bait is not independent evidence.
-        let relaxed_prior = relaxed_since.is_some_and(|s| it > s);
+        let relaxed_prior = relaxed_since.is_some_and(|s| it >= s + RELAXED_FREE_PASSES);
         let guarded = accepted_bait.is_some() && (growth_guard_active(gate.as_ref()) || relaxed_prior);
         if let (Some(prior), Some(anchors), true) = (&result, &anchors, guarded) {
             let rejected: Vec<_> = (0..n_targets).filter_map(|t| {
