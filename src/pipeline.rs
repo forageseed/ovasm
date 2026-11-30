@@ -247,15 +247,16 @@ impl Argv {
 
     /// Run the subcommand in this process. Its thread pool is the one `ovasm run` set up.
     pub(crate) fn run(self) -> Result<()> {
-        let name = self.0[1..3].iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
+        let stage = self.0[2].to_string_lossy();
+        let name = format!("{} {stage}", self.0[1].to_string_lossy());
         let argv = self.0.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        crate::run_log::detail(format_args!("[ovasm::subcommand] CMD: {}", crate::run_log::command(&argv)));
+        crate::run_log::detail(format_args!("[ovasm:{stage}] start | CMD: {}", crate::run_log::command(&argv)));
         let started = Instant::now();
         let cli = crate::Cli::try_parse_from(&self.0)
             .map_err(|e| anyhow!("internal: bad arguments for `ovasm {name}`: {e}"))?;
         let result = crate::dispatch(cli.command).with_context(|| format!("`ovasm {name}` failed"));
         crate::run_log::detail(format_args!(
-            "[ovasm::subcommand] {name} | {} | wall: {}",
+            "[ovasm:{stage}] {} | wall: {}",
             if result.is_ok() { "done" } else { "failed" },
             crate::run_log::elapsed(started.elapsed().as_secs_f64())
         ));
@@ -889,14 +890,24 @@ impl Attempts for GraphAttempts<'_> {
         let t_flt = Instant::now();
         let (graph, total_length, unitigs) = match self.filter {
             Some(f) => {
+                let stage = StageGuard::start("filter");
                 let kept = f.keep_target(&graph, &filtered, &components_json, self.finished_plastid_words)?;
+                stage.finish_with(json!({
+                    "graph": file_name(&filtered),
+                    "kept_bp": kept.kept_length,
+                    "kept_segments": kept.kept_segments,
+                    "report": file_name(&components_json),
+                }));
                 (filtered, kept.kept_length as u64, kept.kept_segments)
             }
-            None => (
-                graph,
-                assembly["total_length"].as_u64().unwrap_or(0),
-                assembly["unitigs"].as_u64().unwrap_or(0) as usize,
-            ),
+            None => {
+                crate::run_log::detail(format_args!("[ovasm:filter] skipped | no component filter for this attempt"));
+                (
+                    graph,
+                    assembly["total_length"].as_u64().unwrap_or(0),
+                    assembly["unitigs"].as_u64().unwrap_or(0) as usize,
+                )
+            }
         };
         let filter_seconds = t_flt.elapsed().as_secs_f64();
         let open_ends = crate::assemble::open_ends(&graph);
@@ -904,7 +915,8 @@ impl Attempts for GraphAttempts<'_> {
             // nothing over the node threshold at this k: no molecule, and the ladder goes on
             // (`solve linearize` refuses an empty graph)
             let k = assembly["k"].as_u64().context("assembly.json has no k")? as usize;
-            let rec = attempt_guard.finish();
+            crate::run_log::detail(format_args!("[ovasm:linearize] skipped | k: {k} | assembly graph is empty"));
+            let rec = attempt_guard.finish_with(json!({"k": k, "graph_bp": 0, "accepted": false}));
             self.profiles.borrow_mut().push(AttemptProfile {
                 k,
                 elapsed_seconds: rec.elapsed_seconds,
@@ -5552,7 +5564,7 @@ fn assemble_organelle(
         }
     };
     crate::run_log::detail(format_args!(
-        "[ovasm::selection] {organelle} | status: {status} | reason: {} | k: {} | graph: {} | +         supported links: {}/{} | decisive: {} | molecule lengths: {} bp | unresolved paths: {}",
+        "[ovasm:linearize] selected | {organelle} | status: {status} | reason: {} | k: {} | graph: {} | supported links: {}/{} | decisive: {} | molecule lengths: {} bp | unresolved paths: {}",
         if status_reason.is_empty() { status } else { &status_reason },
         ladder.result().k,
         linear["graph"].as_str().unwrap_or_else(|| graph.to_str().unwrap_or("unavailable")),
@@ -5830,7 +5842,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
     let pipeline_guard = StageGuard::start("pipeline");
     validate(cfg)?;
     crate::run_log::detail(format_args!(
-        "[ovasm::run] {:?} | {:?} | {:?} | {:?} mode | lineage: {} | threads: {} | +         input files: {} | sample: {}",
+        "[ovasm:run] {:?} | {:?} | {:?} | {:?} mode | lineage: {} | threads: {} | input files: {} | sample: {}",
         cfg.read_type, cfg.read_set, cfg.organelle, cfg.mode, cfg.seed_lineage.name(),
         rayon::current_num_threads(), cfg.reads.len(), cfg.sample.as_deref().unwrap_or("unlabeled")
     ));

@@ -154,11 +154,11 @@ pub(crate) fn finish(status: &str) -> Option<Timing> {
         peak_rss_mib: crate::metrics::vm_hwm_mb(),
         log_written: false,
     };
-    let message = format!("[ovasm] Assembly finished ({status}) in {}", timing.elapsed);
+    let message = format!("[ovasm:main] Assembly finished ({status}) in {}", timing.elapsed);
     run.line(&timing.end_time_utc, &message);
     std::eprintln!("{message}");
     let resources = format!(
-        "[ovasm::main] Real time: {} | CPU: {} | Peak RSS: {}",
+        "[ovasm:main] Real time: {} | CPU: {} | Peak RSS: {}",
         timing.elapsed, duration(timing.cpu_seconds), memory(timing.peak_rss_mib)
     );
     run.line(&timing.end_time_utc, &resources);
@@ -187,13 +187,13 @@ pub(crate) fn record(out: &Path, work: impl FnOnce() -> Result<()>) -> Result<()
             }
         };
         let mut run = ActiveRun { file, start_time_utc: at.clone(), clock, cpu_start, timing: None };
-        run.line(&at, &format!("[ovasm] Assembly started | PID {}", std::process::id()));
-        let cmd = format!("[ovasm::main] CMD: {}", command(&arguments()));
+        run.line(&at, &format!("[ovasm:main] Assembly started | PID {}", std::process::id()));
+        let cmd = format!("[ovasm:main] CMD: {}", command(&arguments()));
         run.line(&at, &cmd);
         std::eprintln!("{cmd}");
         let cwd = std::env::current_dir().ok();
         run.line(&at, &format!(
-            "[ovasm::main] Build: {} | commit: {} | modified source: {} | {}-{} | cwd: {}",
+            "[ovasm:main] Build: {} | commit: {} | modified source: {} | {}-{} | cwd: {}",
             env!("CARGO_PKG_VERSION"), BUILD_COMMIT.unwrap_or("unavailable"),
             BUILD_DIRTY.unwrap_or("unavailable"), std::env::consts::OS, std::env::consts::ARCH,
             cwd.as_deref().map_or_else(|| "unavailable".into(), |p| p.display().to_string()),

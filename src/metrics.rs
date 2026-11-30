@@ -201,7 +201,7 @@ pub struct StageGuard {
 impl StageGuard {
     pub fn start(stage: impl Into<String>) -> Self {
         let stage = stage.into();
-        crate::run_log::detail(format_args!("[ovasm::stage] {stage} | start"));
+        crate::run_log::detail(format_args!("[ovasm:{stage}] start"));
         let initial_kb = vm_rss_kb().unwrap_or(0);
         let peak_kb = Arc::new(AtomicU64::new(initial_kb));
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
@@ -274,12 +274,12 @@ impl StageGuard {
             detail,
         };
         crate::run_log::detail(format_args!(
-            "[ovasm::stage] {} | done | wall: {} | CPU: {} | sampled RSS peak: {}",
+            "[ovasm:{}] done | wall: {} | CPU: {} | sampled RSS peak: {}",
             record.stage, crate::run_log::elapsed(record.elapsed_seconds),
             crate::run_log::duration(record.cpu_seconds), crate::run_log::memory(record.stage_peak_rss_mb)
         ));
         if let Some(detail) = &record.detail {
-            crate::run_log::detail(format_args!("[ovasm::stage] {} | counters: {detail}", record.stage));
+            crate::run_log::detail(format_args!("[ovasm:{}] counters: {detail}", record.stage));
         }
         record
     }
@@ -290,7 +290,7 @@ impl Drop for StageGuard {
         self.shutdown();
         if !self.stage.is_empty() {
             crate::run_log::detail(format_args!(
-                "[ovasm::stage] {} | interrupted | wall: {}",
+                "[ovasm:{}] interrupted | wall: {}",
                 self.stage, crate::run_log::elapsed(self.start.elapsed().as_secs_f64())
             ));
         }

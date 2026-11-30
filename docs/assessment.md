@@ -5,7 +5,9 @@ workflow, shows the command, start time, finish time and run status, lists
 representative and candidate sequences, and tabulates the length and k-mer
 depth of each exported graph tig. `ovasm.log` starts with the full command,
 working directory, package version, and Git source revision when available.
-Each line has a UTC timestamp. Stage records include elapsed time, CPU time,
+Each line has a UTC timestamp. Module events such as `[ovasm:filter]` show
+when the module starts, finishes, is skipped, or is interrupted. Stage records
+include elapsed time, CPU time,
 sampled peak resident memory, and available counters. The log also records
 recruitment passes, the k attempts, the selected graph, and the run outcome.
 The final resource summary uses process CPU time and the OS process high-water

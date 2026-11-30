@@ -165,19 +165,19 @@ fn build_profile(out: &Path, report: &Result<Value>, total_seconds: f64, total_c
 
 fn log_outcome(organelles: &[Value], error: Option<&str>) {
     if let Some(error) = error {
-        crate::run_log::detail(format_args!("[ovasm::result] error: {error}"));
+        crate::run_log::detail(format_args!("[ovasm:result] error: {error}"));
     }
     for organelle in organelles {
         let name = organelle["organelle"].as_str().unwrap_or("organelle");
         let status = organelle["status"].as_str().unwrap_or("failed");
         let output = &organelle["files"];
         crate::run_log::detail(format_args!(
-            "[ovasm::result] {name} | status: {status} | k: {} | molecules: {} | total: {} bp | files: {output}",
+            "[ovasm:result] {name} | status: {status} | k: {} | molecules: {} | total: {} bp | files: {output}",
             organelle["k"], organelle["molecules"].as_array().map_or(0, Vec::len),
             organelle["total_length"]
         ));
         for warning in organelle["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            crate::run_log::detail(format_args!("[ovasm::result] {name} | warning: {warning}"));
+            crate::run_log::detail(format_args!("[ovasm:result] {name} | warning: {warning}"));
         }
     }
 }

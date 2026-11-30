@@ -1905,7 +1905,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
     }
     let pipeline_name = if short.is_some() { "hybrid" } else { "ont" };
     crate::run_log::detail(format_args!(
-        "[ovasm::run] {pipeline_name} | {:?} | {:?} | {:?} mode | lineage: {} | +         threads: {} | long-read input files: {} | short-read input files: {}",
+        "[ovasm:run] {pipeline_name} | {:?} | {:?} | {:?} mode | lineage: {} | threads: {} | long-read input files: {} | short-read input files: {}",
         o.read_set, o.organelle, o.mode, o.lineage.name(), rayon::current_num_threads(),
         long.len(), short.as_ref().map_or(0, |s| s.reads.len())
     ));
