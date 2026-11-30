@@ -10249,6 +10249,27 @@ mod tests {
                 .collect()
         };
         let cut = recs.len() * 92 / 100;
+        // The first reads of the later batches (the second batch of the first file, and the second
+        // file) are fixed to reads whose calls differ from their neighbours' and that no bait
+        // change touches: a call taken from the neighbouring read is then plainly wrong.
+        let mut acc = 0usize;
+        let boundary = recs[..cut]
+            .iter()
+            .position(|r| {
+                acc += r.1.len();
+                acc >= BATCH_BASES
+            })
+            .unwrap();
+        for (at, kinds) in [(boundary, "mpj"), (cut - 1, "jpm"), (cut, "pmj")] {
+            for (k, kind) in kinds.chars().enumerate() {
+                let seq = match kind {
+                    'm' => m_seq[..1_400].to_vec(),
+                    'p' => p_seq[..1_400].to_vec(),
+                    _ => pseudo_random(2_000, 90_000 + at as u64 + k as u64),
+                };
+                recs[at + k] = (format!("mark{at}_{k}"), seq);
+            }
+        }
         let first_bases: usize = recs[..cut].iter().map(|r| r.1.len()).sum();
         assert!(first_bases > BATCH_BASES, "the first file is more than one batch: {first_bases}");
         let dir = std::env::temp_dir().join(format!("ovasm-stream-meta-multi-{}", std::process::id()));
@@ -10332,12 +10353,41 @@ mod tests {
             v
         };
 
+        // every read as the scan sees it, in its order
+        let order: Vec<crate::replay::Entry> = {
+            let (rx, reader) = crate::replay::source_batches(&inputs);
+            let all = rx.into_iter().flatten().collect();
+            reader.join().unwrap().unwrap();
+            all
+        };
+        // after a pass, read by read: the cache and the streaming run hold the same call, bound and
+        // flank mask, and the call is the one a fresh classification of that read gives
+        let check_reads = |cache: &crate::replay::Replay, meta: &StreamMeta, bait: &BaitSet, label: &str| {
+            assert_eq!(cache.calls.len(), order.len(), "{label}");
+            assert_eq!(meta.len(), order.len(), "{label}");
+            for (i, e) in order.iter().enumerate() {
+                let (call, bound, extra) = meta.get(i);
+                assert_eq!(
+                    (cache.calls[i], cache.cover_bounds[i], cache.extra_partial[i]),
+                    (call, bound, extra),
+                    "{label}: read {} ({i}) cache vs streaming",
+                    String::from_utf8_lossy(&e.rec.id)
+                );
+                assert_eq!(
+                    call,
+                    classify_with(&e.rec.seq, bait, &p, None).0,
+                    "{label}: read {} ({i}) vs a fresh classification",
+                    String::from_utf8_lossy(&e.rec.id)
+                );
+            }
+        };
         let mut cache = crate::replay::Replay::new(&dir.join("cache")).unwrap();
         let mut meta = StreamMeta::default();
         let (mut bc, mut bs) = (new_bait(), new_bait());
         let first_c = pass(&bc, Some(&mut cache), None, None);
         let first_s = pass(&bs, None, Some(&mut meta), None);
         assert_eq!(snap(&first_c), snap(&first_s), "first pass");
+        check_reads(&cache, &meta, &bs, "pass 1");
         assert_eq!(meta.len() as u64, first_s.reads);
         assert!(first_s.numt.reads > 0, "NUMT candidates");
         assert!(first_s.multi_target > 0, "reads of both targets");
@@ -10348,6 +10398,7 @@ mod tests {
             let res_c = pass(&bc, Some(&mut cache), None, Some(&dc));
             let res_s = pass(&bs, None, Some(&mut meta), Some(&ds));
             assert_eq!(snap(&res_c), snap(&res_s), "pass {}", step + 1);
+            check_reads(&cache, &meta, &bs, &format!("pass {}", step + 1));
             assert!(res_s.reclassified > 0 && res_s.reclassified < res_s.reads, "an incremental pass: {}", res_s.reclassified);
             assert!(res_s.frontier.iter().any(|f| !f.reads().is_empty()), "a frontier in pass {}: {:?}", step + 1, snap(&res_s));
         }
