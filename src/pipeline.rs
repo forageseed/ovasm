@@ -4663,7 +4663,6 @@ fn assemble_organelle(
     finished_plastid: Option<&FinishedPlastid<'_>>,
     retained_replay_dir: Option<&Path>,
 ) -> Result<Value> {
-    let t0 = Instant::now();
     let overall_guard = StageGuard::start(format!("{organelle}:assembly"));
     let mut stage_profiles: Vec<StageRecord> = Vec::new();
     let attempt_profiles = std::cell::RefCell::new(Vec::new());
@@ -5427,7 +5426,6 @@ fn assemble_organelle(
     if low_copy.as_ref().is_some_and(|j| j.summary["low_confidence"]["count"].as_u64() > Some(0)) {
         files.insert("low_confidence_fasta".into(), path_str(&dir.join(crate::low_copy::LOW_CONFIDENCE_FASTA)));
     }
-    let overall = overall_guard.finish();
     let mut report = json!({
         "backend": "ovasm",
         "organelle": organelle,
@@ -5508,11 +5506,8 @@ fn assemble_organelle(
         "replicates": replicates,
         "sample": cfg.sample,
         "files": files,
-        "elapsed_seconds": t0.elapsed().as_secs_f64(),
         "peak_rss_mb": peak_rss_mb(),
     });
-    report["cpu_seconds"] = json!(overall.cpu_seconds);
-    report["stage_peak_rss_mb"] = json!(overall.stage_peak_rss_mb);
     report["stage_profiles"] = json!(stage_profiles);
     report["attempt_profiles"] = json!(*attempt_profiles.borrow());
     if dir == cfg.out {
@@ -5601,6 +5596,10 @@ fn assemble_organelle(
     }
     report["status"] = json!(status);
     report["status_reason"] = json!(status_reason);
+    let timing = overall_guard.finish();
+    report["elapsed_seconds"] = json!(timing.elapsed_seconds);
+    report["cpu_seconds"] = json!(timing.cpu_seconds);
+    report["stage_peak_rss_mb"] = json!(timing.stage_peak_rss_mb);
     write_json(&dir.join("summary.json"), &report)?;
     let mut message = format!(
         "{organelle}: {} representative molecules; supported links {}/{n_links}; decisive={}",
