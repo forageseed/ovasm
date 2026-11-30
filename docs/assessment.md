@@ -12,7 +12,9 @@ sampled peak resident memory, and available counters. The log also records
 recruitment passes, the k attempts, the selected graph, and the run outcome.
 The final resource summary uses process CPU time and the OS process high-water
 mark for resident memory. Durations use seconds, minutes above five minutes,
-and hours, minutes, and seconds above one hour. Reusing an output directory
+and hours, minutes, and seconds above one hour. For dual-organelle runs,
+each organelle's assembly has its own duration. Shared recruitment and
+total run time are recorded once per run. Reusing an output directory
 appends the new run to its log.
 
 ## Repeat pairing evidence from original reads

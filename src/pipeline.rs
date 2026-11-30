@@ -4664,7 +4664,7 @@ fn assemble_organelle(
     retained_replay_dir: Option<&Path>,
 ) -> Result<Value> {
     let t0 = Instant::now();
-    let overall_guard = StageGuard::start(format!("assemble_{organelle}"));
+    let overall_guard = StageGuard::start(format!("{organelle}:assembly"));
     let mut stage_profiles: Vec<StageRecord> = Vec::new();
     let attempt_profiles = std::cell::RefCell::new(Vec::new());
     fs::create_dir_all(dir)?;
@@ -5912,7 +5912,11 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
             if cfg.recruit == RecruitBy::Discover && !cfg.seeds.is_empty() {
                 log("note: --seeds are not used with --recruit discover");
             }
-            let rec_guard = StageGuard::start("recruit");
+            let rec_guard = StageGuard::start(if organelles.len() > 1 {
+                "shared_recruitment"
+            } else {
+                "organelle_recruitment"
+            });
             let r = recruit_all(cfg, organelles, &mut files, &mut shared_gate, &mut plastid_bait)?;
             recruit_profile = Some(rec_guard.finish());
             crate::metrics::trim_allocator();

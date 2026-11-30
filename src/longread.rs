@@ -1958,6 +1958,8 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
 
     let mut reads: BTreeMap<&'static str, Result<Reads>> = BTreeMap::new();
     let mut files = BTreeMap::new();
+    let mut recruitment_stages = Vec::new();
+    let recruitment_stage = if single.is_some() { "organelle_recruitment" } else { "shared_recruitment" };
     match o.read_set {
         ReadSet::Target => {
             let organelle = organelles[0];
@@ -2045,7 +2047,9 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                 for (name, p) in &seed_reads {
                     argv = argv.opt("--seed-reads", seed_spec(name, p));
                 }
+                let stage = crate::metrics::StageGuard::start(recruitment_stage);
                 argv.run()?;
+                recruitment_stages.push(stage.finish_with(json!({"read_type": "long", "round": round})));
                 files.insert(format!("recruitment_round{round}"), path_str(&dir.join("recruit.json")));
                 let report = read_json(&dir.join("recruit.json"))?;
                 let mut grown = Vec::new();
@@ -2313,7 +2317,9 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
             }
         }
         if baited > 0 {
+            let stage = crate::metrics::StageGuard::start(recruitment_stage);
             argv.run()?;
+            recruitment_stages.push(stage.finish_with(json!({"read_type": "short"})));
             files.insert("short_read_recruitment".into(), path_str(&dir.join("recruit.json")));
             let report = read_json(&dir.join("recruit.json"))?;
             for &organelle in organelles {
@@ -2388,10 +2394,15 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
     if let Some(organelle) = single {
         return Ok(results.remove(organelle).expect("the one organelle"));
     }
+    let recruit_profile = (!recruitment_stages.is_empty()).then(|| json!({
+        "elapsed_seconds": recruitment_stages.iter().map(|r| r.elapsed_seconds).sum::<f64>(),
+        "stages": recruitment_stages,
+    }));
     let report = json!({
         "backend": "ovasm",
         "pipeline": pipeline_name,
         "organelles": results,
+        "recruit_profile": recruit_profile,
         "cross_organelle_candidates": crate::retained::cross_organelle(&o.out, &o.out, crate::kmer::MAX_K)?,
         "failed": failed,
         "elapsed_seconds": t0.elapsed().as_secs_f64(),
@@ -2490,6 +2501,7 @@ fn assemble(
     high_error: Option<&str>,
     t0: Instant,
 ) -> Result<Value> {
+    let timer = crate::metrics::StageGuard::start(format!("{organelle}:corrected_assembly"));
     let organelle_choice = match organelle {
         "mitochondrion" => OrganelleChoice::Mitochondrion,
         _ => OrganelleChoice::Plastid,
@@ -2661,6 +2673,10 @@ fn assemble(
     );
     s.insert("short_read_evidence".into(), short_evidence);
     s.insert("homopolymer_polish".into(), polish);
+    let timing = timer.finish();
+    s.insert("assembly_wall_seconds".into(), timing.elapsed_seconds.into());
+    s.insert("assembly_cpu_seconds".into(), timing.cpu_seconds.into());
+    s.insert("assembly_sampled_rss_mib".into(), timing.stage_peak_rss_mb.into());
     s.insert("total_elapsed_seconds".into(), t0.elapsed().as_secs_f64().into());
     s.insert("peak_rss_mb".into(), peak_rss_mb().into());
     if let Some(Value::Object(f)) = s.get_mut("files") {

@@ -81,7 +81,9 @@ fn organelle(out: &Path, dir: &Path, name: &str, summary: Option<&Value>, error:
         "total_length": mols.iter().filter_map(|m| m["length"].as_u64()).sum::<u64>(),
         "k": summary.map(|s| s["k"].clone()),
         "gene_calls": summary.map(|s| s["assessment"]["gene_calls"].clone()),
-        "seconds": summary.map(|s| s["elapsed_seconds"].clone()),
+        "seconds": summary.and_then(|s| s["assembly_wall_seconds"].as_f64().or(s["elapsed_seconds"].as_f64())),
+        "cpu_seconds": summary.and_then(|s| s["assembly_cpu_seconds"].as_f64().or(s["cpu_seconds"].as_f64())),
+        "sampled_peak_rss_mib": summary.and_then(|s| s["assembly_sampled_rss_mib"].as_f64().or(s["stage_peak_rss_mb"].as_f64())),
         "files": files,
         "warnings": warnings,
     })
@@ -145,6 +147,9 @@ fn build_profile(out: &Path, report: &Result<Value>, total_seconds: f64, total_c
     }
     match report {
         Ok(v) if v["organelles"].is_object() => {
+            if !v["recruit_profile"].is_null() {
+                profile.insert("shared_recruitment".into(), v["recruit_profile"].clone());
+            }
             if let Some(map) = v["organelles"].as_object() {
                 for (name, s) in map {
                     profile.insert(name.clone(), summarize_organelle_profile(s));
@@ -172,9 +177,11 @@ fn log_outcome(organelles: &[Value], error: Option<&str>) {
         let status = organelle["status"].as_str().unwrap_or("failed");
         let output = &organelle["files"];
         crate::run_log::detail(format_args!(
-            "[ovasm:result] {name} | status: {status} | k: {} | molecules: {} | total: {} bp | files: {output}",
+            "[ovasm:{name}] assembly outcome | status: {status} | k: {} | molecules: {} | total: {} bp | wall: {} | CPU: {} | sampled RSS peak: {} | files: {output}",
             organelle["k"], organelle["molecules"].as_array().map_or(0, Vec::len),
-            organelle["total_length"]
+            organelle["total_length"], crate::run_log::duration(organelle["seconds"].as_f64()),
+            crate::run_log::duration(organelle["cpu_seconds"].as_f64()),
+            crate::run_log::memory(organelle["sampled_peak_rss_mib"].as_f64())
         ));
         for warning in organelle["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             crate::run_log::detail(format_args!("[ovasm:result] {name} | warning: {warning}"));

@@ -111,6 +111,9 @@ pub(crate) fn write(dir: &Path, run: &Value) -> io::Result<()> {
     writeln!(out, "Elapsed\t{}", elapsed.as_deref().unwrap_or("unavailable"))?;
     writeln!(out, "CPU time\t{}", crate::run_log::duration(run["cpu_seconds"].as_f64()))?;
     writeln!(out, "Peak RSS\t{}", crate::run_log::memory(run["peak_rss_mib"].as_f64()))?;
+    if let Some(seconds) = run["profile"]["shared_recruitment"]["elapsed_seconds"].as_f64() {
+        writeln!(out, "Shared recruitment\t{}", crate::run_log::elapsed(seconds))?;
+    }
     if let Some(error) = run["error"].as_str() {
         writeln!(out, "Error\t{error}")?;
     }
@@ -127,6 +130,9 @@ pub(crate) fn write(dir: &Path, run: &Value) -> io::Result<()> {
                 .and_then(|path| Path::new(path).parent())
                 .map_or_else(|| dir.to_path_buf(), |path| dir.join(path));
             writeln!(out, "\n{name}\nStatus\t{}", text(&organelle["status"]))?;
+            writeln!(out, "Assembly time\t{}", crate::run_log::duration(organelle["seconds"].as_f64()))?;
+            writeln!(out, "Assembly CPU time\t{}", crate::run_log::duration(organelle["cpu_seconds"].as_f64()))?;
+            writeln!(out, "Assembly sampled RSS peak\t{}", crate::run_log::memory(organelle["sampled_peak_rss_mib"].as_f64()))?;
             if let Some(error) = organelle["error"].as_str() {
                 writeln!(out, "Error\t{error}")?;
                 continue;
