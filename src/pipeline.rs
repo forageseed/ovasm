@@ -701,6 +701,9 @@ struct GraphAttempts<'a> {
     /// plastid-copy rule needs most of a component to be plastid (`components::run_with_other`).
     finished_plastid_words: Option<&'a crate::graph_end_addback::Words>,
     profiles: &'a std::cell::RefCell<Vec<AttemptProfile>>,
+    /// A graph of more unitigs than this is not evaluated: the attempt returns its counts with no
+    /// molecule (the caller judges them). None: every graph is evaluated.
+    unitig_cap: Option<usize>,
 }
 
 /// The plant mitochondrion output rule (`master` module, `linearize::promote_master_circle`):
@@ -891,6 +894,32 @@ impl Attempts for GraphAttempts<'_> {
         };
         let filter_seconds = t_flt.elapsed().as_secs_f64();
         let open_ends = crate::assemble::open_ends(&graph);
+        if self.unitig_cap.is_some_and(|cap| unitigs > cap) {
+            // Potentilla anserina at nuclear 1x: 45 reads at k=1001 gave 2,759 unitigs, and
+            // evaluating them (1,420 molecules, search truncated) took 15.5 GB of 0.6 GB's run.
+            let k = assembly["k"].as_u64().context("assembly.json has no k")? as usize;
+            let rec = attempt_guard.finish();
+            self.profiles.borrow_mut().push(AttemptProfile {
+                k,
+                elapsed_seconds: rec.elapsed_seconds,
+                assemble_seconds,
+                filter_seconds,
+                evidence_seconds: 0.0,
+                linearize_seconds: 0.0,
+                stage_peak_rss_mb: rec.stage_peak_rss_mb,
+            });
+            log(&format!("k={k} gave {unitigs} unitigs, over the {} the caller evaluates", self.unitig_cap.unwrap_or(0)));
+            return Ok(Outcome {
+                k,
+                molecules: 0,
+                molecule_bases: 0,
+                circular_bases: 0,
+                pieces: 0,
+                total_length,
+                unitigs,
+                open_ends,
+            });
+        }
         if total_length == 0 {
             // nothing over the node threshold at this k: no molecule, and the ladder goes on
             // (`solve linearize` refuses an empty graph)
@@ -2967,6 +2996,10 @@ fn pre_vet_open_component(
     None
 }
 
+/// Most unitigs a local closure's graph may have (`try_local_k_stepdown_close`): a graph of more
+/// is given up at once, without the evaluation that would find the same.
+const LOCAL_CLOSE_MAX_UNITIGS: usize = 150;
+
 fn try_local_k_stepdown_close(
     comp_reads: &[PathBuf],
     work_dir: &Path,
@@ -2996,13 +3029,14 @@ fn try_local_k_stepdown_close(
             rescued_repeat_copies: false,
             finished_plastid_words: None,
             profiles: &ga_profiles,
+            unitig_cap: Some(LOCAL_CLOSE_MAX_UNITIGS),
         };
         let Ok(o) = ga.attempt(Some(k_try)) else {
             continue;
         };
-        if o.unitigs > 150 || o.total_length > max_graph_bases {
+        if o.unitigs > LOCAL_CLOSE_MAX_UNITIGS || o.total_length > max_graph_bases {
             log(&format!(
-                "tri-seed local close aborted at k={k_try}: {} unitigs, {} bp (cap 150 / {max_graph_bases})",
+                "tri-seed local close aborted at k={k_try}: {} unitigs, {} bp (cap {LOCAL_CLOSE_MAX_UNITIGS} / {max_graph_bases})",
                 o.unitigs, o.total_length
             ));
             break;
@@ -3249,6 +3283,7 @@ fn rescue_autonomous_closed_circles(
         rescued_repeat_copies: false,
         finished_plastid_words: None,
         profiles: &sub_profiles,
+        unitig_cap: None,
     };
     let sub_ladder = k_ladder(&mut sub_attempts, true, None)?;
     let mol_path = asm_dir.join("molecules.fasta");
@@ -4733,6 +4768,7 @@ fn assemble_organelle(
         rescued_repeat_copies: false,
         finished_plastid_words: finished_plastid.map(|pt| &pt.words).or(recruited_plastid_words.as_ref()),
         profiles: &attempt_profiles,
+        unitig_cap: None,
     };
     let k_ladder_guard = StageGuard::start("k_ladder");
     let mut ladder = match cfg.read_type {
@@ -6604,7 +6640,7 @@ mod tests {
         let test_profiles = std::cell::RefCell::new(Vec::new());
         let mut attempts = GraphAttempts {reads: &reads, read_context: None, dir: &dir,
             read_type: ReadType::Hifi, filter: None, nuclear_share: None, depth_reference: None,
-            experimental_deep_bubble_fraction: None, master_circle: true, rescued_repeat_copies: false, high_error: false, finished_plastid_words: None, profiles: &test_profiles};
+            experimental_deep_bubble_fraction: None, master_circle: true, rescued_repeat_copies: false, high_error: false, finished_plastid_words: None, profiles: &test_profiles, unitig_cap: None};
         let mol = dir.join("molecules.fasta");
         let iso = crate::linearize::isoform_fasta_path(&mol);
         assert!(ATTEMPT_FILES.contains(&iso.file_name().unwrap().to_str().unwrap()));
@@ -6635,7 +6671,7 @@ mod tests {
         let reads=Vec::new();
         let test_profiles=std::cell::RefCell::new(Vec::new());
         let mut attempts=GraphAttempts {reads:&reads,read_context:None,dir:&dir,
-            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,master_circle:false,rescued_repeat_copies:false,high_error:false,finished_plastid_words:None,profiles:&test_profiles};
+            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,master_circle:false,rescued_repeat_copies:false,high_error:false,finished_plastid_words:None,profiles:&test_profiles,unitig_cap:None};
         // Restoring a retry must restore its family, including the absence of one.
         let family=dir.join("molecules.configurations.fasta");
         fs::write(&family,"best family").unwrap();
