@@ -894,7 +894,7 @@ impl Attempts for GraphAttempts<'_> {
         };
         let filter_seconds = t_flt.elapsed().as_secs_f64();
         let open_ends = crate::assemble::open_ends(&graph);
-        if self.unitig_cap.is_some_and(|cap| unitigs > cap) {
+        if over_unitig_cap(unitigs, self.unitig_cap) {
             // Potentilla anserina at nuclear 1x: 45 reads at k=1001 gave 2,759 unitigs, and
             // evaluating them (1,420 molecules, search truncated) took 15.5 GB of 0.6 GB's run.
             let k = assembly["k"].as_u64().context("assembly.json has no k")? as usize;
@@ -2994,6 +2994,12 @@ fn pre_vet_open_component(
         }
     }
     None
+}
+
+/// Whether a graph of `unitigs` is over the cap, which is none when `cap` is None; a graph of
+/// exactly `cap` is evaluated.
+fn over_unitig_cap(unitigs: usize, cap: Option<usize>) -> bool {
+    cap.is_some_and(|cap| unitigs > cap)
 }
 
 /// Most unitigs a local closure's graph may have (`try_local_k_stepdown_close`): a graph of more
@@ -8079,4 +8085,16 @@ mod tests {
         assert_eq!(lin["components"][0]["molecules"], json!(1));
         assert_eq!(lin["components"][1]["molecules"], json!(1));
     }
+
+    #[test]
+    fn a_local_closure_graph_is_evaluated_up_to_its_cap_and_given_up_over_it() {
+        assert_eq!(LOCAL_CLOSE_MAX_UNITIGS, 150);
+        assert!(!over_unitig_cap(150, Some(LOCAL_CLOSE_MAX_UNITIGS)));
+        assert!(over_unitig_cap(151, Some(LOCAL_CLOSE_MAX_UNITIGS)));
+        assert!(!over_unitig_cap(1_000_000, None), "no cap, every graph is evaluated");
+        // the closure judges a graph the attempt gave up on as it judged an evaluated one over 150
+        let (unitigs, total, max_bases) = (151usize, 10u64, 1_500_000u64);
+        assert!(unitigs > LOCAL_CLOSE_MAX_UNITIGS || total > max_bases);
+    }
+
 }

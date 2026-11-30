@@ -473,7 +473,7 @@ fn classify_from_hits<'a>(
         for t in 0..n {
             if tied & (1 << t) == 0
                 && exclusive_flank_mask & (1 << t) != 0
-                && (block_cover[t] as f64 / seq_len as f64) >= p.min_cover
+                && (block_cover[t] as f64 / seq_len as f64) >= bait.cover_of(t, p.min_cover)
                 && (hits[t] as f64 / total as f64) >= p.min_hit_frac
             {
                 tied |= 1 << t;
@@ -494,7 +494,7 @@ fn classify_from_hits<'a>(
         exclusive_flank_mask,
         trans_mtpt_mask,
     };
-    let call = if score.cover_frac >= p.min_cover && score.hit_frac >= p.min_hit_frac {
+    let call = if score.cover_frac >= bait.cover_of(best, p.min_cover) && score.hit_frac >= p.min_hit_frac {
         let _ = tandem;
         if is_tandem {
             let ratio = tandem_ratio(best);
@@ -1251,6 +1251,10 @@ fn scan(
     mut policies: ScanPolicies<'_>,
 ) -> Result<ScanResult> {
     let (out_dir, numt_path) = (w.out_dir, w.numt_path);
+    // a read left out of every target stays so only while no target's cover can be reached
+    // (`still_other`): the lowest of them
+    let skip_owned = ClassifyParams { min_cover: bait.lowest_cover(p.min_cover), ..p.clone() };
+    let skip_p = &skip_owned;
     let read_from_cache = replay.as_ref().is_some_and(|r| r.ready);
     let incremental = replay.as_ref().is_some_and(|r| !r.calls.is_empty());
     let storing = !read_from_cache && replay.is_some();
@@ -1469,15 +1473,15 @@ fn scan(
                             match (on_gpu.as_ref().and_then(|v| v[i]), &rec.packed) {
                                 (Some(false), _) => Some(bound),
                                 (Some(true), _) => added_cover(seq(), delta, p.block_gap)
-                                    .and_then(|added| still_other(call, bound, added, rec.len, p)),
-                                (None, Some(packed)) => delta_still_other_packed(packed, rec.len, delta, bound, p),
+                                    .and_then(|added| still_other(call, bound, added, rec.len, skip_p)),
+                                (None, Some(packed)) => delta_still_other_packed(packed, rec.len, delta, bound, skip_p),
                                 (None, None) => {
                                     let changed = delta.any_key(CanonicalKmers::new(&rec.rec.seq, bait.k).map(|(_, key)| key));
                                     if !changed {
                                         Some(bound)
                                     } else {
                                         added_cover(seq(), delta, p.block_gap)
-                                            .and_then(|added| still_other(call, bound, added, rec.len, p))
+                                            .and_then(|added| still_other(call, bound, added, rec.len, skip_p))
                                     }
                                 }
                             }
@@ -2754,6 +2758,36 @@ fn too_few_reads_past_edge(core: f64, min_cover: f64) -> bool {
     core * (1.0 - min_cover) < EDGE_READS_FOR_TWO
 }
 
+/// The targets whose reads join at `SHALLOW_MIN_COVER` from the next pass: those not yet
+/// saturated whose measured core depth gives `too_few_reads_past_edge`, when the HiFi automatic
+/// policy is on and the depth gate took the nuclear depth from the low-depth k-mer ratio (the
+/// library sits at the judged floor; "low-depth read peak" and "low-depth read boundary" are
+/// other judgements this was not measured for). Once only: `done` is true after the first.
+fn shallow_cover_targets(
+    done: bool,
+    auto_policy: bool,
+    min_cover: f64,
+    nuclear_source: Option<&str>,
+    saturated: &[bool],
+    core_depth: &[Option<f64>],
+) -> Vec<usize> {
+    if done || !auto_policy || min_cover <= SHALLOW_MIN_COVER || nuclear_source != Some("low-depth k-mer ratio") {
+        return Vec::new();
+    }
+    (0..saturated.len())
+        .filter(|&t| !saturated[t] && core_depth.get(t).copied().flatten().is_some_and(|c| too_few_reads_past_edge(c, min_cover)))
+        .collect()
+}
+
+/// Most a target's recruited bases may grow in a pass after the first scanned at the lowered
+/// cover (the pass before is then at it too): Carex laevigata d1 grew 1.2-1.4x a pass after the
+/// jump the cover itself makes (1.65 to 8-10 Mb), Potentilla anserina 1.0-1.1x.
+const RELAXED_MAX_GROWTH: u64 = 2;
+
+fn relaxed_overgrown(previous: u64, current: u64) -> bool {
+    current > previous.saturating_mul(RELAXED_MAX_GROWTH)
+}
+
 /// The share of a read the bait must hold for it to join a shallow target in a library read to
 /// the nucleus's floor (`EDGE_READS_FOR_TWO`): half of a read lies past the edge, 2.5 times as
 /// many reads as at the usual 0.8. Carex laevigata at nuclear 1x (mitochondrion 12x, 2.77 Mb):
@@ -2768,8 +2802,13 @@ const SHALLOW_MIN_COVER: f64 = 0.5;
 /// ladder, Carex laevigata at nuclear 2x (mitochondrion 23x), 3,438 reads and recall 0.61 of the
 /// 2.77 Mb at 3, 5,658 reads and 0.98 at 2; Potentilla anserina at nuclear 1x (8x), 0.70 to 0.85.
 fn edge_min_count(cfg: &RecruitConfig, core: Option<f64>) -> u32 {
+    edge_min_count_at(cfg, core, cfg.params.min_cover)
+}
+
+/// `edge_min_count` for a target whose reads join at `cover`.
+fn edge_min_count_at(cfg: &RecruitConfig, core: Option<f64>, cover: f64) -> u32 {
     match core {
-        Some(c) if cfg.auto_shallow_edge_support && c * (1.0 - cfg.params.min_cover) < EDGE_READS_FOR_THREE => {
+        Some(c) if cfg.auto_shallow_edge_support && c * (1.0 - cover) < EDGE_READS_FOR_THREE => {
             cfg.extend_min_count.min(2)
         }
         _ => cfg.extend_min_count,
@@ -4066,8 +4105,10 @@ pub(crate) fn run_with_options_and_gate(
     let mut shallow_leftover_depth: Vec<Option<f64>> = vec![None; n_targets];
     // `edge_min_count` under `extend_min_count` for the target: logged once
     let mut edge_lowered = vec![false; n_targets];
-    // the read cover lowered for a shallow target of a low-depth library (`SHALLOW_MIN_COVER`)
-    let mut cover_relaxed = false;
+    // the targets whose reads join at `SHALLOW_MIN_COVER` from the next pass, and the pass the
+    // first scan at that cover was made (`shallow_cover_targets`)
+    let mut relax_pending: Option<Vec<usize>> = None;
+    let mut relaxed_since: Option<usize> = None;
     // the k-mer gate's table and each target's k-mer depth, from after the first pass
     let mut kmer_table: Option<crate::frontier::KmerCounts> = None;
     let mut kmer_target_depth: Vec<Option<f64>> = vec![None; n_targets];
@@ -4102,6 +4143,24 @@ pub(crate) fn run_with_options_and_gate(
     let mut bootstrap_budget_exhausted = vec![false; n_targets];
     for it in 0..cfg.iterations.max(1) {
         let t0 = Instant::now();
+        // The cover lowered at the end of the last pass takes effect here, before any state of this
+        // pass reads the cache's calls: with none left, every read is judged again at the new
+        // cover (`incremental` below is false), the cache itself being kept.
+        if let Some(targets) = relax_pending.take() {
+            for t in targets {
+                bait.targets[t].min_cover = Some(SHALLOW_MIN_COVER);
+                warnings.push(format!(
+                    "{}: from pass {} its reads join at {SHALLOW_MIN_COVER}: too few reads past an edge at {} (library at the nuclear floor)",
+                    bait.targets[t].name, it + 1, cfg.params.min_cover
+                ));
+            }
+            relaxed_since = Some(it);
+            if let Some(r) = replay.as_mut() {
+                r.calls.clear();
+                r.cover_bounds.clear();
+                r.extra_partial.clear();
+            }
+        }
         let bait_kmers = bait.len();
         bait.prepare_lookup();
         let incremental = replay.as_ref().is_some_and(|r| !r.calls.is_empty());
@@ -4168,11 +4227,21 @@ pub(crate) fn run_with_options_and_gate(
 
         // Inspect the trial before letting it change depth, seed the frontier, or
         // bootstrap another round. An enlarged bait is not independent evidence.
-        let guarded = accepted_bait.is_some() && growth_guard_active(gate.as_ref());
+        let relaxed_prior = relaxed_since.is_some_and(|s| it > s);
+        let guarded = accepted_bait.is_some() && (growth_guard_active(gate.as_ref()) || relaxed_prior);
         if let (Some(prior), Some(anchors), true) = (&result, &anchors, guarded) {
             let rejected: Vec<_> = (0..n_targets).filter_map(|t| {
                 let (old, new) = (prior.recruited[t].bases, res.recruited[t].bases);
-                if !excessive_recruit_growth(old, new) {
+                // A target at the lowered cover: the pass before this one was already scanned at
+                // it, so a pass that more than doubles its bases is the bait growing into the
+                // nucleus, not the cover's one-time gain (`RELAXED_MAX_GROWTH`).
+                if relaxed_prior && bait.targets[t].min_cover.is_some() && relaxed_overgrown(old, new) {
+                    return Some(format!(
+                        "{}: rejected pass {}: recruited bases {old} -> {new} exceed {RELAXED_MAX_GROWTH}x a pass at the lowered cover; retained the preceding pass",
+                        bait.targets[t].name, it + 1,
+                    ));
+                }
+                if !growth_guard_active(gate.as_ref()) || !excessive_recruit_growth(old, new) {
                     return None;
                 }
                 let (Some(a), Some(b)) = (
@@ -4234,7 +4303,7 @@ pub(crate) fn run_with_options_and_gate(
             stages.push(gate_guard.finish());
         }
         // The rollback point exists only where the growth guard can use it.
-        accepted_bait = (!last && anchors.is_some() && growth_guard_active(gate.as_ref())).then(|| AcceptedBait {
+        accepted_bait = (!last && anchors.is_some() && (growth_guard_active(gate.as_ref()) || relaxed_since.is_some())).then(|| AcceptedBait {
             bait: bait.snapshot(), tandem_core: tandem_core.clone(), tandem_admit: tandem_admit.clone(),
             core_depth: Vec::new(),
         });
@@ -4380,7 +4449,7 @@ pub(crate) fn run_with_options_and_gate(
             if core_depth[t].is_some() {
                 tandem_core[t] = core_depth[t];
             }
-            let edge = edge_min_count(&cfg, core_depth[t]);
+            let edge = edge_min_count_at(&cfg, core_depth[t], bait.cover_of(t, cfg.params.min_cover));
             if edge < cfg.extend_min_count && !edge_lowered[t] {
                 edge_lowered[t] = true;
                 eprintln!(
@@ -4393,30 +4462,21 @@ pub(crate) fn run_with_options_and_gate(
         // in five (`EDGE_READS_FOR_TWO`), in a library read to the nucleus's floor: the bait
         // stops at its islands, since a read joins only when the bait holds `min_cover` of it.
         // From the next pass a read joins at `SHALLOW_MIN_COVER`, all reads judged again.
-        if !cover_relaxed
-            && !last
-            && cfg.auto_shallow_edge_support
-            && cfg.params.min_cover > SHALLOW_MIN_COVER
-            && gate.as_ref().is_some_and(|g| g.report.nuclear_source.starts_with("low-depth"))
-        {
-            let shallow: Vec<usize> = (0..n_targets)
-                .filter(|&t| !saturated[t] && core_depth[t].is_some_and(|c| too_few_reads_past_edge(c, cfg.params.min_cover)))
-                .collect();
-            if !shallow.is_empty() {
-                cover_relaxed = true;
-                let before = cfg.params.min_cover;
-                cfg.params.min_cover = SHALLOW_MIN_COVER;
-                if let Some(r) = replay.as_mut() {
-                    r.calls.clear();
-                    r.cover_bounds.clear();
-                    r.extra_partial.clear();
-                }
-                let names: Vec<String> = shallow.iter().map(|&t| format!("{} {:.0}x", bait.targets[t].name, core_depth[t].unwrap_or(0.0))).collect();
-                eprintln!(
-                    "[ovasm] recruit: {} too shallow for two reads past an edge at min cover {before}: a read joins at {SHALLOW_MIN_COVER} from pass {}",
-                    names.join(", "), it + 2
-                );
-            }
+        let shallow = shallow_cover_targets(
+            last || relax_pending.is_some() || relaxed_since.is_some(),
+            cfg.auto_shallow_edge_support,
+            cfg.params.min_cover,
+            gate.as_ref().map(|g| g.report.nuclear_source),
+            &saturated,
+            &core_depth,
+        );
+        if !shallow.is_empty() {
+            let names: Vec<String> = shallow.iter().map(|&t| format!("{} {:.0}x", bait.targets[t].name, core_depth[t].unwrap_or(0.0))).collect();
+            eprintln!(
+                "[ovasm] recruit: {} too shallow for two reads past an edge at min cover {}: its reads join at {SHALLOW_MIN_COVER} from pass {}",
+                names.join(", "), cfg.params.min_cover, it + 2
+            );
+            relax_pending = Some(shallow);
         }
         if let Some(stable) = &mut accepted_bait {
             stable.core_depth.clone_from(&core_depth);
@@ -4705,7 +4765,7 @@ pub(crate) fn run_with_options_and_gate(
                     || (extend_gate.is_some() && shallow_leftover_depth[t].is_some());
                 if run_guard || pt_guard.is_some() {
                     let reads: Vec<&[u8]> = picked.iter().map(Vec::as_slice).collect();
-                    let mut new = bait.new_from_reads(t, reads.iter().copied(), edge_min_count(&cfg, core_depth[t]));
+                    let mut new = bait.new_from_reads(t, reads.iter().copied(), edge_min_count_at(&cfg, core_depth[t], bait.cover_of(t, cfg.params.min_cover)));
                     if let (Some(g), Some(d)) = (extend_gate, shallow_leftover_depth[t]) {
                         new.extend(shallow_edge_kmers(&bait, t, &reads, g, d,
                             cfg.params.min_cover, cfg.extend_min_count));
@@ -4754,7 +4814,7 @@ pub(crate) fn run_with_options_and_gate(
                     added[t] += bait.extend_from_reads(
                         t,
                         picked.iter().map(Vec::as_slice),
-                        edge_min_count(&cfg, core_depth[t]),
+                        edge_min_count_at(&cfg, core_depth[t], bait.cover_of(t, cfg.params.min_cover)),
                     );
                 }
                 // The mates the k-mer gate took in this pass's scan (`MateReach`), step by step
@@ -4816,7 +4876,7 @@ pub(crate) fn run_with_options_and_gate(
                         if ready.is_empty() {
                             break;
                         }
-                        let mut new = bait.new_from_reads(t, ready.iter().copied(), edge_min_count(&cfg, core_depth[t]));
+                        let mut new = bait.new_from_reads(t, ready.iter().copied(), edge_min_count_at(&cfg, core_depth[t], bait.cover_of(t, cfg.params.min_cover)));
                         keep_at_target_depth(kmer_table.as_ref(), kmer_target_depth[t], kmer_floor[t], &mut new);
                         if let Some((table, d, p)) = &ends_band {
                             let (kept, n, pieces) = crate::frontier::keep_closing_pieces(table, &mut known, &new, *d, p);
@@ -4969,7 +5029,7 @@ pub(crate) fn run_with_options_and_gate(
                         || (kmer_target_depth[t].is_some() && kmer_table.is_some())
                         || shallow_leftover_depth[t].is_some();
                     let more = if run_frontier_guard || pt_guard.is_some() {
-                        let mut new = bait.new_from_reads(t, picked.iter().copied(), edge_min_count(&cfg, core_depth[t]));
+                        let mut new = bait.new_from_reads(t, picked.iter().copied(), edge_min_count_at(&cfg, core_depth[t], bait.cover_of(t, cfg.params.min_cover)));
                         if let Some(d) = shallow_leftover_depth[t] {
                             new.extend(shallow_edge_kmers(&bait, t, &picked, g, d,
                                 cfg.params.min_cover, cfg.extend_min_count));
@@ -4999,7 +5059,7 @@ pub(crate) fn run_with_options_and_gate(
                         }
                         bait.add_kmers(t, &new)
                     } else {
-                        bait.extend_from_reads(t, picked.iter().copied(), edge_min_count(&cfg, core_depth[t]))
+                        bait.extend_from_reads(t, picked.iter().copied(), edge_min_count_at(&cfg, core_depth[t], bait.cover_of(t, cfg.params.min_cover)))
                     };
                     if !frontier_withheld[t] {
                         frontier_withheld[t] = picked.iter().any(|seq| has_unbaited_kmer(&bait, t, seq));
@@ -5753,6 +5813,116 @@ mod tests {
         // support `edge_min_count` asks of a target at that depth
         assert!(!too_few_reads_past_edge(12.0, SHALLOW_MIN_COVER));
         assert!(SHALLOW_MIN_COVER < 0.8);
+    }
+
+    #[test]
+    fn the_lowered_cover_takes_effect_at_the_next_pass_with_bootstrap_and_the_cache() {
+        // A 30 kb genome read at 12x by 3 kb reads every 250 bp, seeded with 3.5 kb: the first
+        // pass recruits too few reads to measure the target's depth, a later one measures it (the
+        // trigger fires after the first pass), and the cache path's bootstrap and recount read the
+        // calls of the pass the lowering was decided in.
+        let genome = pseudo_random(30_000, 11);
+        let circ = [genome.clone(), genome[..3_000].to_vec()].concat();
+        let dir = std::env::temp_dir().join(format!("ovasm-lowered-cover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("reads.fa");
+        let mut data = String::new();
+        for (i, st) in (0..genome.len()).step_by(250).enumerate() {
+            data.push_str(&format!(">g{i}\n{}\n", std::str::from_utf8(&circ[st..st + 3_000]).unwrap()));
+        }
+        std::fs::write(&fa, data).unwrap();
+        let mut bait = bait_from(&genome[..3_500], 21);
+        bait.targets[0].seed_length = genome.len() as u64;
+        for cached in [false, true] {
+            let mut cfg = test_config(&fa, dir.join(format!("out-{cached}")), 40, true);
+            cfg.bootstrap = true;
+            cfg.max_read_depth = Some(1e9);
+            let mut g = DepthGate::long_reads(std::slice::from_ref(&fa)).unwrap();
+            g.set_nuclear_depth(1, "low-depth k-mer ratio");
+            cfg.precomputed_gate = Some(g);
+            if cached {
+                cfg.replay_dir = Some(dir.join("cache"));
+            }
+            let report = run(bait.clone(), cfg).unwrap();
+            let lowered: Vec<_> = report.warnings.iter().filter(|w| w.contains("its reads join at")).collect();
+            assert_eq!(lowered.len(), 1, "{cached}: {:?}", report.warnings);
+            assert!(!lowered[0].contains("from pass 1 "), "decided after the first pass: {}", lowered[0]);
+            assert!(report.outputs[0].recruited_reads > 20, "{cached}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_lowered_cover_fires_once_for_a_shallow_target_of_a_kmer_ratio_library() {
+        let ratio = Some("low-depth k-mer ratio");
+        let core = [Some(250.0), Some(12.0)];
+        let open = [false, false];
+        // the case: the mitochondrion (target 1) at 12x, the plastid at 250x
+        assert_eq!(shallow_cover_targets(false, true, 0.8, ratio, &open, &core), vec![1]);
+        // only the shallow target, whatever else is in the run
+        assert_eq!(shallow_cover_targets(false, true, 0.8, ratio, &open, &[Some(8.0), Some(9.0)]), vec![0, 1]);
+        // not on the last pass, nor once it has been decided (a pending or an applied lowering)
+        assert!(shallow_cover_targets(true, true, 0.8, ratio, &open, &core).is_empty());
+        // not without the HiFi automatic policy, nor at or under the lowered cover already
+        assert!(shallow_cover_targets(false, false, 0.8, ratio, &open, &core).is_empty());
+        assert!(shallow_cover_targets(false, true, SHALLOW_MIN_COVER, ratio, &open, &core).is_empty());
+        // a saturated target, one whose depth is not measured yet, one at 16x or more
+        assert!(shallow_cover_targets(false, true, 0.8, ratio, &[false, true], &core).is_empty());
+        assert!(shallow_cover_targets(false, true, 0.8, ratio, &open, &[Some(250.0), None]).is_empty());
+        assert!(shallow_cover_targets(false, true, 0.8, ratio, &open, &[Some(250.0), Some(16.0)]).is_empty());
+    }
+
+    #[test]
+    fn a_library_with_its_nuclear_depth_in_the_reads_never_lowers_the_cover() {
+        let core = [Some(8.0), Some(12.0)];
+        let open = [false, false];
+        for source in [
+            Some("reads"),
+            Some("given"),
+            Some("genome size"),
+            Some("kmers"),
+            Some("low-depth read peak"),
+            Some("low-depth read boundary"),
+            None,
+        ] {
+            assert!(shallow_cover_targets(false, true, 0.8, source, &open, &core).is_empty(), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_pass_at_the_lowered_cover_is_overgrown_past_twice_the_last_ones_bases() {
+        // Carex laevigata d1 grew 1.2-1.4x a pass after the cover's own jump
+        assert!(!relaxed_overgrown(9_800_000, 13_800_000));
+        assert!(!relaxed_overgrown(100, 200));
+        assert!(relaxed_overgrown(100, 201));
+        assert!(relaxed_overgrown(0, 1));
+    }
+
+    #[test]
+    fn a_targets_own_cover_joins_the_reads_the_run_cover_leaves() {
+        let genome = pseudo_random(2000, 7);
+        let other = pseudo_random(2000, 8);
+        let mut bait = bait_from(&genome, 15);
+        let second = bait.target("plastid").unwrap();
+        let plastid = pseudo_random(2000, 9);
+        bait.add_sequence(second, &plastid);
+        // a read of which the mitochondrion's bait holds a little over half
+        let read = [&genome[100..420], &other[..280]].concat();
+        let (call, score) = classify(&read, &bait, &params());
+        assert!(score.cover_frac > 0.5 && score.cover_frac < 0.6, "{}", score.cover_frac);
+        assert!(!matches!(call, Call::Organelle(_)), "{call:?}");
+        bait.targets[0].min_cover = Some(SHALLOW_MIN_COVER);
+        assert_eq!(classify(&read, &bait, &params()).0, Call::Organelle(1));
+        // the other target keeps the run's cover: a read half on its bait is not recruited
+        let half = [&plastid[100..420], &other[..280]].concat();
+        assert!(!matches!(classify(&half, &bait, &params()).0, Call::Organelle(_)));
+        assert_eq!(bait.cover_of(0, 0.8), SHALLOW_MIN_COVER);
+        assert_eq!(bait.cover_of(1, 0.8), 0.8);
+        assert_eq!(bait.lowest_cover(0.8), SHALLOW_MIN_COVER);
+        assert_eq!(bait_from(&genome, 15).lowest_cover(0.8), 0.8);
+        // a whole read is recruited at either cover
+        assert_eq!(classify(&genome[100..600], &bait, &params()).0, Call::Organelle(1));
     }
 
     #[test]
