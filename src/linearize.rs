@@ -2759,13 +2759,12 @@ fn promote_master_circle(
                 copies
             };
             let master_copies = segment_copies(&ranked[idx].0[0]);
-            let full_alternatives = ranked.iter().enumerate().filter(|(j, (walks, c, f))| {
+            let supported = ranked.iter().enumerate().find(|(j, (walks, c, f))| {
                 *j != idx && single_circle(c, f) && c.molecules[0].length == master.length
-                    && f[0].bridges.iter().all(|&i| !br[i].topological && br[i].reads > 0)
+                    && f[0].bridges.iter().all(|&i| {
+                        !br[i].topological && !br[i].weak && br[i].reads >= MASTER_MIN_JUNCTION_READS
+                    })
                     && segment_copies(&walks[0]) == master_copies
-            });
-            let supported = full_alternatives.clone().find(|(_, (_, _, f))| {
-                f[0].bridges.iter().all(|&i| !br[i].weak && br[i].reads >= MASTER_MIN_JUNCTION_READS)
             });
             let strongly_outvoted = master_found.bridges.iter().any(|&i| {
                 let share = low[i];
@@ -2774,7 +2773,8 @@ fn promote_master_circle(
                 share > 0.0 && share < MASTER_MIN_JUNCTION_SHARE
                     && (1.0 - 2.0 * share) * (br[i].reads as f64 / share).sqrt() > 1.96
             });
-            if supported.is_some() || (!strongly_outvoted && full_alternatives.clone().next().is_some()) {
+            if supported.is_some() || !strongly_outvoted {
+                let alternative_full_circle = supported.is_some();
                 let isoforms = supported.map(|(_, (_, cover, found))| {
                     let alternate = &cover.molecules[0];
                     let share = found[0].bridges.iter().map(|&i| low[i]).reduce(f64::min).unwrap_or(1.0);
@@ -2793,7 +2793,7 @@ fn promote_master_circle(
                     isoforms_rejected: Vec::new(),
                     minority_junctions,
                     demoted: false,
-                    alternative_full_circle: true,
+                    alternative_full_circle,
                     split_error: None,
                 });
             }
@@ -4192,7 +4192,9 @@ fn run_inner(
             }
         }
         if rep.read_model_budget_exhausted || repeat_preference_changed_representative
-            || rep.master_circle.as_ref().is_some_and(|m| m.alternative_full_circle)
+            || rep.master_circle.as_ref().is_some_and(|m| {
+                m.alternative_full_circle || (!m.demoted && !m.minority_junctions.is_empty())
+            })
         {
             rep.decisive = false;
         }
@@ -5059,6 +5061,34 @@ mod tests {
         assert!(mc.alternative_full_circle && !mc.demoted);
         assert!(ranked[0].1.molecules[0].circular);
         assert_eq!(mc.isoforms[0].path, alternative);
+    }
+
+    #[test]
+    fn uncertain_local_votes_keep_an_observed_complete_circle() {
+        let bridge = |walk, reads| Bridge { walk, reads, topological: false, weak: false };
+        let br = with_rc(vec![
+            bridge(vec![(0, true), (3, true), (1, true)], 3),
+            bridge(vec![(1, true), (3, false), (2, true)], 4),
+            bridge(vec![(2, true), (0, true)], 100),
+            bridge(vec![(0, true), (3, true), (1, false)], 4),
+            Bridge {
+                walk: vec![(1, false), (3, false), (2, true)],
+                reads: 1, topological: true, weak: false,
+            },
+        ]);
+        let label = |w: &[Oriented]| format!("{w:?}");
+        let cover = |bridges| {
+            let found = vec![Found { start: (0, true), bridges, circular: true }];
+            let (walks, report) = test_cover(&br, &found, &label).unwrap();
+            (walks, report, found)
+        };
+        let mut ranked = vec![cover(vec![0, 1, 2]), cover(vec![3, 4, 2])];
+        let mc = promote_master_circle(
+            &mut ranked, &br, &label, &|_| panic!("three versus four is inconclusive"), &|_, _| true,
+        ).unwrap();
+        assert!(!mc.demoted && !mc.minority_junctions.is_empty());
+        assert!(mc.isoforms.is_empty());
+        assert!(ranked[0].1.molecules[0].circular);
     }
 
     #[test]

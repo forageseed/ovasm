@@ -821,7 +821,7 @@ $\hat p$, take the 2.5% and 97.5% quantiles). Every read is also recorded as a s
   junction has 3 reads and their lowest share is at least `MASTER_MIN_ISOFORM_SHARE` = 0.2. The reads can veto it: where, at a junction they decide, under `MASTER_MIN_JUNCTION_SHARE` = 0.5 of the
   reads at either end go its way, the best cover of two or more circles goes first and the former master is demoted to an isoform (`minority_junctions`).
   Without a multi-circle cover, two fully supported single circles visiting the same segment copies are retained as alternatives, with the originally ranked complete circle first and the result non-decisive.
-  An alternate circle with few crossing reads still prevents a split when the apparent majority is within local count uncertainty. Such an alternate remains a candidate.
+  When all joins of the full circle have crossing evidence but a local count barely favors a different join, keep the full circle and report the choice as non-decisive.
   When neither form was found, the anchors are laid out the reads'
   majority ways (`majority_split`: each walk from the anchor end the reads leave, checked against the phase constraints as in the search, then spelled and scored by the
   read model like any cover; circles where they close, linear molecules listed `unresolved` where they do not; a layout that cannot be spelled or scored is
