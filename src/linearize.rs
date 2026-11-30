@@ -189,7 +189,8 @@ pub struct MasterCircle {
     /// Junctions of the master circle with fewer than `MASTER_MIN_JUNCTION_READS` spanning
     /// reads ("a -> b (n reads)"): reads do not decide them; the master circle keeps them.
     pub unresolved: Vec<String>,
-    /// Sub-circles of the best multi-molecule cover that pass the isoform rule.
+    /// Supported alternative circles. A full alternative can invert the order or
+    /// orientation of segments while visiting the same copies.
     pub isoforms: Vec<Isoform>,
     /// Sub-circles left out, with the reason.
     pub isoforms_rejected: Vec<String>,
@@ -203,6 +204,9 @@ pub struct MasterCircle {
     /// goes first and the master circle is listed among the isoforms.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub demoted: bool,
+    /// Another fully supported single-circle cover visits the same segment copies.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub alternative_full_circle: bool,
     /// The reads' majority ways could not be spelled or scored as a cover: why. The next cover
     /// goes first; with none, the master circle stays the output (not `demoted`), its minority
     /// junctions listed `unresolved`.
@@ -2706,9 +2710,10 @@ pub(crate) fn lay_read_copies(
 /// leaving a repeat their way is at least `MASTER_MIN_ISOFORM_SHARE`. Covers and their sequence
 /// are not changed; only which one is reported first.
 /// The reads outvote the master circle: where, at any junction the reads decide, under half of
-/// the reads at either end go its way (`MASTER_MIN_JUNCTION_SHARE`, `lower_end_shares`), it is
-/// never the output: it is demoted and listed as the isoform, with its lowest share. When a cover
-/// of two or more circles was found, the best-ranked of them goes first, wherever it was ranked.
+/// the reads at either end go its way (`MASTER_MIN_JUNCTION_SHARE`, `lower_end_shares`), a cover
+/// of two or more circles takes precedence. In the absence of such a cover, two supported full
+/// circles over the same segment copies are alternative configurations. The original ranking
+/// selects their representative without combining the locally preferred halves of either walk.
 /// Otherwise its anchors are laid out the reads' majority ways (`majority_split`, each walk checked
 /// against the phase constraints as the search checks it), and `make` spells and scores that
 /// layout like any cover (with the read model where the component has one): the pieces that close
@@ -2746,6 +2751,44 @@ fn promote_master_circle(
         .collect();
     let multi_circle = |c: &CoverReport| c.molecules.len() >= 2 && c.molecules.iter().all(|m| m.circular);
     if !minority_junctions.is_empty() {
+        let multi_rank = ranked.iter().position(|(_, c, _)| multi_circle(c));
+        if multi_rank.is_none() && unresolved.is_empty() {
+            let segment_copies = |walk: &[Oriented]| {
+                let mut copies: Vec<_> = walk.iter().map(|&(segment, _)| segment).collect();
+                copies.sort_unstable();
+                copies
+            };
+            let master_copies = segment_copies(&ranked[idx].0[0]);
+            let alternative = ranked.iter().enumerate().find(|(j, (walks, c, f))| {
+                *j != idx && single_circle(c, f)
+                    && c.molecules[0].length == master.length
+                    && f[0].bridges.iter().all(|&i| {
+                        !br[i].topological && !br[i].weak && br[i].reads >= MASTER_MIN_JUNCTION_READS
+                    })
+                    && segment_copies(&walks[0]) == master_copies
+            });
+            if let Some((_, (_, cover, found))) = alternative {
+                let alternate = &cover.molecules[0];
+                let share = found[0].bridges.iter().map(|&i| low[i]).reduce(f64::min).unwrap_or(1.0);
+                let isoform = Isoform {
+                    path: alternate.path.clone(),
+                    length: alternate.length,
+                    bridge_reads: alternate.bridge_reads.clone(),
+                    share,
+                };
+                ranked[..=idx].rotate_right(1);
+                return Some(MasterCircle {
+                    promoted_from_rank: idx,
+                    unresolved,
+                    isoforms: vec![isoform],
+                    isoforms_rejected: Vec::new(),
+                    minority_junctions,
+                    demoted: false,
+                    alternative_full_circle: true,
+                    split_error: None,
+                });
+            }
+        }
         let share = master_found.bridges.iter().map(|&i| low[i]).fold(f64::INFINITY, f64::min);
         let isoform = Isoform {
             path: master.path.clone(),
@@ -2754,7 +2797,7 @@ fn promote_master_circle(
             share: if share.is_finite() { share } else { 0.0 },
         };
         let (mut split_unresolved, mut split_error, mut demoted) = (Vec::new(), None, true);
-        if let Some(j) = ranked.iter().position(|(_, c, _)| multi_circle(c)) {
+        if let Some(j) = multi_rank {
             // the best cover of two or more circles goes first, also past a cover with a linear
             // molecule ranked above the master circle
             if j > 0 {
@@ -2801,6 +2844,7 @@ fn promote_master_circle(
             isoforms_rejected: Vec::new(),
             minority_junctions,
             demoted,
+            alternative_full_circle: false,
             split_error,
         });
     }
@@ -2832,7 +2876,7 @@ fn promote_master_circle(
         let master = ranked.remove(idx);
         ranked.insert(0, master);
     }
-    Some(MasterCircle { promoted_from_rank: idx, unresolved, isoforms, isoforms_rejected, minority_junctions, demoted: false, split_error: None })
+    Some(MasterCircle { promoted_from_rank: idx, unresolved, isoforms, isoforms_rejected, minority_junctions, demoted: false, alternative_full_circle: false, split_error: None })
 }
 
 /// The anchors of a demoted master circle laid out the ways most reads take. A walk leaves an
@@ -4138,7 +4182,11 @@ fn run_inner(
                     && rep.evidence_tied_candidates==1;
             }
         }
-        if rep.read_model_budget_exhausted || repeat_preference_changed_representative {rep.decisive=false;}
+        if rep.read_model_budget_exhausted || repeat_preference_changed_representative
+            || rep.master_circle.as_ref().is_some_and(|m| m.alternative_full_circle)
+        {
+            rep.decisive = false;
+        }
         if let Some(model)=&component_model {
             if !ranked.is_empty() && !rep.read_model_budget_exhausted {
                 // every cover is scored here (the master circle's split too); one that is not
@@ -4971,6 +5019,37 @@ mod tests {
             })
             .collect();
         Ok((walks, CoverReport { score: 0.0, molecules, weak_bridges: 0, topological_bridges: 0, copy_deviation: 0, read_support: None }))
+    }
+
+    #[test]
+    fn two_supported_inversion_circles_stay_complete_when_local_votes_differ() {
+        let bridge = |walk, reads| Bridge { walk, reads, topological: false, weak: false };
+        let br = with_rc(vec![
+            bridge(vec![(0, true), (3, true), (1, true)], 49),
+            bridge(vec![(1, true), (3, false), (2, true)], 49),
+            bridge(vec![(2, true), (0, true)], 100),
+            bridge(vec![(0, true), (3, true), (1, false)], 51),
+            bridge(vec![(1, false), (3, false), (2, true)], 51),
+        ]);
+        let label = |w: &[Oriented]| format!("{w:?}");
+        let cover = |bridges| {
+            let found = vec![Found { start: (0, true), bridges, circular: true }];
+            let (walks, report) = test_cover(&br, &found, &label).unwrap();
+            (walks, report, found)
+        };
+        let mut ranked = vec![cover(vec![0, 1, 2]), cover(vec![3, 4, 2])];
+        let alternative = ranked[1].1.molecules[0].path.clone();
+        let mc = promote_master_circle(
+            &mut ranked,
+            &br,
+            &label,
+            &|_| panic!("there are two complete supported covers"),
+            &|_, _| true,
+        )
+        .unwrap();
+        assert!(mc.alternative_full_circle && !mc.demoted);
+        assert!(ranked[0].1.molecules[0].circular);
+        assert_eq!(mc.isoforms[0].path, alternative);
     }
 
     #[test]
