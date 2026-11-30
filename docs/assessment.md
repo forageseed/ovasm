@@ -1,5 +1,30 @@
 # Assembly assessment (`assessment.json`)
 
+Each `ovasm run` also writes `assembly-report.txt`. It explains the
+workflow, shows the command and run status, lists representative and candidate
+sequences, and tabulates the length and k-mer depth of each exported graph
+tig. To keep the terminal's progress messages with the results, capture
+standard error with `2> run.log`.
+
+## Repeat pairing evidence from original reads
+
+Run `ovasm check repeats --assembly <organelle-output> --reads <original.fastq.gz>
+--out <report.json>` to examine exact two-copy repeats in the assembly's
+representative and candidate paths. The check finds repeats from 100 bp by
+default, including those within graph segments or across a circular origin.
+It measures the four possible flank pairings with single reads on both anchors.
+Reads compatible with both configurations are counted as ambiguous.
+
+The report includes observed crossings, library-based expected crossings when
+the assembly graph provides a usable calibration, and the minority fraction.
+Where no reads cross, the fraction is unavailable. If just one pairing is
+observed, the report gives a one-sided 95% upper bound for the unobserved
+pairing. These are local read fractions. Exact copies with indistinguishable
+flanks remain unresolved. This check reads the assembly and writes the
+requested report.
+
+## Assessment written by the assembly
+
 `ovasm run` ends every organelle with `ovasm check assess`, which writes `assessment.json` and a
 summary of it under `"assessment"` in `summary.json`. Everything in it comes from files the run
 already wrote (the assembly graph, `evidence.json`, `linearization.json`, `chromosomes.json`,

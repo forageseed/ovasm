@@ -702,6 +702,20 @@ pub fn pairing_support(
     reads: &[PathBuf],
     report: &Report,
 ) -> Result<Vec<Pairing>> {
+    pairing_support_with_hits(bridges, segs, overlaps, reads, report, |_, _| {})
+}
+
+/// Also report the identity of each original record supporting a pairing. Record
+/// identifiers are local to this scan. A caller can count a record just once
+/// across the two copy contexts of the same repeat.
+pub(crate) fn pairing_support_with_hits(
+    bridges: &[Vec<(String, bool)>],
+    segs: &BTreeMap<String, (Vec<u8>, f64)>,
+    overlaps: &BTreeMap<((String, bool), (String, bool)), usize>,
+    reads: &[PathBuf],
+    report: &Report,
+    mut on_read_crossing: impl FnMut(usize, usize),
+) -> Result<Vec<Pairing>> {
     let usable = |b: &Vec<(String, bool)>| b.len() >= 3 && b.iter().all(|s| segs.contains_key(&s.0));
     let names: Vec<&str> = bridges
         .iter()
@@ -839,7 +853,7 @@ pub fn pairing_support(
         let head_z = if z.1 { sz.0 } else { lz as usize - K - sz.1 };
         let anchor_gap = g + tail_a + head_z;
         let (mut reads_x, mut pairs_x) = (0u64, 0u64);
-        for recs in by_anchors.get(&(ia.min(iz), ia.max(iz))).unwrap_or(&none) {
+        for &recs in by_anchors.get(&(ia.min(iz), ia.max(iz))).unwrap_or(&none) {
             let on_a = |ps: &Vec<Placed>| ps.iter().filter(|p| p.mol == ia).map(|p| orient(p, a.1, la)).collect::<Vec<_>>();
             let on_z = |ps: &Vec<Placed>| ps.iter().filter(|p| p.mol == iz).map(|p| orient(p, z.1, lz)).collect::<Vec<_>>();
             let single = recs.iter().any(|ps| {
@@ -848,6 +862,8 @@ pub fn pairing_support(
             });
             if single {
                 reads_x += 1;
+                // Each read-name group is stored once and borrowed throughout the scan.
+                on_read_crossing(bi, std::ptr::from_ref(recs) as usize);
                 continue;
             }
             if recs.len() == 2 {

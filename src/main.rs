@@ -2,6 +2,7 @@
 //! hybrid), find, assemble, check, solve, pan.
 
 mod assemble;
+mod assembly_report;
 mod assess;
 mod bait;
 mod chromosomes;
@@ -47,6 +48,7 @@ mod read_context;
 mod read_model;
 mod reconstruct;
 mod recruit;
+mod repeat_check;
 mod result;
 mod replay;
 mod replicate;
@@ -253,6 +255,8 @@ fn polish(args: PolishArgs) -> Result<()> {
 enum CheckCommand {
     /// Read support for every link, branch and repeat pairing of an assembly graph (GFA).
     Evidence(EvidenceArgs),
+    /// Check original-read support for two-copy repeats in finished organelle paths.
+    Repeats(repeat_check::Args),
     /// Count the complete reads that walk entry -> node -> exit through every repeat node of a
     /// graph. Diagnostic only: the graph is never changed.
     Unzip(UnzipArgs),
@@ -3237,6 +3241,7 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Assemble(AssembleCommand::Filter(args)) => components(args),
         Command::Assemble(AssembleCommand::Unify(args)) => unify(args),
         Command::Check(CheckCommand::Evidence(args)) => evidence(args),
+        Command::Check(CheckCommand::Repeats(args)) => repeat_check::check(args),
         Command::Check(CheckCommand::Unzip(args)) => unzip(args),
         Command::Check(CheckCommand::Assess(args)) => assess(args),
         Command::Check(CheckCommand::Methylation(args)) => {

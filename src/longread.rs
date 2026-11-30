@@ -348,20 +348,26 @@ fn log(message: &str) {
 }
 
 pub fn run_ont(mut args: OntArgs) -> Result<()> {
+    let started = Instant::now();
     args.options.chemistry = crate::r10_correct::OntChemistry::resolve(args.chemistry, args.r10);
-    finish(run(&args.reads, None, &args.options)?, &args.options)
+    let report = run(&args.reads, None, &args.options);
+    finish(report, &args.options, started)
 }
 
 pub fn run_hybrid(mut args: HybridArgs) -> Result<()> {
+    let started = Instant::now();
     args.options.chemistry = crate::r10_correct::OntChemistry::Legacy;
     let short = Short {
         reads: &args.short,
         max_bases: args.short_max_bases,
     };
-    finish(run(&args.long, Some(short), &args.options)?, &args.options)
+    let report = run(&args.long, Some(short), &args.options);
+    finish(report, &args.options, started)
 }
 
-fn finish(report: Value, o: &LongOptions) -> Result<()> {
+fn finish(report: Result<Value>, o: &LongOptions, started: Instant) -> Result<()> {
+    crate::result::write(&o.out, &report, started.elapsed().as_secs_f64())?;
+    let report = report?;
     eprintln!(
         "[ovasm] run: summary -> {}; peak RSS {}",
         o.out.join("summary.json").display(),

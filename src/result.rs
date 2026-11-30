@@ -212,6 +212,9 @@ pub fn write(out: &Path, report: &Result<Value>, seconds: f64) -> Result<Value> 
         "profile": profile,
     });
     fs::write(out.join("result.json"), serde_json::to_string_pretty(&result)? + "\n")?;
+    if let Err(error) = crate::assembly_report::write(out, &result) {
+        eprintln!("[ovasm] cannot write {}: {error}", out.join(crate::assembly_report::NAME).display());
+    }
     Ok(result)
 }
 
@@ -225,6 +228,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("molecules.fasta"), ">linear.1 circular=true length=16014 path=u0+\nACGT\n").unwrap();
+        fs::write(dir.join("organelle.gfa"), "S\tsample.u0\tACGT\tLN:i:4\tdp:f:83.700\n").unwrap();
         let ok: Result<Value> = Ok(json!({"organelle": "mitochondrion", "k": 1001, "decisive": false,
             "elapsed_seconds": 1.5, "peak_rss_mb": 420.0, "assessment": {"gene_calls": ["complete"]}}));
         let r = write(&dir, &ok, 2.04).unwrap();
@@ -233,6 +237,10 @@ mod tests {
         assert_eq!(r["organelles"][0]["molecules"][0]["length"], 16014);
         assert_eq!(r["organelles"][0]["files"]["molecules.fasta"], "molecules.fasta");
         assert_eq!(r["peak_memory_mb"], 420.0);
+        let text = fs::read_to_string(dir.join(crate::assembly_report::NAME)).unwrap();
+        assert!(text.contains("\nMethod\n"));
+        assert!(text.contains("sample.u0\t4\t83.700"));
+        assert!(text.contains("linear.1\t16014\tcircular"));
         let failed: Result<Value> = Err(anyhow::anyhow!("no k gave the reads an assembly graph"));
         let r = write(&dir, &failed, 1.0).unwrap();
         assert_eq!(r["status"], "failed");
