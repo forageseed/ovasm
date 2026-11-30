@@ -819,7 +819,10 @@ $\hat p$, take the 2.5% and 97.5% quantiles). Every read is also recorded as a s
 - Master circle (`--master-circle`, plant mitochondria; `promote_master_circle`): the best-ranked cover that is one circle through every anchor, with a read on every junction, goes
   first; junctions with fewer than `MASTER_MIN_JUNCTION_READS` = 3 reads (or weak) stay on it as `unresolved`. The sub-circles of the best cover of two or more circles are its isoforms when each
   junction has 3 reads and their lowest share is at least `MASTER_MIN_ISOFORM_SHARE` = 0.2. The reads can veto it: where, at a junction they decide, under `MASTER_MIN_JUNCTION_SHARE` = 0.5 of the
-  reads at either end go its way, it is demoted to an isoform (`minority_junctions`), and the best cover of two or more circles goes first wherever it ranked, or, without one, its anchors laid out the reads'
+  reads at either end go its way, the best cover of two or more circles goes first and the former master is demoted to an isoform (`minority_junctions`).
+  Without a multi-circle cover, two fully supported single circles visiting the same segment copies are retained as alternatives, with the originally ranked complete circle first and the result non-decisive.
+  An alternate circle with few crossing reads still prevents a split when the apparent majority is within local count uncertainty. Such an alternate remains a candidate.
+  When neither form was found, the anchors are laid out the reads'
   majority ways (`majority_split`: each walk from the anchor end the reads leave, checked against the phase constraints as in the search, then spelled and scored by the
   read model like any cover; circles where they close, linear molecules listed `unresolved` where they do not; a layout that cannot be spelled or scored is
   `split_error`, and the next cover goes first, or, with none, the master circle stays the output, not demoted). **Ranking uses the geometric mean of a bridge's shares at its two ends

@@ -204,7 +204,7 @@ pub struct MasterCircle {
     /// goes first and the master circle is listed among the isoforms.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub demoted: bool,
-    /// Another fully supported single-circle cover visits the same segment copies.
+    /// Another read-supported single-circle cover visits the same segment copies.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub alternative_full_circle: bool,
     /// The reads' majority ways could not be spelled or scored as a cover: why. The next cover
@@ -2734,7 +2734,7 @@ fn promote_master_circle(
     let idx = ranked.iter().position(|(_, c, f)| {
         single_circle(c, f) && f[0].bridges.iter().all(|&i| !br[i].topological && br[i].reads > 0)
     })?;
-    let unresolved = ranked[idx].2[0]
+    let unresolved: Vec<String> = ranked[idx].2[0]
         .bridges
         .iter()
         .filter(|&&i| br[i].reads < MASTER_MIN_JUNCTION_READS || br[i].weak)
@@ -2759,28 +2759,37 @@ fn promote_master_circle(
                 copies
             };
             let master_copies = segment_copies(&ranked[idx].0[0]);
-            let alternative = ranked.iter().enumerate().find(|(j, (walks, c, f))| {
-                *j != idx && single_circle(c, f)
-                    && c.molecules[0].length == master.length
-                    && f[0].bridges.iter().all(|&i| {
-                        !br[i].topological && !br[i].weak && br[i].reads >= MASTER_MIN_JUNCTION_READS
-                    })
+            let full_alternatives = ranked.iter().enumerate().filter(|(j, (walks, c, f))| {
+                *j != idx && single_circle(c, f) && c.molecules[0].length == master.length
+                    && f[0].bridges.iter().all(|&i| !br[i].topological && br[i].reads > 0)
                     && segment_copies(&walks[0]) == master_copies
             });
-            if let Some((_, (_, cover, found))) = alternative {
-                let alternate = &cover.molecules[0];
-                let share = found[0].bridges.iter().map(|&i| low[i]).reduce(f64::min).unwrap_or(1.0);
-                let isoform = Isoform {
-                    path: alternate.path.clone(),
-                    length: alternate.length,
-                    bridge_reads: alternate.bridge_reads.clone(),
-                    share,
-                };
+            let supported = full_alternatives.clone().find(|(_, (_, _, f))| {
+                f[0].bridges.iter().all(|&i| !br[i].weak && br[i].reads >= MASTER_MIN_JUNCTION_READS)
+            });
+            let strongly_outvoted = master_found.bridges.iter().any(|&i| {
+                let share = low[i];
+                // Score test of a half share at the less-supported end. Local counts
+                // of 3 versus 4 do not establish a majority large enough to split.
+                share > 0.0 && share < MASTER_MIN_JUNCTION_SHARE
+                    && (1.0 - 2.0 * share) * (br[i].reads as f64 / share).sqrt() > 1.96
+            });
+            if supported.is_some() || (!strongly_outvoted && full_alternatives.clone().next().is_some()) {
+                let isoforms = supported.map(|(_, (_, cover, found))| {
+                    let alternate = &cover.molecules[0];
+                    let share = found[0].bridges.iter().map(|&i| low[i]).reduce(f64::min).unwrap_or(1.0);
+                    Isoform {
+                        path: alternate.path.clone(),
+                        length: alternate.length,
+                        bridge_reads: alternate.bridge_reads.clone(),
+                        share,
+                    }
+                }).into_iter().collect();
                 ranked[..=idx].rotate_right(1);
                 return Some(MasterCircle {
                     promoted_from_rank: idx,
                     unresolved,
-                    isoforms: vec![isoform],
+                    isoforms,
                     isoforms_rejected: Vec::new(),
                     minority_junctions,
                     demoted: false,
