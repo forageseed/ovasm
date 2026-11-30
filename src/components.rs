@@ -59,6 +59,23 @@ pub struct ComponentParams {
     /// is open, as a gene-free piece may then be the rest of the chromosome.
     #[serde(skip_serializing_if = "is_false")]
     pub reject_beside_closed_reference: bool,
+    /// The safety net of the runs no other filter covers (`run` from seeds or protein seeds):
+    /// a component that is mostly nuclear rDNA (`is_rdna_array`) goes, whatever its genes; one
+    /// with a target gene stays otherwise; one without stays, reason "gene_free", unless it is a
+    /// copy of the other organelle (`min_other_genes` of its genes), holds nuclear-type rRNA
+    /// (`NUCLEAR_RDNA_MIN_BP`) or its depth is above `depth_factor` times the reference's (when
+    /// `judge_depth`). A gene-free component below the reference's depth stays too, reason
+    /// "gene_free_shallow": the net judges what the graph shows, and shallow real chromosome
+    /// pieces (Carex depauperata mt, three pieces at 0.24-0.25 of the depth, 97-99.9% of them in
+    /// the DToL MITO) would otherwise leave the graph users read. What the net removes is written
+    /// to `components.excluded.gfa` beside the report. Gene-free chromosomes are real parts of
+    /// mitochondria (Silene noctiflora, Larix: several of 9-20 chromosomes without a protein
+    /// gene), so having no gene is no reason to go. Ulmus glabra (HiFi, before the seed copy
+    /// rule): the nuclear 45S rDNA array, 10.4 kb at 86-106x, entered the plastid output as a
+    /// component of its own (11,584 bp, 11,348 of them nuclear rDNA); the 240 bp ndhD-like
+    /// stretch of the unit is a plastid gene to the panel, so it is the rRNA that excludes it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub gene_free_safety_net: bool,
     /// Components that the gene rules leave are judged on depth against the reference
     /// (`depth_factor`, `gene_depth_factor`). Off where the target is no deeper than the nucleus
     /// in these reads (protein seeds from the whole-read scan, recruited without the depth gate):
@@ -101,6 +118,7 @@ impl Default for ComponentParams {
             out_unassigned_gfa: None,
             reject_other_only: false,
             reject_beside_closed_reference: false,
+            gene_free_safety_net: false,
             judge_depth: true,
             reject_other_without_reference: false,
             depth_factor: 2.0,
@@ -172,6 +190,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 fn is_true(value: &bool) -> bool {
     *value
 }
@@ -188,6 +210,93 @@ pub struct Stat {
     pub closed: bool,
     /// The target genes (names) behind `target_genes`.
     pub target_names: Vec<String>,
+    /// Bases in runs of k-mers of the nuclear rDNA reference (`nuclear_rdna_bp`); counted for
+    /// `ComponentParams::gene_free_safety_net` only.
+    pub nuclear_rdna_bp: usize,
+    /// Share of the component's 21-mers in the other organelle's finished sequence, when the
+    /// run has it (`run_with_other`); `None` leaves the gene rules as they were.
+    pub other_kmer_share: Option<f64>,
+}
+
+/// A component is a copy of the other organelle by its genes only when it is also mostly that
+/// organelle's sequence, if that sequence is known (`Stat::other_kmer_share`). A mitochondrial
+/// stretch holding long MTPTs carries plastid genes but few plastid k-mers: Carex laevigata
+/// (freeze-1124-v2) lost a 178,002 bp mitochondrial unitig at the mitochondrion's depth (145.8x
+/// against 144.1x) with 13 plastid and no mitochondrial panel genes, 6.7% of its 21-mers in the
+/// plastid, as "other_organelle_copy"; a leaked plastome or plastid piece shares nearly all.
+pub const OTHER_COPY_MIN_KMER_SHARE: f64 = 0.5;
+
+fn other_organelle_copy(s: &Stat, p: &ComponentParams) -> bool {
+    s.other_genes >= p.min_other_genes
+        && s.other_kmer_share.map_or(true, |f| f >= OTHER_COPY_MIN_KMER_SHARE)
+}
+
+/// Nuclear rDNA bases (`nuclear_rdna_bp`) that make a component hold nuclear-type rRNA. The
+/// organelles' own rRNA genes (bacterial type) share a few short motifs with it: at most
+/// NUCLEAR_RDNA_MAX_ORGANELLE_BP measured in the 26 HiFi plants' graphs; a nuclear rDNA unit
+/// gives thousands.
+pub const NUCLEAR_RDNA_MIN_BP: usize = 1_000;
+/// k of the nuclear rDNA match: long enough that bacterial-type rRNA shares only short motifs.
+const NUCLEAR_RDNA_K: usize = 21;
+/// One nuclear 45S rDNA unit (18S-5.8S-26S with its spacers): Ulmus glabra, assembled by ovasm
+/// from PRJEB73639 HiFi reads (the 10,362 bp circle beside the plastid, 366e052). Land-plant
+/// nuclear rRNA genes are conserved enough for 21-mers across the land plants; animal and fungal
+/// ones match in the most conserved stretches of 18S and 28S only.
+const NUCLEAR_RDNA: &str = include_str!("../data/nuclear_rdna.fa");
+
+fn nuclear_rdna_kmers() -> &'static FxHashSet<u64> {
+    static SET: std::sync::OnceLock<FxHashSet<u64>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        let seq: Vec<u8> = NUCLEAR_RDNA
+            .lines()
+            .filter(|l| !l.starts_with('>'))
+            .flat_map(|l| l.trim().bytes())
+            .collect();
+        crate::kmer::CanonicalKmers::new(&seq, NUCLEAR_RDNA_K).map(|(_, k)| k).collect()
+    })
+}
+
+/// Bases of `seq` in runs of k-mers of the nuclear rDNA reference.
+pub fn nuclear_rdna_bp(seq: &[u8]) -> usize {
+    let set = nuclear_rdna_kmers();
+    let (mut bp, mut run_end) = (0usize, 0usize);
+    for (pos, kmer) in crate::kmer::CanonicalKmers::new(seq, NUCLEAR_RDNA_K) {
+        if set.contains(&kmer) {
+            let end = pos + NUCLEAR_RDNA_K;
+            bp += end - run_end.max(pos);
+            run_end = end;
+        }
+    }
+    bp
+}
+
+/// A component that is a nuclear rDNA array: at least `NUCLEAR_RDNA_MIN_BP` of nuclear rDNA, and
+/// at least half of its bases. Organelle chromosomes hold no such stretch of it, so this holds
+/// whatever genes the panel finds (a 45S unit may carry an organelle-like stretch).
+fn is_rdna_array(s: &Stat) -> bool {
+    s.nuclear_rdna_bp >= NUCLEAR_RDNA_MIN_BP && 2 * s.nuclear_rdna_bp >= s.length
+}
+
+/// The safety net's call on a component other than the reference
+/// (`ComponentParams::gene_free_safety_net`).
+fn safety_net_call(s: &Stat, ref_depth: Option<f64>, p: &ComponentParams) -> (bool, &'static str) {
+    if is_rdna_array(s) {
+        return (false, "nuclear_rrna");
+    }
+    if s.target_genes > 0 {
+        return (true, "target_genes");
+    }
+    if other_organelle_copy(s, p) {
+        return (false, "other_organelle_copy");
+    }
+    if s.nuclear_rdna_bp >= NUCLEAR_RDNA_MIN_BP {
+        return (false, "nuclear_rrna");
+    }
+    match (s.depth, ref_depth) {
+        (Some(d), Some(r)) if p.judge_depth && d > r * p.depth_factor => (false, "depth_above_reference"),
+        (Some(d), Some(r)) if p.judge_depth && d * p.depth_factor < r => (true, "gene_free_shallow"),
+        _ => (true, "gene_free"),
+    }
 }
 
 /// The reference component and, for every component, whether it stays and why.
@@ -214,7 +323,9 @@ pub fn decide(stats: &[Stat], p: &ComponentParams) -> (Option<usize>, Vec<(bool,
         let calls = stats
             .iter()
             .map(|s| {
-                if p.reject_other_without_reference && s.other_genes >= p.min_other_genes && s.other_genes >= 2 * s.target_genes {
+                if p.gene_free_safety_net && (is_rdna_array(s) || s.target_genes == 0 && s.nuclear_rdna_bp >= NUCLEAR_RDNA_MIN_BP) {
+                    (false, "nuclear_rrna")
+                } else if p.reject_other_without_reference && s.other_genes >= p.min_other_genes && s.other_genes >= 2 * s.target_genes {
                     (false, "other_organelle_no_reference")
                 } else {
                     (true, "no_reference")
@@ -231,6 +342,9 @@ pub fn decide(stats: &[Stat], p: &ComponentParams) -> (Option<usize>, Vec<(bool,
             if i == r {
                 return (true, "reference");
             }
+            if p.gene_free_safety_net {
+                return safety_net_call(s, stats[r].depth, p);
+            }
             let Some(d) = s.depth else {
                 return (true, "no_depth");
             };
@@ -245,7 +359,7 @@ pub fn decide(stats: &[Stat], p: &ComponentParams) -> (Option<usize>, Vec<(bool,
                 } else {
                     "genes_on_closed_reference"
                 })
-            } else if s.other_genes >= p.min_other_genes && s.other_genes >= 2 * s.target_genes {
+            } else if other_organelle_copy(s, p) && s.other_genes >= 2 * s.target_genes {
                 (false, "other_organelle")
             } else if !p.judge_depth {
                 (true, "depth_not_judged")
@@ -282,11 +396,17 @@ pub struct ComponentReport {
     /// The same for the other organelle.
     pub other_genes: Vec<(String, u64)>,
     pub kept: bool,
-    /// "reference", "target_genes", "depth_like_reference", "no_reference", "no_depth" (kept);
-    /// "other_organelle", "target_genes_but_depth_far_below_reference", "depth_below_reference",
-    /// "depth_above_reference", "no_genes_beside_closed_reference", "genes_on_closed_reference"
-    /// (removed).
+    /// "reference", "target_genes", "depth_like_reference", "no_reference", "no_depth",
+    /// "gene_free", "gene_free_shallow" (kept); "other_organelle", "target_genes_but_depth_far_below_reference",
+    /// "depth_below_reference", "depth_above_reference", "no_genes_beside_closed_reference",
+    /// "genes_on_closed_reference", "other_organelle_copy", "nuclear_rrna" (removed).
     pub reason: &'static str,
+    /// `Stat::nuclear_rdna_bp` (safety net only).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub nuclear_rdna_bp: usize,
+    /// `Stat::other_kmer_share`, when the other organelle's sequence was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_kmer_share: Option<f64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub read_origin_evidence: Vec<SegmentOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -295,7 +415,11 @@ pub struct ComponentReport {
     pub target_assignment: &'static str,
 }
 
+/// File name, beside the report, of the components the safety net removed
+/// (`ComponentParams::gene_free_safety_net`).
+pub const EXCLUDED_GFA: &str = "components.excluded.gfa";
 #[derive(Serialize)]
+
 pub struct ComponentsReport {
     pub tool: &'static str,
     pub version: &'static str,
@@ -317,7 +441,14 @@ pub struct ComponentsReport {
     pub removed_length: usize,
     /// GFA lines other than S left out because they name a removed segment.
     pub removed_lines: usize,
+    /// `EXCLUDED_GFA` when the safety net removed a component.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excluded_gfa: Option<String>,
     pub components: Vec<ComponentReport>,
+    pub elapsed_seconds: f64,
+    pub cpu_seconds: Option<f64>,
+    pub stage_peak_rss_mb: Option<f64>,
+    pub peak_rss_mb: Option<f64>,
 }
 
 /// Connected components of the graph: for each, its segments in graph order; components in
@@ -394,6 +525,22 @@ pub fn run(
     out_gfa: &Path,
     out_json: &Path,
 ) -> Result<ComponentsReport> {
+    run_with_other(gfa, organelle, panel, p, out_gfa, out_json, None)
+}
+
+/// `run`, with the other organelle's finished 21-mers (`graph_end_addback::plastid_words`)
+/// to tell its copies from target sequence that holds some of its genes
+/// (`OTHER_COPY_MIN_KMER_SHARE`).
+pub fn run_with_other(
+    gfa: &Path,
+    organelle: &str,
+    panel: &Panel,
+    p: &ComponentParams,
+    out_gfa: &Path,
+    out_json: &Path,
+    other_words: Option<&FxHashSet<u64>>,
+) -> Result<ComponentsReport> {
+    let stage_guard = crate::metrics::StageGuard::start("components");
     let target_is_mito = match organelle {
         "mitochondrion" => true,
         "plastid" => false,
@@ -456,6 +603,21 @@ pub fn run(
             other_genes: other.genes,
             closed,
             target_names: target.gene_segments.iter().map(|g| g.0.clone()).collect(),
+            nuclear_rdna_bp: if p.gene_free_safety_net {
+                part.iter().map(|&s| nuclear_rdna_bp(&g.seqs[s])).sum()
+            } else {
+                0
+            },
+            other_kmer_share: other_words.map(|words| {
+                let (mut total, mut shared) = (0usize, 0usize);
+                for &s in part {
+                    for (_, key) in crate::kmer::CanonicalKmers::new(&g.seqs[s], crate::graph_end_addback::K) {
+                        total += 1;
+                        shared += usize::from(words.contains(&key));
+                    }
+                }
+                shared as f64 / total.max(1) as f64
+            }),
         });
         genes.push((target.gene_segments, other.gene_segments));
     }
@@ -585,6 +747,8 @@ pub fn run(
             other_genes,
             kept,
             reason,
+            nuclear_rdna_bp: stat.nuclear_rdna_bp,
+            other_kmer_share: stat.other_kmer_share,
             read_origin_evidence,
             read_origin_status,
             target_assignment,
@@ -606,6 +770,19 @@ pub fn run(
     let (filtered, removed_lines) = filter_gfa(&text, &removed);
     fs::create_dir_all(out_gfa.parent().unwrap_or(Path::new(".")))?;
     fs::write(out_gfa, filtered)?;
+    // the safety net's removed components, kept apart for whoever wants to look at them
+    let excluded_gfa = if p.gene_free_safety_net && !removed.is_empty() {
+        let kept_segments: FxHashSet<&str> = components
+            .iter()
+            .filter(|c| c.kept)
+            .flat_map(|c| c.segments.iter().map(String::as_str))
+            .collect();
+        let path = out_json.with_file_name(EXCLUDED_GFA);
+        fs::write(&path, filter_gfa(&text, &kept_segments).0)?;
+        Some(EXCLUDED_GFA.to_string())
+    } else {
+        None
+    };
     let sum = |kept: bool, f: &dyn Fn(&ComponentReport) -> usize| -> usize {
         components.iter().filter(|c| c.kept == kept).map(f).sum()
     };
@@ -628,8 +805,19 @@ pub fn run(
         removed_segments: sum(false, &|c| c.segments.len()),
         removed_length: sum(false, &|c| c.length),
         removed_lines,
+        excluded_gfa,
         components,
+        elapsed_seconds: 0.0,
+        cpu_seconds: None,
+        stage_peak_rss_mb: None,
+        peak_rss_mb: None,
     };
+    let stage = stage_guard.finish();
+    let mut report = report;
+    report.elapsed_seconds = stage.elapsed_seconds;
+    report.cpu_seconds = stage.cpu_seconds;
+    report.stage_peak_rss_mb = stage.stage_peak_rss_mb;
+    report.peak_rss_mb = stage.peak_rss_mb;
     fs::write(out_json, serde_json::to_string_pretty(&report)?)?;
     Ok(report)
 }
@@ -757,6 +945,20 @@ mod tests {
         Panel::parse(&t, 6, &[]).unwrap()
     }
 
+    #[test]
+    fn plastid_genes_on_mostly_mitochondrial_sequence_are_no_plastid_copy() {
+        let q = ComponentParams { gene_free_safety_net: true, ..ComponentParams::default() };
+        let main = stat(2_500_000, 144.0, 34, 21);
+        let mtpt_rich = |share| Stat { other_kmer_share: share, ..stat(178_002, 145.8, 0, 13) };
+        // unknown plastid sequence: the gene rule as before
+        assert_eq!(decide(&[main.clone(), mtpt_rich(None)], &q).1[1], (false, "other_organelle_copy"));
+        assert_eq!(decide(&[main.clone(), mtpt_rich(Some(0.067))], &q).1[1], (true, "gene_free"));
+        assert_eq!(decide(&[main.clone(), mtpt_rich(Some(0.95))], &q).1[1], (false, "other_organelle_copy"));
+        let plain = ComponentParams::default();
+        assert_eq!(decide(&[main.clone(), mtpt_rich(Some(0.067))], &plain).1[1], (true, "depth_like_reference"));
+        assert_eq!(decide(&[main, mtpt_rich(Some(0.95))], &plain).1[1], (false, "other_organelle"));
+    }
+
     fn stat(length: usize, depth: f64, target_genes: usize, other_genes: usize) -> Stat {
         Stat {
             length,
@@ -765,7 +967,74 @@ mod tests {
             other_genes,
             closed: false,
             target_names: (0..target_genes).map(|i| format!("g{i}")).collect(),
+            nuclear_rdna_bp: 0,
+            other_kmer_share: None,
         }
+    }
+
+    #[test]
+    fn the_safety_net_keeps_gene_free_components_at_the_organelle_depth_only() {
+        let p = ComponentParams { gene_free_safety_net: true, ..ComponentParams::default() };
+        // nuclear rDNA at the organelle's depth (Ulmus glabra), its ndhD-like stretch a gene
+        let rdna = Stat { nuclear_rdna_bp: 11_348, ..stat(11_584, 101.0, 1, 0) };
+        // a chromosome with a gene and a short rDNA-like stretch stays
+        let insert = Stat { nuclear_rdna_bp: 1_500, ..stat(80_000, 100.0, 3, 0) };
+        let (r, why) = reasons_with(
+            &[
+                stat(159_282, 120.0, 70, 2),
+                // a gene-free chromosome at the organelle's depth (Silene, Larix)
+                stat(40_000, 90.0, 0, 0),
+                // the same with a plastid-derived insert of a few genes
+                stat(60_000, 110.0, 0, 3),
+                // a copy of the other organelle
+                stat(30_000, 100.0, 0, 9),
+                rdna,
+                insert,
+                // without genes, far from the organelle's depth either way
+                stat(20_000, 30.0, 0, 0),
+                stat(20_000, 400.0, 0, 0),
+                // a target gene, however shallow: the net never removes it
+                stat(9_000, 5.0, 1, 0),
+            ],
+            &p,
+        );
+        assert_eq!(r, Some(0));
+        assert_eq!(
+            why,
+            [
+                "reference",
+                "gene_free",
+                "gene_free",
+                "other_organelle_copy",
+                "nuclear_rrna",
+                "target_genes",
+                "gene_free_shallow",
+                "depth_above_reference",
+                "target_genes",
+            ]
+        );
+        let kept: Vec<bool> = decide(&[stat(159_282, 120.0, 70, 2), stat(20_000, 30.0, 0, 0)], &p).1.into_iter().map(|c| c.0).collect();
+        assert_eq!(kept, [true, true], "a shallow gene-free component stays");
+        // depth not judged (shallow seeds): only the copy and the rRNA go
+        let q = ComponentParams { judge_depth: false, ..p.clone() };
+        let (_, why) = reasons_with(&[stat(150_000, 100.0, 60, 0), stat(20_000, 30.0, 0, 0), Stat { nuclear_rdna_bp: 1_000, ..stat(10_000, 100.0, 0, 0) }], &q);
+        assert_eq!(why, ["reference", "gene_free", "nuclear_rrna"]);
+    }
+
+    #[test]
+    fn the_nuclear_rdna_reference_matches_itself_and_not_random_sequence() {
+        let unit: Vec<u8> = NUCLEAR_RDNA.lines().filter(|l| !l.starts_with('>')).flat_map(|l| l.trim().bytes()).collect();
+        assert!(unit.len() > 10_000);
+        assert_eq!(nuclear_rdna_bp(&unit), unit.len());
+        let rc: Vec<u8> = unit.iter().rev().map(|&c| match c { b'A' => b'T', b'C' => b'G', b'G' => b'C', _ => b'A' }).collect();
+        assert_eq!(nuclear_rdna_bp(&rc), unit.len());
+        assert!(nuclear_rdna_bp(noncoding(50_000, 3).as_bytes()) < 100);
+    }
+
+    /// `decide` with `p`: the reference and each component's reason.
+    fn reasons_with(stats: &[Stat], p: &ComponentParams) -> (Option<usize>, Vec<&'static str>) {
+        let (r, calls) = decide(stats, p);
+        (r, calls.into_iter().map(|c| c.1).collect())
     }
 
     #[test]

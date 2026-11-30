@@ -1,5 +1,41 @@
 # Assembly assessment (`assessment.json`)
 
+Each `ovasm run` also writes `assembly-report.txt`. It explains the
+workflow, shows the command, start time, finish time and run status, lists
+representative and candidate sequences, and tabulates the length and k-mer
+depth of each exported graph tig. `ovasm.log` starts with the full command,
+working directory, package version, and Git source revision when available.
+Each line has a UTC timestamp. Module events such as `[ovasm:filter]` show
+when the module starts, finishes, is skipped, or is interrupted. Stage records
+include elapsed time, CPU time,
+sampled peak resident memory, and available counters. The log also records
+recruitment passes, the k attempts, the selected graph, and the run outcome.
+The final resource summary uses process CPU time and the OS process high-water
+mark for resident memory. Durations use seconds, minutes above five minutes,
+and hours, minutes, and seconds above one hour. For dual-organelle runs,
+each organelle's assembly has its own duration. Shared recruitment and
+total run time are recorded once per run. Reusing an output directory
+appends the new run to its log.
+
+## Repeat pairing evidence from original reads
+
+Run `ovasm check repeats --assembly <organelle-output> --reads <original.fastq.gz>
+--out <report.json>` to examine exact two-copy repeats in the assembly's
+representative and candidate paths. The check finds repeats from 100 bp by
+default, including those within graph segments or across a circular origin.
+It measures the four possible flank pairings with single reads on both anchors.
+Reads compatible with both configurations are counted as ambiguous.
+
+The report includes observed crossings, library-based expected crossings when
+the assembly graph provides a usable calibration, and the minority fraction.
+Where no reads cross, the fraction is unavailable. If just one pairing is
+observed, the report gives a one-sided 95% upper bound for the unobserved
+pairing. These are local read fractions. Exact copies with indistinguishable
+flanks remain unresolved. This check reads the assembly and writes the
+requested report.
+
+## Assessment written by the assembly
+
 `ovasm run` ends every organelle with `ovasm check assess`, which writes `assessment.json` and a
 summary of it under `"assessment"` in `summary.json`. Everything in it comes from files the run
 already wrote (the assembly graph, `evidence.json`, `linearization.json`, `chromosomes.json`,

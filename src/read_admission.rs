@@ -384,6 +384,13 @@ impl Exclusions {
         Ok(())
     }
 
+    pub(crate) fn discard_pass(&mut self, pass: usize) {
+        for row in &mut self.records {
+            row.organelle_match_passes.retain(|&p| p != pass);
+            row.partial_match_passes.retain(|&p| p != pass);
+        }
+    }
+
     pub(crate) fn report(self, bait: &BaitSet, kmer_gate: bool) -> ExclusionReport {
         let library_walk_skipped_targets = bait.targets.iter().enumerate()
             .filter(|(i, _)| kmer_gate && self.protects(*i))

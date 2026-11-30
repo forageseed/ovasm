@@ -33,15 +33,12 @@ fn audit_nuclear_count_histogram() {
             u64::MAX / params.scale,
         )
         .unwrap();
-        let mut histogram = BTreeMap::<u32, u64>::new();
-        for &count in sketch.counts.values() {
-            *histogram.entry(count).or_default() += 1;
-        }
+        let histogram = sketch.raw_histogram();
         let report = json!({
             "input": input,
             "bases": sketch.bases,
-            "sampled_distinct_kmers": sketch.counts.len(),
-            "current_nuclear_peak": nuclear_peak(&sketch.counts),
+            "sampled_distinct_kmers": sketch.distinct_sampled(),
+            "current_nuclear_peak": nuclear_peak(&sketch),
             "histogram": histogram,
         });
         println!("{}: {}", report["input"], report["current_nuclear_peak"]);
@@ -91,7 +88,7 @@ fn audit_read_context_nuclear_histogram() {
             .iter()
             .max_by_key(|&(&c, &n)| (n, std::cmp::Reverse(c)))
             .map_or(1, |(&c, _)| c);
-        let report = json!({"input": input, "raw_nuclear_peak": nuclear_peak(&sketch.counts),
+        let report = json!({"input": input, "raw_nuclear_peak": nuclear_peak(&sketch),
             "read_context_nuclear_peak": peak, "read_context_histogram": histogram});
         println!(
             "{}: {} -> {}",
@@ -104,27 +101,27 @@ fn audit_read_context_nuclear_histogram() {
 
 /// `context_supported_keys` with the quartiles over every sampled k-mer of the read,
 /// singletons included (the rule up to 0.2.1), for comparison.
-fn supported_with_singletons(keys: Vec<u64>, counts: &FxHashMap<u64, u32>) -> Vec<u64> {
-    let mut depths: Vec<u32> = keys.iter().map(|key| counts[key]).collect();
-    if depths.is_empty() {
+fn supported_with_singletons(keys: Vec<u64>, sketch: &Sketch) -> Vec<u64> {
+    if keys.is_empty() {
         return Vec::new();
     }
+    let mut depths: Vec<u32> = keys.iter().map(|&key| sketch.count(key)).collect();
     depths.sort_unstable();
     let q = |f: f64| depths[((depths.len() - 1) as f64 * f).round() as usize];
     let (lo, hi) = (q(0.25), q(0.75));
     keys.into_iter()
-        .filter(|key| {
-            let count = counts[key];
+        .filter(|&key| {
+            let count = sketch.count(key);
             count >= 2 && count >= lo && count <= hi
         })
         .collect()
 }
 
 /// `context_supported_keys` with the quartiles over the read's recurrent k-mers only.
-fn supported_recurrent(keys: Vec<u64>, counts: &FxHashMap<u64, u32>) -> Vec<u64> {
+fn supported_recurrent(keys: Vec<u64>, sketch: &Sketch) -> Vec<u64> {
     let mut depths: Vec<u32> = keys
         .iter()
-        .map(|key| counts[key])
+        .map(|&key| sketch.count(key))
         .filter(|&c| c >= 2)
         .collect();
     if depths.is_empty() {
@@ -134,8 +131,8 @@ fn supported_recurrent(keys: Vec<u64>, counts: &FxHashMap<u64, u32>) -> Vec<u64>
     let q = |f: f64| depths[((depths.len() - 1) as f64 * f).round() as usize];
     let (lo, hi) = (q(0.25), q(0.75));
     keys.into_iter()
-        .filter(|key| {
-            let count = counts[key];
+        .filter(|&key| {
+            let count = sketch.count(key);
             count >= 2 && count >= lo && count <= hi
         })
         .collect()
@@ -179,10 +176,7 @@ fn audit_depth_gate() {
     for (name, inputs) in manifest {
         let t0 = Instant::now();
         let sketch = build_sketch(read_batches(&inputs), &params, threshold).unwrap();
-        let mut raw = BTreeMap::<u32, u64>::new();
-        for &count in sketch.counts.values() {
-            *raw.entry(count).or_default() += 1;
-        }
+        let raw = sketch.raw_histogram();
         let (mut old, mut new) = (
             rustc_hash::FxHashSet::default(),
             rustc_hash::FxHashSet::default(),
@@ -202,7 +196,7 @@ fn audit_depth_gate() {
                     let distinct = keys.iter().collect::<rustc_hash::FxHashSet<_>>().len();
                     let mut depths: Vec<u32> = keys
                         .iter()
-                        .map(|k| sketch.counts[k])
+                        .map(|k| sketch.count(*k))
                         .filter(|&c| c >= 2)
                         .collect();
                     depths.sort_unstable();
@@ -230,8 +224,8 @@ fn audit_depth_gate() {
                         q(0.75)
                     );
                     (
-                        supported_with_singletons(keys.clone(), &sketch.counts),
-                        supported_recurrent(keys, &sketch.counts),
+                        supported_with_singletons(keys.clone(), &sketch),
+                        supported_recurrent(keys, &sketch),
                         row,
                     )
                 })
@@ -251,7 +245,7 @@ fn audit_depth_gate() {
         let histogram = |keys: &rustc_hash::FxHashSet<u64>| {
             let mut h = BTreeMap::<u32, u64>::new();
             for key in keys {
-                *h.entry(sketch.counts[key]).or_default() += 1;
+                *h.entry(sketch.count(*key)).or_default() += 1;
             }
             h
         };
@@ -263,8 +257,8 @@ fn audit_depth_gate() {
             "name": name,
             "inputs": inputs,
             "bases": sketch.bases,
-            "sampled_distinct_kmers": sketch.counts.len(),
-            "raw_mode_from_2": nuclear_peak(&sketch.counts),
+            "sampled_distinct_kmers": sketch.distinct_sampled(),
+            "raw_mode_from_2": nuclear_peak(&sketch),
             "context_peak_with_singletons": mode_of(&old_h),
             "context_peak_recurrent": mode_of(&new_h),
             "read_median_mode": mode_of(&medians),

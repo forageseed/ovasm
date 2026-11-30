@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::kmer::CanonicalKmers;
@@ -26,7 +27,13 @@ pub struct BaitSet {
     map: FxHashMap<u64, u8>,
     pub targets: Vec<Target>,
     lookup: Option<LookupIndex>,
-    changes: Option<FxHashSet<u64>>,
+    changes: Option<FxHashMap<u64, u8>>,
+    /// Bitmask of target indices whose bait set gained k-mers since the last `take_changes`.
+    pub changed_targets: u8,
+    /// The reads are high-error long reads (PacBio CLR; `find recruit --high-error`, set only by
+    /// `ovasm run ont` when it detects them): solid k-mers from reads are counted with
+    /// `SolidCounting::HighError`. Off: `SolidCounting::Exact`, as before the CLR changes.
+    pub high_error: bool,
 }
 
 /// Read-only index of the bait used during one scan: a blocked Bloom filter (three bits in one
@@ -168,6 +175,18 @@ impl BaitSet {
             targets: Vec::new(),
             lookup: None,
             changes: None,
+            changed_targets: 0,
+            high_error: false,
+        }
+    }
+
+    /// How this bait counts solid k-mers from reads (`high_error`); `smooth_hist` applies to
+    /// high-error reads only.
+    pub(crate) fn solid_counting(&self, smooth_hist: bool) -> SolidCounting {
+        if self.high_error {
+            SolidCounting::HighError { smooth_hist }
+        } else {
+            SolidCounting::Exact
         }
     }
 
@@ -211,6 +230,19 @@ impl BaitSet {
     /// (Nipponbare: the NC_011033 seed held 211 bp of a 1.4 kb stretch, which no short read was
     /// recruited for). The genome-size estimate is the number of solid k-mers.
     pub fn add_seed_reads(&mut self, target: usize, path: &Path, min_count: u32) -> Result<usize> {
+        self.add_seed_reads_with_peak_fraction(target, path, min_count, SEED_PEAK_FRACTION)
+    }
+
+    /// Seed a target from reads using a caller-supplied `peak_fraction`; high-error reads
+    /// (`high_error`) take the 5-bin smoothed depth peak (suppressing noisy CLR error-tail
+    /// wiggles without biasing toward high-copy regions).
+    pub fn add_seed_reads_with_peak_fraction(
+        &mut self,
+        target: usize,
+        path: &Path,
+        min_count: u32,
+        peak_fraction: f64,
+    ) -> Result<usize> {
         self.lookup = None;
         let mut reader = needletail::parse_fastx_file(path)
             .with_context(|| format!("cannot read seed reads {}", path.display()))?;
@@ -220,18 +252,20 @@ impl BaitSet {
                 record.with_context(|| format!("malformed record in {}", path.display()))?;
             reads.push(record.seq().into_owned());
         }
-        let solid = solid_kmers(
+        let solid = solid_kmers_with(
             self.k,
             reads.iter().map(Vec::as_slice),
             min_count,
-            SEED_PEAK_FRACTION,
+            peak_fraction,
+            self.solid_counting(true),
         );
         let bit = 1u8 << target;
         for &kmer in &solid {
             let entry = self.map.entry(kmer).or_insert(0);
             if *entry & bit == 0 {
                 if let Some(changes) = self.changes.as_mut() {
-                    changes.insert(kmer);
+                    *changes.entry(kmer).or_insert(0) |= bit;
+                    self.changed_targets |= bit;
                 }
             }
             *entry |= bit;
@@ -257,7 +291,8 @@ impl BaitSet {
             let entry = self.map.entry(kmer).or_insert(0);
             if *entry & bit == 0 {
                 if let Some(changes) = self.changes.as_mut() {
-                    changes.insert(kmer);
+                    *changes.entry(kmer).or_insert(0) |= bit;
+                    self.changed_targets |= bit;
                 }
                 *entry |= bit;
                 added += 1;
@@ -277,11 +312,12 @@ impl BaitSet {
         self.lookup = None;
         let bit = 1u8 << target;
         let mut added = 0;
-        for kmer in solid_kmers(self.k, reads, min_count, 0.1) {
+        for kmer in solid_kmers_with(self.k, reads, min_count, 0.1, self.solid_counting(false)) {
             let entry = self.map.entry(kmer).or_insert(0);
             if *entry & bit == 0 {
                 if let Some(changes) = self.changes.as_mut() {
-                    changes.insert(kmer);
+                    *changes.entry(kmer).or_insert(0) |= bit;
+                    self.changed_targets |= bit;
                 }
                 *entry |= bit;
                 added += 1;
@@ -296,10 +332,16 @@ impl BaitSet {
         I: IntoIterator<Item = &'a [u8]>,
     {
         let bit = 1u8 << target;
-        solid_kmers(self.k, reads, min_count, 0.1)
+        solid_kmers_with(self.k, reads, min_count, 0.1, self.solid_counting(false))
             .into_iter()
             .filter(|kmer| self.map.get(kmer).map_or(true, |&m| m & bit == 0))
             .collect()
+    }
+
+    /// Number of k-mers currently assigned to `target`, without allocating.
+    pub fn target_kmer_count(&self, target: usize) -> usize {
+        let bit = 1u8 << target;
+        self.map.values().filter(|&&m| m & bit != 0).count()
     }
 
     /// Add k-mers to a target; returns how many were new to it.
@@ -311,7 +353,8 @@ impl BaitSet {
             let entry = self.map.entry(kmer).or_insert(0);
             if *entry & bit == 0 {
                 if let Some(changes) = self.changes.as_mut() {
-                    changes.insert(kmer);
+                    *changes.entry(kmer).or_insert(0) |= bit;
+                    self.changed_targets |= bit;
                 }
                 *entry |= bit;
                 added += 1;
@@ -332,12 +375,18 @@ impl BaitSet {
     /// `CanonicalKmers::new(seq, k).map(|(pos, km)| (pos, self.get(km)))` gives them, with the
     /// prepared index's memory reads issued ahead so that their latencies overlap.
     #[inline]
-    pub fn scan_masks(&self, seq: &[u8], mut f: impl FnMut(usize, u8)) {
+    pub fn scan_masks_until(
+        &self,
+        keys: impl Iterator<Item = (usize, u64)>,
+        mut f: impl FnMut(usize, u8) -> std::ops::ControlFlow<()>,
+    ) {
         let index = match &self.lookup {
             Some(index) if index.bloom.len() * 64 + index.keys.len() * 9 >= PREFETCH_FROM_BYTES => index,
             _ => {
-                for (pos, km) in CanonicalKmers::new(seq, self.k) {
-                    f(pos, self.get(km));
+                for (pos, km) in keys {
+                    if f(pos, self.get(km)).is_break() {
+                        return;
+                    }
                 }
                 return;
             }
@@ -353,10 +402,12 @@ impl BaitSet {
                 prefetch(&index.masks[LookupIndex::slot(e.2, index.table_mask)]);
             }
         };
-        for (pos, key) in CanonicalKmers::new(seq, self.k) {
+        for (pos, key) in keys {
             if n >= AHEAD {
                 let e = ring[n % AHEAD];
-                f(e.0, if e.3 { index.exact(e.1, e.2) } else { 0 });
+                if f(e.0, if e.3 { index.exact(e.1, e.2) } else { 0 }).is_break() {
+                    return;
+                }
             }
             let h = mix(key);
             prefetch(&index.bloom[h as usize & index.bloom_mask]);
@@ -372,8 +423,36 @@ impl BaitSet {
         }
         for i in n.saturating_sub(AHEAD)..n {
             let e = ring[i % AHEAD];
-            f(e.0, if e.3 { index.exact(e.1, e.2) } else { 0 });
+            if f(e.0, if e.3 { index.exact(e.1, e.2) } else { 0 }).is_break() {
+                return;
+            }
         }
+    }
+
+    #[inline]
+    pub fn scan_masks(&self, seq: &[u8], mut f: impl FnMut(usize, u8)) {
+        self.scan_masks_until(CanonicalKmers::new(seq, self.k), |pos, mask| {
+            f(pos, mask);
+            std::ops::ControlFlow::Continue(())
+        });
+    }
+
+    #[inline]
+    pub fn scan_masks_packed(&self, packed: &[u8], len: usize, mut f: impl FnMut(usize, u8)) {
+        self.scan_masks_until(crate::kmer::PackedKmers::new(packed, len, self.k).enumerate(), |pos, mask| {
+            f(pos, mask);
+            std::ops::ControlFlow::Continue(())
+        });
+    }
+
+    #[inline]
+    pub fn scan_masks_packed_until(
+        &self,
+        packed: &[u8],
+        len: usize,
+        f: impl FnMut(usize, u8) -> std::ops::ControlFlow<()>,
+    ) {
+        self.scan_masks_until(crate::kmer::PackedKmers::new(packed, len, self.k).enumerate(), f);
     }
 
     /// Whether any of `keys` is in the set, as `keys.any(|km| self.get(km) != 0)` says, with the
@@ -428,6 +507,11 @@ impl BaitSet {
         Some((words, index.bloom_mask as u64, &index.keys, index.table_mask as u64))
     }
 
+    /// Preserve the effective bait, without retaining transient scan indexes.
+    pub(crate) fn snapshot(&self) -> Self {
+        Self { k: self.k, map: self.map.clone(), targets: self.targets.clone(), lookup: None, changes: None, changed_targets: 0, high_error: self.high_error }
+    }
+
     /// Rebuild after extension, before scanning reads (see `LookupIndex`).
     /// This changes lookup cost only: masks and all classification scores are exact.
     pub fn prepare_lookup(&mut self) {
@@ -437,19 +521,42 @@ impl BaitSet {
     /// Only replay needs mutation tracking. A new target bit on an existing key
     /// matters just as much as a new key: either can change a read's classification.
     pub fn track_changes(&mut self) {
-        self.changes = Some(FxHashSet::default());
+        self.changes = Some(FxHashMap::default());
+        self.changed_targets = 0;
     }
 
     pub fn take_changes(&mut self) -> Self {
-        let keys = std::mem::take(self.changes.as_mut().expect("tracking enabled"));
+        let map = std::mem::take(self.changes.as_mut().expect("tracking enabled"));
+        let changed_targets = std::mem::take(&mut self.changed_targets);
         let mut delta = Self::new(self.k);
-        delta.map = keys.into_iter().map(|key| (key, 1)).collect();
+        delta.map = map;
+        delta.changed_targets = changed_targets;
         delta.prepare_lookup();
         delta
     }
 
+    /// Extract the subset of k-mers whose target bitmask overlaps `keep_mask`, prepared for `any_key`.
+    pub fn filter_targets(&self, keep_mask: u8) -> Self {
+        let mut sub = Self::new(self.k);
+        sub.map = self
+            .map
+            .iter()
+            .filter_map(|(&k, &m)| {
+                let masked = m & keep_mask;
+                (masked != 0).then_some((k, masked))
+            })
+            .collect();
+        sub.changed_targets = self.changed_targets & keep_mask;
+        sub.prepare_lookup();
+        sub
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = u64> + '_ {
+        self.map.keys().copied()
     }
 
     /// The canonical k-mers of one target.
@@ -461,6 +568,64 @@ impl BaitSet {
             .map(|(&x, _)| x)
             .collect()
     }
+}
+
+/// `SolidCounting::Exact`: the counting of every read type but high-error long reads.
+/// Reads holding each canonical k-mer of `reads` (each read counted once), in shards of the k-mer
+/// hash counted on the thread pool: every shard reads every read and counts only its own k-mers,
+/// so together the shards hold the counts of one serial pass. Counting on one thread took most of
+/// a recruitment pass's serial time after its scan.
+fn read_kmer_counts(k: usize, reads: &[&[u8]]) -> Vec<FxHashMap<u64, u32>> {
+    let shards = rayon::current_num_threads().clamp(1, 32);
+    let total: usize = reads.iter().map(|r| r.len()).sum();
+    let shards = if total < (1 << 20) { 1 } else { shards };
+    let shard_of = |kmer: u64| ((kmer.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize) % shards;
+    (0..shards)
+        .into_par_iter()
+        .map(|s| {
+            let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
+            let mut seen: FxHashSet<u64> = FxHashSet::default();
+            for seq in reads {
+                seen.clear();
+                for (_, kmer) in CanonicalKmers::new(seq, k) {
+                    if shard_of(kmer) == s && seen.insert(kmer) {
+                        *counts.entry(kmer).or_insert(0) += 1;
+                    }
+                }
+            }
+            counts
+        })
+        .collect()
+}
+
+fn solid_kmers_exact<'a, I>(k: usize, reads: I, min_count: u32, peak_fraction: f64) -> Vec<u64>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let reads: Vec<&[u8]> = reads.into_iter().collect();
+    let shards = read_kmer_counts(k, &reads);
+    drop(reads);
+    let mut hist = vec![0u64; 4098];
+    for &n in shards.iter().flat_map(|c| c.values()) {
+        hist[(n as usize).min(4097)] += 1;
+    }
+    let valley = (3..4097)
+        .find(|&c| hist[c] <= hist[c - 1] && hist[c] < hist[c + 1])
+        .unwrap_or(3);
+    // The last bin holds every k-mer seen in more than 4,096 reads, and it is the peak of a
+    // target deeper than that: left out, the peak fell in the error tail and recurrent errors
+    // joined the bait (Medicago polymorpha plastid at ~10,000x: 1.15 M k-mers added to a
+    // 125 kb genome in one pass).
+    let peak = (valley..=4097).max_by_key(|&c| hist[c]).unwrap_or(valley);
+    let threshold = min_count.max((peak_fraction * peak as f64) as u32);
+    let mut out: Vec<u64> = shards
+        .into_iter()
+        .flatten()
+        .filter(|&(_, n)| n >= threshold)
+        .map(|(kmer, _)| kmer)
+        .collect();
+    out.sort_unstable();
+    out
 }
 
 /// Seed reads keep k-mers from a quarter of the depth peak. Long reads recruited for an
@@ -479,31 +644,115 @@ pub const SEED_PEAK_FRACTION: f64 = 0.25;
 /// and random short k-mers also occur in the nuclear genome, so a fixed small count lets extension
 /// run away into nuclear reads. Keep k-mers from a tenth of the depth peak (the peak past the error
 /// spike).
+#[allow(dead_code)] // the crate calls `solid_kmers_with` with the bait's `SolidCounting`
 pub fn solid_kmers<'a, I>(k: usize, reads: I, min_count: u32, peak_fraction: f64) -> Vec<u64>
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
+    solid_kmers_with(k, reads, min_count, peak_fraction, SolidCounting::Exact)
+}
+
+/// How `solid_kmers_with` counts k-mers and finds the depth peak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolidCounting {
+    /// Exact per-read counts and a 4,098-bin histogram whose last bin holds every count above
+    /// 4,096: accurate reads (HiFi, ONT, short reads), unchanged by the CLR work.
+    Exact,
+    /// High-error long reads (PacBio CLR): k-mers enter the count table on their second read
+    /// past a Bloom filter of 2^`HIGH_ERROR_BLOOM_LOG2_BITS` bits (single-read error k-mers stay
+    /// out; a false positive counts one read more), the histogram runs to the largest count
+    /// (`correct::HIST_MAX`), and with `smooth_hist` the valley and peak are read from a 5-bin
+    /// moving average.
+    HighError { smooth_hist: bool },
+}
+
+/// Bloom filter size (log2 bits, 128 MB) of `SolidCounting::HighError`.
+const HIGH_ERROR_BLOOM_LOG2_BITS: u32 = 30;
+
+/// `solid_kmers` counted as `counting` says (`SolidCounting`).
+pub(crate) fn solid_kmers_with<'a, I>(
+    k: usize,
+    reads: I,
+    min_count: u32,
+    peak_fraction: f64,
+    counting: SolidCounting,
+) -> Vec<u64>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let smooth_hist = match counting {
+        SolidCounting::Exact => return solid_kmers_exact(k, reads, min_count, peak_fraction),
+        SolidCounting::HighError { smooth_hist } => smooth_hist,
+    };
     let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
-    for seq in reads {
-        let mut seen: FxHashSet<u64> = FxHashSet::default();
-        for (_, kmer) in CanonicalKmers::new(seq, k) {
-            if seen.insert(kmer) {
-                *counts.entry(kmer).or_insert(0) += 1;
+    if min_count >= 2 {
+        let mut bloom = crate::correct::Bloom::new(HIGH_ERROR_BLOOM_LOG2_BITS);
+        for seq in reads {
+            let mut seen: FxHashSet<u64> = FxHashSet::default();
+            for (_, kmer) in CanonicalKmers::new(seq, k) {
+                if seen.insert(kmer) {
+                    if !bloom.insert(kmer) {
+                        continue;
+                    }
+                    *counts.entry(kmer).or_insert(1) += 1;
+                }
+            }
+        }
+    } else {
+        for seq in reads {
+            let mut seen: FxHashSet<u64> = FxHashSet::default();
+            for (_, kmer) in CanonicalKmers::new(seq, k) {
+                if seen.insert(kmer) {
+                    *counts.entry(kmer).or_insert(0) += 1;
+                }
             }
         }
     }
-    let mut hist = vec![0u64; 4098];
-    for &n in counts.values() {
-        hist[(n as usize).min(4097)] += 1;
+    let top = counts.values().copied().max().unwrap_or(0) as usize;
+    if top < min_count as usize {
+        return Vec::new();
     }
-    let valley = (3..4097)
-        .find(|&c| hist[c] <= hist[c - 1] && hist[c] < hist[c + 1])
-        .unwrap_or(3);
-    // The last bin holds every k-mer seen in more than 4,096 reads, and it is the peak of a
-    // target deeper than that: left out, the peak fell in the error tail and recurrent errors
-    // joined the bait (Medicago polymorpha plastid at ~10,000x: 1.15 M k-mers added to a
-    // 125 kb genome in one pass).
-    let peak = (valley..=4097).max_by_key(|&c| hist[c]).unwrap_or(valley);
+    let len = top.min(crate::correct::HIST_MAX) + 2;
+    let mut hist = vec![0u64; len];
+    for &n in counts.values() {
+        hist[(n as usize).min(len - 1)] += 1;
+    }
+    // High-error seed-from-reads (`smooth_hist = true`) smooths the count histogram with an unweighted 5-bin
+    // moving average (`c-2..=c+2`) so 1-bin wiggles on a noisy CLR error tail cannot impersonate
+    // a peak without adding high-copy `c` weighting that would erase low-depth organelle regions.
+    // Dynamic `len` up to `HIST_MAX` prevents the fixed 4,096-bin overflow of high-error reads.
+    let peak = if smooth_hist && len >= 6 {
+        let mut prefix = vec![0u64; len + 1];
+        for c in 0..len {
+            prefix[c + 1] = prefix[c] + hist[c];
+        }
+        let max_bin = len - 2;
+        let sm5 = |c: usize| -> f64 {
+            let lo = c.saturating_sub(2);
+            let hi = (c + 2).min(max_bin);
+            (prefix[hi + 1] - prefix[lo]) as f64 / (hi - lo + 1) as f64
+        };
+        let valley = (3..max_bin)
+            .find(|&c| sm5(c) <= sm5(c - 1) && sm5(c) < sm5(c + 1))
+            .unwrap_or(3);
+        let best = (valley..=max_bin).max_by(|&a, &b| {
+            sm5(a)
+                .total_cmp(&sm5(b))
+                .then_with(|| hist[a].cmp(&hist[b]))
+        });
+        if hist[len - 1] > 0 && best.is_none_or(|b| sm5(b) == 0.0) {
+            max_bin as u32
+        } else {
+            best.unwrap_or(valley) as u32
+        }
+    } else {
+        let valley = (3..len - 1)
+            .find(|&c| hist[c] <= hist[c - 1] && hist[c] < hist[c + 1])
+            .unwrap_or(3);
+        (valley..len)
+            .max_by_key(|&c| hist[c])
+            .unwrap_or(valley) as u32
+    };
     let threshold = min_count.max((peak_fraction * peak as f64) as u32);
     let mut out: Vec<u64> = counts
         .into_iter()
@@ -714,5 +963,135 @@ mod tests {
         let size = bait.targets[t].seed_length as f64;
         assert!((size - 30_000.0).abs() < 100.0, "genome size {size}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn solid_kmers_bloom_prefilter_matches_exact_counts_for_min_count_ge_3() {
+        let seq_a = genome(2500, 101);
+        let seq_b = genome(2500, 202);
+        let err1 = genome(400, 303);
+        let err2 = genome(400, 404);
+        let reads: Vec<&[u8]> = vec![
+            seq_a.as_slice(),
+            seq_a.as_slice(),
+            seq_a.as_slice(),
+            seq_b.as_slice(),
+            seq_b.as_slice(),
+            seq_b.as_slice(),
+            seq_b.as_slice(),
+            err1.as_slice(),
+            err2.as_slice(),
+            err2.as_slice(),
+        ];
+        let high_error = SolidCounting::HighError { smooth_hist: false };
+        let got = solid_kmers_with(21, reads.iter().copied(), 3, 0.1, high_error);
+        assert_eq!(got, solid_kmers(21, reads.iter().copied(), 3, 0.1));
+        let mut expected: Vec<u64> = CanonicalKmers::new(&seq_a, 21)
+            .chain(CanonicalKmers::new(&seq_b, 21))
+            .map(|(_, km)| km)
+            .collect();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn solid_kmers_ignores_error_tail_wiggle_below_clr_peak() {
+        // Decaying error tail across counts 1..=20 with a slight 1-bin wiggle at 15 < 16 (`hist[15]
+        // < hist[16]`): an unsmoothed 1-bin valley/peak locks onto peak=16 (threshold=4 at 0.25)
+        // and admits tail junk; smoothed `valley_and_peak_hist` must find the 120x genome peak.
+        // Smear true 15 kb genome across ~35 depth buckets (100..=135 reads per locus) as in real
+        // CLR coverage so single-bucket peak height (~420 k-mers/bucket) is below a 1-bin wiggle
+        // at count 16 (35 * 20 = 700 k-mers vs 25 * 20 = 500 at 15), defeating unsmoothed argmax.
+        let g = genome(15_000, 711);
+        let mut reads: Vec<Vec<u8>> = vec![g.clone(); 100];
+        for extra in 1..=35usize {
+            let start = extra * 400;
+            if start < g.len() {
+                reads.push(g[..start].to_vec());
+            }
+        }
+        let mut wiggle_kmers: Vec<u64> = Vec::new();
+        let mut seed_id = 10_000u64;
+        for cnt in 1..=20usize {
+            let n_frags = if cnt == 16 {
+                35
+            } else {
+                100usize.saturating_sub(cnt * 5).max(5)
+            };
+            for _ in 0..n_frags {
+                seed_id += 1;
+                let frag = genome(40, seed_id);
+                if cnt == 16 {
+                    wiggle_kmers.extend(CanonicalKmers::new(&frag, 21).map(|(_, k)| k));
+                }
+                for _ in 0..cnt {
+                    reads.push(frag.clone());
+                }
+            }
+        }
+        let solid: FxHashSet<u64> =
+            solid_kmers_with(
+                21,
+                reads.iter().map(Vec::as_slice),
+                3,
+                0.25,
+                SolidCounting::HighError { smooth_hist: true },
+            )
+                .into_iter()
+                .collect();
+        assert!(
+            CanonicalKmers::new(&g, 21).all(|(_, k)| solid.contains(&k)),
+            "all 120x genome k-mers must be kept"
+        );
+        assert!(
+            wiggle_kmers.iter().all(|k| !solid.contains(k)),
+            "count-16 error-tail wiggle k-mers must be rejected"
+        );
+    }
+
+    #[test]
+    fn solid_kmers_deep_target_tracks_peak_past_4096() {
+        // 6,000 copies of a 200 bp genome plus 1,200 copies of a variant: if peak were capped at
+        // 4,097, `0.25 * 4097 = 1024` would admit the 1,200-copy variant; full histogram tracking
+        // sets peak=6,000 (`0.25 * 6000 = 1500`) and rejects it.
+        let g = genome(200, 811);
+        let mut variant = g.clone();
+        variant[100] = if variant[100] == b'A' { b'C' } else { b'A' };
+        let mut reads: Vec<&[u8]> = vec![g.as_slice(); 6_000];
+        reads.extend(std::iter::repeat(variant.as_slice()).take(1_200));
+        let high_error = SolidCounting::HighError { smooth_hist: false };
+        let solid: FxHashSet<u64> =
+            solid_kmers_with(21, reads.iter().copied(), 3, 0.25, high_error).into_iter().collect();
+        let var_kmers: Vec<u64> = CanonicalKmers::new(&variant[80..121], 21).map(|(_, k)| k).collect();
+        assert!(var_kmers.iter().all(|k| !solid.contains(k)), "1200-copy variant must stay out");
+        assert!(CanonicalKmers::new(&g, 21).all(|(_, k)| solid.contains(&k)));
+        // switch off (every read type but high-error long reads): the 4,097-bin cap of before,
+        // peak 4,097 and threshold 1,024, so the variant is kept exactly as it was
+        let exact: FxHashSet<u64> = solid_kmers(21, reads.iter().copied(), 3, 0.25).into_iter().collect();
+        assert!(var_kmers.iter().all(|k| exact.contains(k)), "exact counting keeps the old cap");
+        assert!(CanonicalKmers::new(&g, 21).all(|(_, k)| exact.contains(&k)));
+    }
+
+    #[test]
+    fn bait_counts_exactly_unless_high_error() {
+        // every k-mer in exactly two reads: exact counting puts the peak in the 4,097 bin (all
+        // empty past the valley) and keeps nothing at a tenth of it, as before; high-error
+        // counting peaks at the largest count and keeps them
+        let a = genome(300, 901);
+        let reads: Vec<&[u8]> = vec![a.as_slice(), a.as_slice()];
+        let mut bait = BaitSet::new(21);
+        assert!(!bait.high_error);
+        assert_eq!(bait.solid_counting(true), SolidCounting::Exact);
+        let t = bait.target("t").unwrap();
+        assert!(bait.new_from_reads(t, reads.iter().copied(), 2).is_empty());
+        assert_eq!(
+            bait.new_from_reads(t, reads.iter().copied(), 2),
+            solid_kmers_exact(21, reads.iter().copied(), 2, 0.1)
+        );
+        bait.high_error = true;
+        assert_eq!(bait.solid_counting(true), SolidCounting::HighError { smooth_hist: true });
+        assert_eq!(bait.solid_counting(false), SolidCounting::HighError { smooth_hist: false });
+        assert!(!bait.new_from_reads(t, reads.iter().copied(), 2).is_empty());
     }
 }

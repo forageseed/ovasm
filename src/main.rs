@@ -1,7 +1,13 @@
 //! ovasm: OrganelleVerse organelle assembler. `ovasm <module> <command>`: run (short, hifi, ont,
 //! hybrid), find, assemble, check, solve, pan.
 
+macro_rules! eprintln {
+    () => { $crate::run_log::emit(format_args!("")) };
+    ($($arg:tt)*) => { $crate::run_log::emit(format_args!($($arg)*)) };
+}
+
 mod assemble;
+mod assembly_report;
 mod assess;
 mod bait;
 mod chromosomes;
@@ -13,7 +19,10 @@ mod exact_placements;
 mod frontier;
 mod gpu;
 mod genotype;
+mod graph_end_addback;
 mod hp_polish;
+mod span_fill;
+mod tile_polish;
 mod hpc;
 mod identify;
 mod junction_support;
@@ -21,8 +30,12 @@ mod junctions;
 mod kmer;
 mod label;
 mod linearize;
+mod low_copy;
 mod longread;
+mod master;
+mod metrics;
 mod methylation;
+mod minimizer_index;
 mod pan;
 mod pan_external;
 mod pan_backend;
@@ -40,7 +53,9 @@ mod read_context;
 mod read_model;
 mod reconstruct;
 mod recruit;
+mod repeat_check;
 mod result;
+mod run_log;
 mod replay;
 mod replicate;
 mod repeat_depth;
@@ -161,6 +176,9 @@ enum AssembleCommand {
     /// Set the homopolymer run lengths of assembled molecules (FASTA) to the most frequent call
     /// of the uncorrected noisy reads (`run ont` and `run hybrid` do it to their molecules).
     Polish(PolishArgs),
+    /// Set the short stretches of HiFi molecules (FASTA) that most of the reads hold otherwise to
+    /// what they hold, tile by tile (`run hifi` does it after the homopolymer polish).
+    TilePolish(TilePolishArgs),
     /// Assemble HiFi organelle reads on a closed-syncmer sparse de Bruijn graph (GFA out).
     Graph(AssembleArgs),
     /// Keep the connected components of an assembly graph that are the target organelle (by
@@ -181,6 +199,10 @@ struct PolishArgs {
     /// Fewest observations for a run to be judged.
     #[arg(long, default_value_t = hp_polish::MIN_OBSERVATIONS)]
     min_observations: u32,
+    /// The shallow HiFi polish of `run`: every read, and a judged run changes only where the
+    /// error model and the lower median of its calls agree.
+    #[arg(long)]
+    shallow: bool,
     #[arg(long)]
     threads: Option<usize>,
     /// Polished molecules (FASTA).
@@ -190,11 +212,39 @@ struct PolishArgs {
     out_json: PathBuf,
 }
 
+#[derive(clap::Args)]
+struct TilePolishArgs {
+    /// Molecules (FASTA; `circular=true` in a header marks a circle).
+    #[arg(long)]
+    molecules: PathBuf,
+    /// The organelle's HiFi reads (repeat the flag for several files).
+    #[arg(long = "reads", required = true)]
+    reads: Vec<PathBuf>,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long)]
+    out_json: PathBuf,
+}
+
+fn tile_polish_cmd(args: TilePolishArgs) -> Result<()> {
+    let r = tile_polish::polish(&args.molecules, &args.reads, &args.out)?;
+    eprintln!("[ovasm] tile polish: {} of {} tiles read, {} edits", r.tiles_read, r.tiles, r.edits.len());
+    for e in &r.edits {
+        eprintln!("[ovasm]   {} {}: {:?} -> {:?} ({} of {} reads; {} the old)", e.molecule, e.at, e.from, e.to, e.holding_new, e.reads, e.holding_old);
+    }
+    std::fs::write(&args.out_json, serde_json::to_string_pretty(&r)?)?;
+    Ok(())
+}
+
 fn polish(args: PolishArgs) -> Result<()> {
     if let Some(n) = args.threads {
         rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;
     }
-    let r = hp_polish::polish(&args.molecules, &args.reads, &args.out, args.min_observations)?;
+    let r = if args.shallow {
+        hp_polish::polish_shallow(&args.molecules, &args.reads, &args.out, args.min_observations, None)?.0
+    } else {
+        hp_polish::polish(&args.molecules, &args.reads, &args.out, args.min_observations)?
+    };
     for m in &r.molecules {
         eprintln!(
             "[ovasm] polish {}: {} -> {} bp; {} of {} runs judged, {} lengthened (+{} bp), {} shortened (-{} bp)",
@@ -211,6 +261,8 @@ fn polish(args: PolishArgs) -> Result<()> {
 enum CheckCommand {
     /// Read support for every link, branch and repeat pairing of an assembly graph (GFA).
     Evidence(EvidenceArgs),
+    /// Check original-read support for two-copy repeats in finished organelle paths.
+    Repeats(repeat_check::Args),
     /// Count the complete reads that walk entry -> node -> exit through every repeat node of a
     /// graph. Diagnostic only: the graph is never changed.
     Unzip(UnzipArgs),
@@ -297,6 +349,41 @@ enum SolveCommand {
     /// those the reads rank alike, as `pan reconstruct` takes it, from files a reconstruction
     /// left (no reads): its molecules and the panel's support of every junction.
     PanConfiguration(PanConfigurationArgs),
+    /// The gap of a single molecule between the ends of its longest anchor, rebuilt from the HiFi
+    /// reads across it where the graph laid it at another length or left the molecule linear
+    /// (as `run hifi` does before the homopolymer polish). Writes `--out` only when it is rebuilt.
+    SpanFill(SpanFillArgs),
+}
+
+#[derive(clap::Args)]
+struct SpanFillArgs {
+    /// Molecules (FASTA) of `solve linearize`.
+    #[arg(long)]
+    molecules: PathBuf,
+    /// The graph the molecules were laid through.
+    #[arg(long)]
+    gfa: PathBuf,
+    /// The `solve linearize` report (its anchors).
+    #[arg(long)]
+    linearization: PathBuf,
+    /// The organelle's HiFi reads (repeat the flag for several files).
+    #[arg(long = "reads", required = true)]
+    reads: Vec<PathBuf>,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long)]
+    out_json: PathBuf,
+}
+
+fn span_fill_cmd(args: SpanFillArgs) -> Result<()> {
+    let lin: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&args.linearization)?)?;
+    let anchors = span_fill::anchors_of(&args.gfa, &lin)?;
+    let r = span_fill::fill(&args.molecules, &anchors, &args.reads, &args.out)?;
+    if let Some(r) = &r {
+        eprintln!("[ovasm] span fill: {} (anchor {} {} bp, trimmed {}; reads across {:?})", r.reason, r.anchor, r.anchor_length, r.anchor_trimmed, r.spanning_gaps);
+    }
+    std::fs::write(&args.out_json, serde_json::to_string_pretty(&r)?)?;
+    Ok(())
 }
 
 #[derive(clap::Args)]
@@ -420,6 +507,11 @@ struct ChromosomesArgs {
     /// `WITHHOLD_READS` read lengths.
     #[arg(long = "withhold-under")]
     withhold_under: Option<usize>,
+    /// Do not deliver apart a circle that shares its component with a longer molecule and is
+    /// shorter than this many bp or has fewer than 3 reads across its closing junction
+    /// (`chromosomes::withhold_subcircles`); runs pass one median read length.
+    #[arg(long = "min-subcircle")]
+    min_subcircle: Option<usize>,
     #[arg(long = "out-json")]
     out_json: PathBuf,
 }
@@ -457,6 +549,9 @@ fn chromosomes(args: ChromosomesArgs) -> Result<()> {
     )?;
     if let Some(bp) = args.withhold_under {
         chromosomes::withhold(&mut report, bp);
+    }
+    if let Some(bp) = args.min_subcircle {
+        chromosomes::withhold_subcircles(&mut report, &args.gfa, &read(&args.evidence)?, &read(&args.linearization)?, bp)?;
     }
     if let Some(p) = args.molecules.as_ref().filter(|p| p.exists()) {
         chromosomes::annotate_fasta(p, &report)?;
@@ -825,6 +920,16 @@ struct RunArgs {
     /// Never cache the reads for recruitment (see --recruit-cache).
     #[arg(long, conflicts_with = "recruit_cache", hide_short_help = true)]
     no_recruit_cache: bool,
+    /// Write placeholder FASTQ qualities ('I', Phred Q40) for the recruited reads instead of
+    /// restoring the input qualities, which saves the final .fastq.gz pass when HiFi recruitment
+    /// reads its cache. The qualities are placeholder values (Q40): do not use the recruited
+    /// FASTQ for any downstream quality-aware analysis. Off by default.
+    #[arg(long, conflicts_with = "keep_recruit_qualities", hide_short_help = true)]
+    placeholder_qualities: bool,
+    /// Restore the original Phred qualities in the recruited FASTQ. This is the default; the
+    /// flag is kept for compatibility.
+    #[arg(long, hide_short_help = true)]
+    keep_recruit_qualities: bool,
     /// Downsample each organelle's recruited reads to about this read depth before assembly
     /// (HiFi: their median depth in the depth sketch; short reads: the organelle's k-mer depth
     /// as a read depth); 0 keeps every read.
@@ -1009,7 +1114,12 @@ fn seed_organelle(name: &str) -> &str {
     }
 }
 
-fn run(mut args: RunArgs) -> Result<()> {
+fn run(args: RunArgs) -> Result<()> {
+    let out = args.out.clone();
+    run_log::record(&out, || run_inner(args))
+}
+
+fn run_inner(mut args: RunArgs) -> Result<()> {
     let run_started = std::time::Instant::now();
     if let Some(n) = args.threads {
         rayon::ThreadPoolBuilder::new()
@@ -1155,6 +1265,8 @@ fn run(mut args: RunArgs) -> Result<()> {
     // per organelle: the seeds of its protein-seed cluster with the most genes, whose node depth
     // is the organelle's in assembly (`assemble graph --depth-reference`)
     let mut depth_reference: std::collections::BTreeMap<String, PathBuf> = Default::default();
+    let mut shared_depth_gate: Option<std::sync::Arc<crate::seedfree::DepthGate>> = None;
+    let mut shared_replay: Option<std::sync::Arc<std::sync::Mutex<Option<crate::replay::Replay>>>> = None;
     if args.read_set == pipeline::ReadSet::WholeGenome
         && args.recruit != pipeline::RecruitBy::Discover
     {
@@ -1178,7 +1290,34 @@ fn run(mut args: RunArgs) -> Result<()> {
             let searched: Vec<_> = wanted.iter().copied()
                 .filter(|name| !seed_source_audits.contains_key(*name))
                 .collect();
-            let report = protein_seed::run(
+            let can_share_cache = args.read_type == pipeline::ReadType::Hifi
+                && (args.recruit_cache.is_some() || !args.no_recruit_cache)
+                && args.protein_sample_order != protein_seed::SampleOrder::StableRecord
+                && args.read_admission_manifest.is_none()
+                && args.read_source_exclusions.is_none()
+                && args.max_read_methylation.is_none()
+                && !args.reads.iter().any(|r| methylation::is_bam_path(r));
+            let (prebuilt_cache, prebuilt_sketch, cache_stage) = if can_share_cache {
+                std::fs::create_dir_all(&args.out)?;
+                let cache_dir = match &args.recruit_cache {
+                    Some(dir) => Some(dir.clone()),
+                    None => pipeline::default_recruit_cache(
+                        &args.reads,
+                        args.read_type,
+                        &args.out,
+                        &args.out.join("recruit"),
+                    )?,
+                };
+                if let Some(dir) = cache_dir {
+                    let (r, s, st) = replay::Replay::build_with_gate_sketch(&dir, &args.reads)?;
+                    (Some(r), Some(s), Some(st))
+                } else {
+                    (None, None, None)
+                }
+            } else {
+                (None, None, None)
+            };
+            let (report, built_gate) = protein_seed::run_with_gate_and_replay(
                 &args.reads,
                 &panel,
                 &p,
@@ -1189,7 +1328,16 @@ fn run(mut args: RunArgs) -> Result<()> {
                 } else {
                     protein_seed::SeedMode::Legacy
                 },
+                prebuilt_cache.as_ref(),
+                prebuilt_sketch,
+                cache_stage,
             )?;
+            if let Some(built_replay) = prebuilt_cache {
+                shared_replay = Some(std::sync::Arc::new(std::sync::Mutex::new(Some(built_replay))));
+            }
+            if args.read_type == pipeline::ReadType::Hifi {
+                shared_depth_gate = Some(std::sync::Arc::new(built_gate));
+            }
             eprintln!("{}", report.summary());
             for &o in &searched {
                 // the complete organelle holds its whole gene set; a repeat or an insert array
@@ -1223,7 +1371,7 @@ fn run(mut args: RunArgs) -> Result<()> {
                     }
                 }
             }
-            if report.shallow() {
+            if report.allows_ungated_recruitment() {
                 // the organelle is about as deep as the nucleus in these reads: a depth gate on
                 // recruitment would refuse its reads as it refused them in the seed search
                 eprintln!(
@@ -1282,6 +1430,7 @@ fn run(mut args: RunArgs) -> Result<()> {
     let json_out = args.json;
     let report = pipeline::run(&pipeline::RunConfig {
         reads: args.reads,
+        high_error: false,
         organelle: args.organelle,
         out: args.out.clone(),
         read_type: args.read_type,
@@ -1323,7 +1472,19 @@ fn run(mut args: RunArgs) -> Result<()> {
         methylation: args.methylation,
         methylation_bam: args.methylation_bam,
         max_read_methylation: args.max_read_methylation,
+        shared_depth_gate,
+        shared_replay: shared_replay.clone(),
+        placeholder_recruit_qualities: args.placeholder_qualities && !args.keep_recruit_qualities,
     });
+    if report.is_ok() {
+        if let Some(cell) = &shared_replay {
+            if let Ok(mut guard) = cell.lock() {
+                if let Some(unused) = guard.take() {
+                    let _ = unused.remove();
+                }
+            }
+        }
+    }
     let result = result::write(&out, &report, run_started.elapsed().as_secs_f64())?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&result)?);
@@ -1370,6 +1531,14 @@ struct CorrectArgs {
     /// Auto solid threshold is at least this fraction of the solid k-mers' peak count.
     #[arg(long, default_value_t = 0.3)]
     peak_fraction: f64,
+    /// Judge each read against a solid threshold from its own k-mer depth (self-correction of
+    /// high-error reads such as PacBio CLR, whose low-depth stretches miss the global threshold).
+    #[arg(long)]
+    local_depth: bool,
+    /// Internal: the reads are high-error long reads (`ovasm run ont` on PacBio CLR); turns on
+    /// the high-error parts of correction (`CorrectParams::high_error`).
+    #[arg(long, hide = true)]
+    high_error: bool,
     /// Accurate short reads (Illumina) whose k-mers define the solid set (hybrid correction);
     /// repeat for several files, e.g. both mates.
     #[arg(long = "short-reads")]
@@ -1438,14 +1607,16 @@ fn correct(args: CorrectArgs) -> Result<()> {
             keep_ends: args.keep_ends,
             relative: args.relative,
             peak_fraction: args.peak_fraction,
+            local_depth: args.local_depth,
+            high_error: args.high_error,
         },
         chemistry,
         &args.out,
         &args.out_json,
     )?;
     eprintln!(
-        "[ovasm] corrected reads ({}) -> {}; {:.1}s",
-        r.chemistry, r.output, r.elapsed_seconds
+        "[ovasm] corrected reads ({}) -> {}; {}",
+        r.chemistry, r.output, run_log::elapsed(r.elapsed_seconds)
     );
     Ok(())
 }
@@ -1498,6 +1669,10 @@ struct AssembleArgs {
     /// Complete original-read nuclear context; shared local matches do not establish source.
     #[arg(long)]
     read_context: Option<PathBuf>,
+    /// Diagnostic replay of `ovasm run`: the finished plastid molecules (FASTA) whose 21-mers
+    /// mark MTPT tips that cleaning keeps when original reads thread them from a mitochondrial flank.
+    #[arg(long, hide = true)]
+    mtpt_plastid: Vec<PathBuf>,
     /// Legacy name of `--rust-hpc` kept for existing callers; not a chromosome-count setting.
     #[arg(long, hide = true, conflicts_with = "auto_k_depth")]
     multichrom_graph: bool,
@@ -1508,6 +1683,10 @@ struct AssembleArgs {
     /// unzipping are not implemented.
     #[arg(long, conflicts_with_all = ["multichrom_graph", "auto_k_depth"])]
     rust_hpc: bool,
+    /// Internal: the reads are high-error long reads (`ovasm run ont` on PacBio CLR); see
+    /// `AssembleParams::high_error`.
+    #[arg(long, hide = true)]
+    high_error: bool,
     #[arg(long)]
     threads: Option<usize>,
     /// Output assembly graph (GFA, exact nM overlaps).
@@ -1518,6 +1697,22 @@ struct AssembleArgs {
 }
 
 fn assemble(args: AssembleArgs) -> Result<()> {
+    if args.mtpt_plastid.is_empty() {
+        return assemble_with_mtpt(args, None);
+    }
+    let mut molecules = Vec::new();
+    for path in &args.mtpt_plastid {
+        recruit::for_each_rec(path, |r| {
+            molecules.push((String::from_utf8_lossy(&r.id).into_owned(), r.seq));
+        })?;
+    }
+    let words = graph_end_addback::plastid_words(&molecules);
+    let reads = args.reads.clone();
+    let support = graph_end_addback::MtptReadSupport::new(&words, &reads);
+    assemble_with_mtpt(args, Some(&support))
+}
+
+fn assemble_with_mtpt(args: AssembleArgs, mtpt: Option<&graph_end_addback::MtptReadSupport<'_>>) -> Result<()> {
     if let Some(n) = args.threads {
         rayon::ThreadPoolBuilder::new()
             .num_threads(n)
@@ -1534,6 +1729,7 @@ fn assemble(args: AssembleArgs) -> Result<()> {
         assemble::EngineParams {
             cleaning_audit_only: args.cleaning_audit_only,
             experimental_deep_bubble_fraction: args.experimental_deep_bubble_fraction,
+            mtpt,
             coordinates,
             k: args.k,
             s: args.s,
@@ -1542,6 +1738,7 @@ fn assemble(args: AssembleArgs) -> Result<()> {
             nuclear_share: args.nuclear_share, depth_reference: args.depth_reference.map(|p| &*Box::leak(p.into_boxed_path())),
             auto_k_depth: args.auto_k_depth.unwrap_or(assemble::AUTO_K_NODE_DEPTH),
             context: args.read_context.as_deref(),
+            high_error: args.high_error,
         },
         &args.out,
         &args.out_json,
@@ -1549,8 +1746,8 @@ fn assemble(args: AssembleArgs) -> Result<()> {
     let r = match report {
         assemble::EngineReport::HomopolymerRuns(r) => {
             eprintln!(
-                "[ovasm] homopolymer-run coordinates: {} unitigs, {} bp, {} links; {:.1}s (experimental)",
-                r.unitigs, r.total_length, r.links, r.elapsed_seconds
+                "[ovasm] homopolymer-run coordinates: {} unitigs, {} bp, {} links; {} (experimental)",
+                r.unitigs, r.total_length, r.links, run_log::elapsed(r.elapsed_seconds)
             );
             return Ok(());
         }
@@ -1565,9 +1762,9 @@ fn assemble(args: AssembleArgs) -> Result<()> {
         eprintln!("[ovasm] automatic k {} ({})", r.k, tried.join(", "));
     }
     eprintln!(
-        "[ovasm] {} reads; {} sampled k-mers, {} distinct; depth ~{:.0}, min count {}; {} nodes, {} edges -> {} unitigs ({} bp, N50 {}), {} links; {:.1}s",
+        "[ovasm] {} reads; {} sampled k-mers, {} distinct; depth ~{:.0}, min count {}; {} nodes, {} edges -> {} unitigs ({} bp, N50 {}), {} links; {}",
         r.reads, r.sampled_kmers, r.distinct_nodes, r.node_depth, r.min_count, r.nodes_kept,
-        r.edges_kept, r.unitigs, r.total_length, r.n50, r.links, r.elapsed_seconds
+        r.edges_kept, r.unitigs, r.total_length, r.n50, r.links, run_log::elapsed(r.elapsed_seconds)
     );
     Ok(())
 }
@@ -1733,6 +1930,11 @@ struct ComponentsArgs {
     /// `run` does for animal and fungal protein seeds).
     #[arg(long)]
     reject_beside_closed_reference: bool,
+    /// The safety net `run` applies where no other filter does: a component without target
+    /// genes stays ("gene_free") unless it is a copy of the other organelle, holds nuclear-type
+    /// rRNA or its depth is outside --depth-factor; a component with target genes always stays.
+    #[arg(long)]
+    gene_free_safety_net: bool,
     /// Protein panel FASTA (headers `class|gene|species`); default: the built-in panel.
     #[arg(long)]
     panel: Option<PathBuf>,
@@ -1779,6 +1981,7 @@ fn components(args: ComponentsArgs) -> Result<()> {
             min_other_genes: args.min_other_genes,
             reject_other_only: args.reject_other_only,
             reject_beside_closed_reference: args.reject_beside_closed_reference,
+            gene_free_safety_net: args.gene_free_safety_net,
             judge_depth: true,
             reject_other_without_reference: false,
             k: args.k,
@@ -2007,6 +2210,14 @@ struct LinearizeArgs {
     /// an explicit limit; omitted cover sizes remain reported and preclude decisive output.
     #[arg(long, default_value_t = 0)]
     max_molecules: usize,
+    /// Plant mitochondrion output rule: report a component's master circle (one circle through
+    /// every anchor, each junction read-spanned) and write the sub-circles of its best
+    /// multi-circle cover that pass the isoform rule to `<out-fasta stem>.isoforms.fasta`.
+    #[arg(long)]
+    master_circle: bool,
+    /// Internal policy for a graph-end add-back retry.
+    #[arg(long, hide = true)]
+    rescued_repeat_copies: bool,
 }
 
 fn linearize(args: LinearizeArgs) -> Result<()> {
@@ -2020,12 +2231,14 @@ fn linearize(args: LinearizeArgs) -> Result<()> {
             max_alternatives: args.max_alternatives,
             optional_below: args.optional_below,
             max_molecules: args.max_molecules,
+            master_circle: args.master_circle,
         },
         &args.out_fasta,
         args.out_partial_fasta.as_deref(),
         &args.out_json,
         args.phases.as_deref(),
         args.out_candidate_fasta.as_deref(),
+        args.rescued_repeat_copies,
     )?;
     eprintln!(
         "[ovasm] {} anchors, {} bridges, {} components, {} candidates; {} molecules{}",
@@ -2615,6 +2828,9 @@ struct RecruitArgs {
     /// Record bounded diagnostic evidence for reads held out of bait extension.
     #[arg(long)]
     frontier_audit: bool,
+    /// Report coverage of immutable file seeds separately from corrected-read bait.
+    #[arg(long, hide = true)]
+    report_seed_coverage: bool,
     /// Read platform preset: sets k, block_gap, min_hit_frac and numt_min_block defaults.
     #[arg(long, value_enum, default_value_t = Preset::Hifi)]
     preset: Preset,
@@ -2648,6 +2864,13 @@ struct RecruitArgs {
     /// A k-mer must occur in at least this many recruited reads to join the bait set.
     #[arg(long, default_value_t = 3)]
     extend_min_count: u32,
+    /// Minimum fraction of the seed-read depth peak required for a k-mer to join `--seed-reads`.
+    #[arg(long)]
+    extend_peak_fraction: Option<f64>,
+    /// Internal: the reads are high-error long reads (`ovasm run ont` on PacBio CLR); solid
+    /// k-mers of the bait are counted as `bait::SolidCounting::HighError` (`BaitSet::high_error`).
+    #[arg(long, hide = true)]
+    high_error: bool,
     /// Internal automatic HiFi pipeline policy; never override an explicit support floor.
     #[arg(long, hide = true, conflicts_with = "extend_min_count")]
     auto_shallow_edge_support: bool,
@@ -2673,6 +2896,11 @@ struct RecruitArgs {
     /// New scratch directory: classify original inputs once, replay sequences, then restore original qualities in one final input pass.
     #[arg(long)]
     recruit_cache: Option<PathBuf>,
+    /// Do not restore original input qualities in a final input pass; emit placeholder FASTQ
+    /// qualities ('I', Phred Q40) from the cache. The qualities are placeholder values (Q40): do
+    /// not use the output for any downstream quality-aware analysis. Off by default.
+    #[arg(long, hide_short_help = true)]
+    no_restore_qualities: bool,
     /// Salt for deterministic downsampling; change it to draw an independent replicate.
     #[arg(long, default_value_t = 0)]
     salt: u64,
@@ -2805,7 +3033,42 @@ impl Preset {
     }
 }
 
+/// Parse and run `ovasm find recruit` with an optional precomputed HiFi depth gate,
+/// returning the gate built during recruitment (if any) for downstream stages.
+pub(crate) fn run_recruit_with_gate(
+    argv: &[std::ffi::OsString],
+    precomputed_gate: Option<crate::seedfree::DepthGate>,
+    retain_assembly_pools: bool,
+    prebuilt_replay: Option<crate::replay::Replay>,
+) -> Result<recruit::RecruitmentEvidence> {
+    let name = argv[1..3]
+        .iter()
+        .map(|a| a.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cli = Cli::try_parse_from(argv)
+        .map_err(|e| anyhow::anyhow!("internal: bad arguments for `ovasm {name}`: {e}"))?;
+    match cli.command {
+        Command::Find(FindCommand::Recruit(args)) => {
+            recruit_with_gate(args, precomputed_gate, retain_assembly_pools, prebuilt_replay)
+                .with_context(|| format!("`ovasm {name}` failed"))
+        }
+        other => dispatch(other)
+            .with_context(|| format!("`ovasm {name}` failed"))
+            .map(|()| recruit::RecruitmentEvidence::default()),
+    }
+}
+
 fn recruit(args: RecruitArgs) -> Result<()> {
+    recruit_with_gate(args, None, false, None).map(|_| ())
+}
+
+fn recruit_with_gate(
+    args: RecruitArgs,
+    precomputed_gate: Option<crate::seedfree::DepthGate>,
+    retain_assembly_pools: bool,
+    prebuilt_replay: Option<crate::replay::Replay>,
+) -> Result<recruit::RecruitmentEvidence> {
     if let Some(m) = args.max_read_methylation {
         anyhow::ensure!((0.0..=1.0).contains(&m), "--max-read-methylation must be in [0, 1]");
     }
@@ -2858,6 +3121,7 @@ fn recruit(args: RecruitArgs) -> Result<()> {
         bail!("--max-read-depth and --max-bases must be positive");
     }
     let mut bait = bait::BaitSet::new(k);
+    bait.high_error = args.high_error;
     if args.seeds.is_empty() && args.seed_reads.is_empty() {
         bail!("give --seed NAME=PATH or --seed-reads NAME=PATH");
     }
@@ -2868,12 +3132,19 @@ fn recruit(args: RecruitArgs) -> Result<()> {
         let t = bait.target(name)?;
         bait.add_seed_file(t, &PathBuf::from(path))?;
     }
+    let report_anchors = args.report_seed_coverage.then(|| bait.snapshot());
     for spec in &args.seed_reads {
         let (name, path) = spec
             .split_once('=')
             .with_context(|| format!("--seed-reads must be NAME=PATH, got {spec:?}"))?;
         let t = bait.target(name)?;
-        let n = bait.add_seed_reads(t, &PathBuf::from(path), args.extend_min_count)?;
+        let peak_fraction = args.extend_peak_fraction.unwrap_or(bait::SEED_PEAK_FRACTION);
+        let n = bait.add_seed_reads_with_peak_fraction(
+            t,
+            &PathBuf::from(path),
+            args.extend_min_count,
+            peak_fraction,
+        )?;
         eprintln!("[ovasm] seed {name}: {n} solid k-mers from reads {path}");
     }
     eprintln!(
@@ -2882,7 +3153,7 @@ fn recruit(args: RecruitArgs) -> Result<()> {
         bait.k,
         bait.targets.iter().map(|t| &t.name).collect::<Vec<_>>()
     );
-    let report = recruit::run_with_options(
+    let (report, evidence) = recruit::run_with_options_and_gate(
         bait,
         recruit::RecruitConfig {
             bait_growth_guard: false,
@@ -2919,10 +3190,15 @@ fn recruit(args: RecruitArgs) -> Result<()> {
             nuclear_depth: args.nuclear_depth,
             genome_size: args.genome_size,
             growth_bound: None,
+            precomputed_gate,
+            prebuilt_replay,
+            restore_qualities: !args.no_restore_qualities,
         },
         args.frontier_audit,
         args.read_admission_manifest.as_deref(),
         args.read_source_exclusions.as_deref(),
+        retain_assembly_pools,
+        report_anchors.as_ref(),
     )?;
     for o in &report.outputs {
         let depth = match (o.read_depth, o.implied_size) {
@@ -2947,7 +3223,7 @@ fn recruit(args: RecruitArgs) -> Result<()> {
     if filt_r > 0 {
         eprintln!("[ovasm] recruit: filtered {filt_r} hypermethylated BAM reads ({filt_b} bp)");
     }
-    Ok(())
+    Ok(evidence)
 }
 
 /// Run one subcommand; `pipeline` runs its stages through this too.
@@ -2971,10 +3247,12 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Find(FindCommand::Label(args)) => label(args),
         Command::Assemble(AssembleCommand::Correct(args)) => correct(args),
         Command::Assemble(AssembleCommand::Polish(args)) => polish(args),
+        Command::Assemble(AssembleCommand::TilePolish(args)) => tile_polish_cmd(args),
         Command::Assemble(AssembleCommand::Graph(args)) => assemble(args),
         Command::Assemble(AssembleCommand::Filter(args)) => components(args),
         Command::Assemble(AssembleCommand::Unify(args)) => unify(args),
         Command::Check(CheckCommand::Evidence(args)) => evidence(args),
+        Command::Check(CheckCommand::Repeats(args)) => repeat_check::check(args),
         Command::Check(CheckCommand::Unzip(args)) => unzip(args),
         Command::Check(CheckCommand::Assess(args)) => assess(args),
         Command::Check(CheckCommand::Methylation(args)) => {
@@ -2982,6 +3260,7 @@ fn dispatch(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Solve(SolveCommand::Linearize(args)) => linearize(args),
+        Command::Solve(SolveCommand::SpanFill(args)) => span_fill_cmd(args),
         Command::Solve(SolveCommand::PlastidLayout(args)) => {
             if args.fasta != args.out {
                 std::fs::copy(&args.fasta, &args.out)?;
@@ -3081,6 +3360,45 @@ mod tests {
         } else { panic!("wrong command"); }
     }
 
+
+    #[test]
+    fn recruited_fastq_keeps_input_qualities_unless_placeholders_are_asked_for() {
+        use clap::{CommandFactory, Parser};
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["ovasm", "run", "hifi", "-i", "reads.fq.gz", "-o", "out"];
+            argv.extend_from_slice(extra);
+            super::Cli::try_parse_from(argv)
+        };
+        let hifi = |extra: &[&str]| match parse(extra).unwrap().command {
+            super::Command::Run(super::RunCommand::Hifi(args)) => args,
+            _ => panic!("wrong command"),
+        };
+        // default (v5 behaviour): real qualities are restored
+        assert!(!hifi(&[]).placeholder_qualities);
+        // the old opt-in flag still parses and changes nothing
+        let a = hifi(&["--keep-recruit-qualities"]);
+        assert!(a.keep_recruit_qualities && !a.placeholder_qualities);
+        // placeholder 'I' qualities only on request, never together with --keep-recruit-qualities
+        assert!(hifi(&["--placeholder-qualities"]).placeholder_qualities);
+        assert!(parse(&["--placeholder-qualities", "--keep-recruit-qualities"]).is_err());
+        // find recruit restores qualities unless --no-restore-qualities
+        let recruit = |extra: &[&str]| {
+            let mut argv = vec!["ovasm", "find", "recruit", "--reads", "reads.fa", "--out", "out"];
+            argv.extend_from_slice(extra);
+            match super::Cli::try_parse_from(argv).unwrap().command {
+                super::Command::Find(super::FindCommand::Recruit(args)) => args.no_restore_qualities,
+                _ => panic!("wrong command"),
+            }
+        };
+        assert!(!recruit(&[]));
+        assert!(recruit(&["--no-restore-qualities"]));
+        // --help says the placeholder qualities are not for quality-aware analysis
+        let mut cli = super::Cli::command();
+        let hifi_cmd = cli.find_subcommand_mut("run").unwrap().find_subcommand_mut("hifi").unwrap();
+        let help = hifi_cmd.render_long_help().to_string();
+        assert!(help.contains("--placeholder-qualities"), "{help}");
+        assert!(help.contains("placeholder values (Q40)"), "{help}");
+    }
 
     #[test]
     fn genome_sizes_parse_with_or_without_a_suffix() {

@@ -29,10 +29,19 @@ pub struct ReadFit {
     pub unphased_branch_visits: usize,
     pub unobserved_junctions: usize,
     pub weak_junctions: usize,
+    /// Records and adjacency occurrences through a shallow (optional) anchor: a low-frequency
+    /// configuration, counted apart from the ones above. The representative is ranked on the
+    /// backbone; these stay in the witness family (`matched_*`) and the configurations.
+    pub low_frequency_thread_records_explained: u64,
+    pub low_frequency_unexplained_thread_records: u64,
+    pub low_frequency_adjacency_record_occurrences_explained: u64,
+    pub low_frequency_unexplained_adjacency_record_occurrences: u64,
     #[serde(skip)]
     pub matched_paths: Vec<usize>,
     #[serde(skip)]
     pub matched_adjacencies: Vec<usize>,
+    #[serde(skip)]
+    pub low_support_matched: Vec<usize>,
 }
 
 impl ReadFit {
@@ -43,6 +52,10 @@ impl ReadFit {
             .then(other.adjacency_record_occurrences_explained.cmp(&self.adjacency_record_occurrences_explained))
             .then(self.unobserved_junctions.cmp(&other.unobserved_junctions))
             .then(self.weak_junctions.cmp(&other.weak_junctions))
+            // equal on the backbone, the reads through shallow anchors decide: they cannot outrank
+            // the backbone, but where it is silent they still say which way the molecule goes (the
+            // terminal inverted repeats of a linear mitochondrion read thinner than its middle)
+            .then(other.low_frequency_adjacency_record_occurrences_explained.cmp(&self.low_frequency_adjacency_record_occurrences_explained))
     }
     pub fn complete(&self) -> bool {
         self.unexplained_thread_records == 0 && self.unobserved_junctions == 0
@@ -56,6 +69,8 @@ pub struct ReadModel {
     links: BTreeMap<Edge,u64>,
     min_reads: u64,
     index: OnceLock<ScoreIndex>,
+    /// Shallow (optional) anchors of the component (`linearize::LinearizeParams::optional_below`).
+    shallow: BTreeSet<usize>,
 }
 
 struct ScoreIndex {
@@ -323,7 +338,7 @@ impl ReadModel {
             paths.push((w,n,joint));
         }
         if Some(total)!=v["accepted_records"].as_u64() {bail!("single-record thread totals disagree")}
-        Ok(Some(Self{paths,links,min_reads:min_reads.max(1),index:OnceLock::new()}))
+        Ok(Some(Self{paths,links,min_reads:min_reads.max(1),index:OnceLock::new(),shallow:BTreeSet::new()}))
     }
 
     /// The single-record threads that count (at least `min_reads` records each): the walk one
@@ -347,7 +362,60 @@ impl ReadModel {
         }
         Self {paths:self.paths.iter().filter(|(w,_,_)|
             w.iter().any(|o|!repeats[o.0] && belongs.contains(&o.0))).cloned().collect(),
-            links:self.links.iter().filter(|((a,b),_)|nodes.contains(&a.0)&&nodes.contains(&b.0)).map(|(&e,&n)|(e,n)).collect(),min_reads:self.min_reads,index:OnceLock::new()}
+            links:self.links.iter().filter(|((a,b),_)|nodes.contains(&a.0)&&nodes.contains(&b.0)).map(|(&e,&n)|(e,n)).collect(),min_reads:self.min_reads,index:OnceLock::new(),shallow:BTreeSet::new()}
+    }
+
+    /// Marks the component's shallow anchors. A thread or adjacency through one describes a
+    /// low-frequency configuration: `score` counts it apart from the backbone the representative
+    /// is ranked on. Without this a short side segment readable end to end (Gnaphalium
+    /// uliginosum: 1,606 bp at 4.9x beside 30-125 kb backbone segments at 95x) holds the only
+    /// thread records of its graph, and ten reads through it outrank the circle the backbone's
+    /// hundreds of reads support.
+    pub fn with_shallow(mut self, shallow: impl IntoIterator<Item = usize>) -> Self {
+        self.shallow = shallow.into_iter().collect();
+        self
+    }
+
+    /// Moves what passes a shallow anchor from the backbone counts to the low-frequency ones.
+    fn split_shallow(&self, fit: &mut ReadFit) {
+        if self.shallow.is_empty() {
+            return;
+        }
+        let low = |w: &[Oriented]| w.iter().any(|o| self.shallow.contains(&o.0));
+        let matched: BTreeSet<usize> = fit.matched_paths.iter().copied().collect();
+        for (i, (w, n, joint)) in self.paths.iter().enumerate() {
+            if !low(w) {
+                continue;
+            }
+            if matched.contains(&i) {
+                fit.thread_records_explained -= n;
+                if *joint {
+                    fit.joint_records_explained -= n;
+                }
+                fit.low_frequency_thread_records_explained += n;
+            } else if !self.walk_matched(i, fit) {
+                fit.unexplained_thread_records -= n;
+                fit.low_frequency_unexplained_thread_records += n;
+            }
+        }
+        let used: BTreeSet<usize> = fit.matched_adjacencies.iter().copied().collect();
+        for (i, (&(a, b), &n)) in self.links.iter().enumerate() {
+            if n < self.min_reads || !(self.shallow.contains(&a.0) || self.shallow.contains(&b.0)) {
+                continue;
+            }
+            if used.contains(&i) {
+                fit.adjacency_record_occurrences_explained -= n;
+                fit.low_frequency_adjacency_record_occurrences_explained += n;
+            } else {
+                fit.unexplained_adjacency_record_occurrences -= n;
+                fit.low_frequency_unexplained_adjacency_record_occurrences += n;
+            }
+        }
+    }
+
+    /// A record below `min_reads` the cover holds: matched, but neither explained nor unexplained.
+    fn walk_matched(&self, i: usize, fit: &ReadFit) -> bool {
+        self.paths[i].1 < self.min_reads && fit.low_support_matched.contains(&i)
     }
 
     pub(crate) fn thread_ends(&self, anchors: &[usize], optional: &[bool]) -> ThreadEnds {
@@ -501,7 +569,9 @@ impl ReadModel {
                 fit.thread_records_explained+=n;
                 if *joint {fit.joint_records_explained+=n;}
             }
+            else {fit.low_support_matched.push(index);}
         }
+        self.split_shallow(&mut fit);
         Some(fit)
     }
     #[cfg(test)]
@@ -560,7 +630,9 @@ impl ReadModel {
                 fit.thread_records_explained+=n;
                 if *joint {fit.joint_records_explained+=n;}
             }
+            else {fit.low_support_matched.push(index);}
         }
+        self.split_shallow(&mut fit);
         Some(fit)
     }
 }
@@ -612,8 +684,50 @@ mod tests {
     }
     fn w(ns:&[usize])->Vec<Oriented>{ns.iter().map(|&n|(n,true)).collect()}
     #[test]
+    fn records_through_a_shallow_side_segment_do_not_outrank_the_backbone_circle() {
+        // backbone 0 -> 1 -> 2 -> 0 read by hundreds; a short side segment 3 (1 -> 3 -> 2) read
+        // end to end by ten, the only thread records of the graph
+        let links:BTreeMap<_,_>=[(edge((0,true),(1,true)),201),(edge((1,true),(2,true)),205),(edge((2,true),(0,true)),256),
+            (edge((1,true),(3,true)),11),(edge((3,true),(2,true)),11)].into_iter().collect();
+        let paths=vec![(w(&[1,3,2]),10,false)];
+        let circle=(vec![w(&[0,1,2])],vec![true]);
+        let side=(vec![w(&[0,1,3,2])],vec![false]);
+        let plain=ReadModel{paths:paths.clone(),links:links.clone(),min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()};
+        let mut b=1_000_000;
+        let (c,s)=(plain.score(&circle.0,&circle.1,&mut b).unwrap(),plain.score(&side.0,&side.1,&mut b).unwrap());
+        assert_eq!(s.order(&c),Ordering::Less,"without depth the ten records decide");
+        let model=ReadModel{paths,links,min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()}.with_shallow([3]);
+        let (c,s)=(model.score(&circle.0,&circle.1,&mut b).unwrap(),model.score(&side.0,&side.1,&mut b).unwrap());
+        assert_eq!(c.order(&s),Ordering::Less,"{c:?} {s:?}");
+        assert_eq!((c.adjacency_record_occurrences_explained,s.adjacency_record_occurrences_explained),(662,201));
+        assert_eq!((c.low_frequency_unexplained_thread_records,s.low_frequency_thread_records_explained),(10,10));
+        assert!(c.complete(),"{c:?}");
+        // the side walk still represents its records in the witness family
+        assert_eq!(s.matched_paths,vec![0]);
+        let mut b2=1_000_000;
+        let o=model.score_oracle(&side.0,&side.1,&mut b2).unwrap();
+        assert_eq!(serde_json::to_value(&o).unwrap(),serde_json::to_value(&s).unwrap());
+    }
+
+    #[test]
+    fn where_the_backbone_is_silent_the_shallow_records_still_decide() {
+        // Lactarius pubescens (panel, HiFi): a linear mitochondrion u0 (51,938 bp, 204x) with a
+        // terminal inverted repeat u1 (1,445 bp, 79x: read thinner at the ends) joined to both of
+        // u0's ends; every link touches the shallow u1, so the backbone counts tie, and the walk
+        // that keeps the repeat must not lose to the bare u0
+        let links:BTreeMap<_,_>=[(edge((1,false),(0,true)),55),(edge((0,true),(1,true)),47)].into_iter().collect();
+        let model=ReadModel{paths:vec![],links,min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()}.with_shallow([1]);
+        let mut b=1_000_000;
+        let bare=model.score(&[w(&[0])],&[false],&mut b).unwrap();
+        let kept=model.score(&[vec![(1,false),(0,true)]],&[false],&mut b).unwrap();
+        assert_eq!((bare.adjacency_record_occurrences_explained,kept.adjacency_record_occurrences_explained),(0,0));
+        assert_eq!(kept.low_frequency_adjacency_record_occurrences_explained,55);
+        assert_eq!(kept.order(&bare),Ordering::Less,"{kept:?} {bare:?}");
+    }
+
+    #[test]
     fn indexed_score_matches_exhaustive_oracle() {
-        let model=ReadModel { paths:vec![(w(&[0,1,2]),5,true),(w(&[2,0,1,2,0]),3,true),(w(&[3,2,1]),1,false)], links:[(edge((0,true),(1,true)),6),(edge((1,true),(2,true)),4),(edge((2,true),(0,true)),1)].into_iter().collect(), min_reads:2,index:OnceLock::new() };
+        let model=ReadModel { paths:vec![(w(&[0,1,2]),5,true),(w(&[2,0,1,2,0]),3,true),(w(&[3,2,1]),1,false)], links:[(edge((0,true),(1,true)),6),(edge((1,true),(2,true)),4),(edge((2,true),(0,true)),1)].into_iter().collect(), min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new() };
         for paths in [vec![w(&[0,1,2])],vec![w(&[2,1,0]),w(&[0,1,2,0])],vec![w(&[0,1,2,0,1])]] {
             for closed in [false,true] {
                 let flags=vec![closed;paths.len()]; let mut a=1_000_000;let mut b=1_000_000;
@@ -633,7 +747,7 @@ mod tests {
             for _ in 0..12 {let a=walk(&mut state,2);let n=1+next(&mut state)%5;links.insert(edge(a[0],a[1]),n);}
             let mut paths=Vec::new();
             for _ in 0..5 {let n=(next(&mut state)%8) as usize;let w=walk(&mut state,n);let count=1+next(&mut state)%7;let joint=next(&mut state)&1!=0;paths.push((w,count,joint));}
-            let model=ReadModel{paths,links,min_reads:2,index:OnceLock::new()};
+            let model=ReadModel{paths,links,min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()};
             let nwalks=(1+next(&mut state)%3) as usize;let mut walks=Vec::new();let mut circular=Vec::new();
             for _ in 0..nwalks {let n=(next(&mut state)%10) as usize;walks.push(walk(&mut state,n));circular.push(next(&mut state)&1!=0);}
             let mut a=1_000_000;let mut b=1_000_000;
@@ -667,7 +781,7 @@ mod tests {
     }
     #[test]
     fn indexed_score_respects_empty_budget_and_caches_only_complete_index() {
-        let model=ReadModel{paths:vec![(w(&[0,1,2]),1,false)],links:BTreeMap::new(),min_reads:2,index:OnceLock::new()};
+        let model=ReadModel{paths:vec![(w(&[0,1,2]),1,false)],links:BTreeMap::new(),min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()};
         let mut b=0;assert!(model.score(&[w(&[0,1,2])],&[false],&mut b).is_none());assert!(model.index.get().is_none());
         let mut b=100;assert!(model.score(&[w(&[0,1,2])],&[false],&mut b).is_some());
         let mut b=0;assert!(model.score(&[w(&[0,1,2])],&[false],&mut b).is_none());
@@ -682,7 +796,7 @@ mod tests {
     }
     #[test]
     fn equal_local_marginals_do_not_substitute_for_joint_linkage() {
-        let model=ReadModel{paths:vec![(w(&[0,1,2,3,4]),10,true),(w(&[5,1,2,3,6]),10,true)],links:BTreeMap::new(),min_reads:2,index:OnceLock::new()};
+        let model=ReadModel{paths:vec![(w(&[0,1,2,3,4]),10,true),(w(&[5,1,2,3,6]),10,true)],links:BTreeMap::new(),min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()};
         let mut budget=10000;
         let yes=model.score(&[w(&[0,1,2,3,4]),w(&[5,1,2,3,6])],&[false,false],&mut budget).unwrap();
         let no=model.score(&[w(&[0,1,2,3,6]),w(&[5,1,2,3,4])],&[false,false],&mut budget).unwrap();
@@ -691,7 +805,7 @@ mod tests {
     }
     #[test]
     fn coexisting_configurations_are_not_forced_apart() {
-        let model=ReadModel{paths:vec![(w(&[0,1,2]),10,true),(w(&[0,1,3]),10,true)],links:BTreeMap::new(),min_reads:2,index:OnceLock::new()};
+        let model=ReadModel{paths:vec![(w(&[0,1,2]),10,true),(w(&[0,1,3]),10,true)],links:BTreeMap::new(),min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()};
         let mut budget=1000;
         let a=model.score(&[w(&[0,1,2])],&[false],&mut budget).unwrap();
         let b=model.score(&[w(&[0,1,3])],&[false],&mut budget).unwrap();
@@ -699,7 +813,7 @@ mod tests {
     }
     #[test]
     fn closure_has_no_bonus_without_observed_connection() {
-        let model=ReadModel{paths:vec![],links:[(edge((0,true),(1,true)),10),(edge((1,true),(2,true)),10)].into_iter().collect(),min_reads:2,index:OnceLock::new()};
+        let model=ReadModel{paths:vec![],links:[(edge((0,true),(1,true)),10),(edge((1,true),(2,true)),10)].into_iter().collect(),min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()};
         let mut budget=1000;
         let open=model.score(&[w(&[0,1,2])],&[false],&mut budget).unwrap();
         let closed=model.score(&[w(&[0,1,2])],&[true],&mut budget).unwrap();
@@ -708,7 +822,7 @@ mod tests {
     #[test]
     fn closing_evidence_supplies_an_actual_gain() {
         let links=[(edge((0,true),(1,true)),10),(edge((1,true),(2,true)),10),(edge((2,true),(0,true)),10)].into_iter().collect();
-        let model=ReadModel{paths:vec![],links,min_reads:2,index:OnceLock::new()};let mut b=1000;
+        let model=ReadModel{paths:vec![],links,min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()};let mut b=1000;
         let open=model.score(&[w(&[0,1,2])],&[false],&mut b).unwrap();
         let closed=model.score(&[w(&[0,1,2])],&[true],&mut b).unwrap();
         assert_eq!(closed.order(&open),Ordering::Less);
@@ -717,7 +831,7 @@ mod tests {
     fn local_edges_cannot_phase_a_long_branching_segment() {
         let links=[(edge((0,true),(1,true)),20),(edge((1,true),(0,true)),25),
             (edge((0,true),(2,true)),24),(edge((2,true),(0,true)),28)].into_iter().collect();
-        let model=ReadModel{paths:vec![],links,min_reads:2,index:OnceLock::new()};let mut b=10000;
+        let model=ReadModel{paths:vec![],links,min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()};let mut b=10000;
         let a=model.score(&[w(&[0,1]),w(&[2])],&[true,false],&mut b).unwrap();
         let z=model.score(&[w(&[0,2]),w(&[1])],&[true,false],&mut b).unwrap();
         assert!(a.unphased_branch_visits>0 && a.unexplained_adjacency_record_occurrences>0);
@@ -728,7 +842,7 @@ mod tests {
     }
     #[test]
     fn repeat_loops_do_not_recount_the_same_edge_or_record() {
-        let model=ReadModel{paths:vec![(w(&[0,1,0]),10,false)],links:[(edge((0,true),(1,true)),10),(edge((1,true),(0,true)),10)].into_iter().collect(),min_reads:2,index:OnceLock::new()};
+        let model=ReadModel{paths:vec![(w(&[0,1,0]),10,false)],links:[(edge((0,true),(1,true)),10),(edge((1,true),(0,true)),10)].into_iter().collect(),min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()};
         let mut b=1000;
         let a=model.score(&[w(&[0,1,0])],&[false],&mut b).unwrap();
         let z=model.score(&[w(&[0,1,0,1,0])],&[false],&mut b).unwrap();
@@ -736,13 +850,13 @@ mod tests {
     }
     #[test]
     fn one_record_cannot_become_supported_joint_structure() {
-        let model=ReadModel{paths:vec![(w(&[0,1,2]),1,true)],links:BTreeMap::new(),min_reads:2,index:OnceLock::new()};let mut b=1000;
+        let model=ReadModel{paths:vec![(w(&[0,1,2]),1,true)],links:BTreeMap::new(),min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()};let mut b=1000;
         let a=model.score(&[w(&[0,1,2])],&[false],&mut b).unwrap();
         assert_eq!((a.joint_records_explained,a.thread_records_explained),(0,0));
     }
     #[test]
     fn exhausted_budget_never_returns_a_partial_score() {
-        let model=ReadModel{paths:vec![(w(&[0,1,2]),10,false)],links:BTreeMap::new(),min_reads:2,index:OnceLock::new()};let mut b=1;
+        let model=ReadModel{paths:vec![(w(&[0,1,2]),10,false)],links:BTreeMap::new(),min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()};let mut b=1;
         assert!(model.score(&[w(&[0,1,2])],&[false],&mut b).is_none());
     }
     #[test]
@@ -753,14 +867,14 @@ mod tests {
     }
     #[test]
     fn another_components_records_are_not_unexplained_evidence() {
-        let model=ReadModel{paths:vec![(w(&[0,1,2]),10,false),(w(&[3,4,5]),20,false)],links:BTreeMap::new(),min_reads:2,index:OnceLock::new()};
+        let model=ReadModel{paths:vec![(w(&[0,1,2]),10,false),(w(&[3,4,5]),20,false)],links:BTreeMap::new(),min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()};
         let scoped=model.for_anchors(&[0,1,2],&[false;6]);let mut b=1000;
         let fit=scoped.score(&[w(&[0,1,2])],&[false],&mut b).unwrap();
         assert_eq!(fit.thread_records_explained,10);assert_eq!(fit.unexplained_thread_records,0);
     }
     #[test]
     fn explanatory_family_uses_exact_search_when_greedy_is_suboptimal() {
-        let model=ReadModel{paths:(0..6).map(|i|(w(&[i]),10,false)).collect(),links:BTreeMap::new(),min_reads:2,index:OnceLock::new()};
+        let model=ReadModel{paths:(0..6).map(|i|(w(&[i]),10,false)).collect(),links:BTreeMap::new(),min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()};
         let f=|xs:&[usize]|ReadFit{matched_paths:xs.to_vec(),..ReadFit::default()};
         let fits=[f(&[0,1,2,3]),f(&[0,1,4]),f(&[2,3,5]),f(&[4]),f(&[5])];
         let cover=model.path_cover(&fits.iter().collect::<Vec<_>>(),10000);
@@ -769,19 +883,19 @@ mod tests {
     }
     #[test]
     fn explanatory_family_preserves_unrepresentable_and_weak_records() {
-        let model=ReadModel{paths:vec![(w(&[0]),10,false),(w(&[1]),5,false),(w(&[2]),1,false)],links:BTreeMap::new(),min_reads:2,index:OnceLock::new()};
+        let model=ReadModel{paths:vec![(w(&[0]),10,false),(w(&[1]),5,false),(w(&[2]),1,false)],links:BTreeMap::new(),min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()};
         let fit=ReadFit{matched_paths:vec![0],..ReadFit::default()};let c=model.path_cover(&[&fit],1000);
         assert_eq!((c.supported_thread_records,c.represented_thread_records,c.unrepresentable_thread_records,c.low_support_thread_records),(15,10,5,1));
     }
     #[test]
     fn explanatory_family_budget_does_not_manufacture_optimality() {
-        let model=ReadModel{paths:vec![(w(&[0]),10,false)],links:BTreeMap::new(),min_reads:2,index:OnceLock::new()};
+        let model=ReadModel{paths:vec![(w(&[0]),10,false)],links:BTreeMap::new(),min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()};
         let fit=ReadFit{matched_paths:vec![0],..ReadFit::default()};let c=model.path_cover(&[&fit],0);
         assert!(c.budget_exhausted);assert!(!c.minimum_family_size_proven);assert_eq!(c.represented_thread_records,0);
     }
     #[test]
     fn equivalent_minimum_families_preserve_their_entire_ambiguity_envelope() {
-        let model=ReadModel{paths:(0..4).map(|i|(w(&[i]),10,false)).collect(),links:BTreeMap::new(),min_reads:2,index:OnceLock::new()};
+        let model=ReadModel{paths:(0..4).map(|i|(w(&[i]),10,false)).collect(),links:BTreeMap::new(),min_reads:2,index:OnceLock::new(),shallow:BTreeSet::new()};
         let f=|xs:&[usize]|ReadFit{matched_paths:xs.to_vec(),..ReadFit::default()};
         let fits=[f(&[0,1]),f(&[2,3]),f(&[0,2]),f(&[1,3])];
         let cover=model.path_cover(&fits.iter().collect::<Vec<_>>(),10000);

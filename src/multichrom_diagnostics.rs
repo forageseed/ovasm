@@ -47,7 +47,7 @@ fn shared_repeat_case(
             max_steps: 100_000, adaptive_steps: false,
             max_molecules: 4,
             max_alternatives: 10,
-            optional_below: 0.5,
+            optional_below: 0.5, master_circle: false,
         },
         &dir.join("molecules.fasta"),
         None,
@@ -86,6 +86,7 @@ fn all_circular_covers(g: &Graph, ev: &Value) -> Vec<CoverReport> {
                     let walk = candidate_walk(&br, f);
                     let fs: Vec<_> = f.bridges.iter().map(|&i| fractions[i]).collect();
                     Linearization {
+                        name: None,
                         path: walk
                             .iter()
                             .map(|&o| g.label(o))
@@ -213,7 +214,7 @@ fn omitted_larger_cover_sizes_cannot_establish_confidence() {
             max_steps: 100_000, adaptive_steps: false,
             max_molecules: 1,
             max_alternatives: 10,
-            optional_below: 0.5,
+            optional_below: 0.5, master_circle: false,
         },
         &dir.join("size-limited.fasta"),
         None,
@@ -245,7 +246,7 @@ fn a_truncated_search_with_a_valid_cover_is_not_decisive() {
             max_steps: 8, adaptive_steps: false,
             max_molecules: 4,
             max_alternatives: 10,
-            optional_below: 0.5,
+            optional_below: 0.5, master_circle: false,
         },
         &dir.join("limited.fasta"),
         None,
@@ -290,7 +291,7 @@ fn audit_existing_graphs_across_cover_sizes() {
                 max_steps: 5_000_000, adaptive_steps: false,
                 max_molecules: 4,
                 max_alternatives: 10,
-                optional_below: 0.5,
+                optional_below: 0.5, master_circle: false,
             },
             &out.join("baseline.fasta"),
             None,
@@ -358,6 +359,7 @@ fn audit_existing_graphs_across_cover_sizes() {
                             let walk = candidate_walk(&br, f);
                             let fs: Vec<_> = f.bridges.iter().map(|&i| fractions[i]).collect();
                             Linearization {
+                                name: None,
                                 path: walk
                                     .iter()
                                     .map(|&o| g.label(o))
@@ -415,6 +417,7 @@ fn audit_existing_graphs_across_cover_sizes() {
                     let walk = candidate_walk(&br, &f);
                     let fs: Vec<_> = f.bridges.iter().map(|&i| fractions[i]).collect();
                     let m = Linearization {
+                        name: None,
                         path: walk
                             .iter()
                             .map(|&o| g.label(o))

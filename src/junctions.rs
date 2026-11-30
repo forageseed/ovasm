@@ -18,7 +18,9 @@ use anyhow::{bail, Context, Result};
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 
+#[cfg(test)]
 use crate::evidence::backbone_hits::SliceSource;
+use crate::evidence::backbone_hits::{SliceGraph, SliceSpec};
 use crate::evidence::{self, EvidenceParams, Graph, JunctionWitness, Oriented};
 use crate::kmer::CanonicalKmers;
 
@@ -143,8 +145,48 @@ pub(crate) fn inverted_repeats(
     found.into_iter().collect()
 }
 
+/// Zero-copy view of `hypothesis_graph` (`SliceGraph`), avoiding sequence clones for
+/// tens of thousands of candidate inverted-repeat pairs on multi-megabase backbones.
+pub(crate) fn hypothesis_slices<'a>(
+    g: &'a Graph,
+    repeats: &[InvertedRepeat],
+    flank: usize,
+) -> SliceGraph<'a> {
+    let mut slices = Vec::with_capacity(repeats.len() * 3);
+    let mut links = Vec::with_capacity(repeats.len() * 4);
+    let mut overlaps = Vec::with_capacity(repeats.len() * 4);
+    for r in repeats {
+        let seq_len = g.seqs[r.segment].len();
+        let (a, b, n) = (r.left, r.right, r.length);
+        let offset = slices.len();
+        let left_start = a.saturating_sub(flank);
+        let right_end = seq_len.min(b + n + flank);
+        slices.extend([
+            SliceSpec { segment: r.segment, start: left_start, len: a + n - left_start },
+            SliceSpec { segment: r.segment, start: a, len: b + n - a },
+            SliceSpec { segment: r.segment, start: b, len: right_end - b },
+        ]);
+        for (from, to) in [
+            ((offset, true), (offset + 1, true)),
+            ((offset + 1, true), (offset + 2, true)),
+            ((offset, true), (offset + 1, false)),
+            ((offset + 1, false), (offset + 2, true)),
+        ] {
+            links.push((from, to));
+            overlaps.push(n);
+        }
+    }
+    SliceGraph {
+        backbone: g,
+        slices,
+        links,
+        overlaps,
+    }
+}
+
 /// The normal and inverted joins of each repeat, and where each of their segments lies in `g`
 /// (all are forward slices of it: `evidence::backbone_hits`).
+#[cfg(test)]
 pub(crate) fn hypothesis_graph(
     g: &Graph,
     repeats: &[InvertedRepeat],
@@ -448,21 +490,19 @@ where
         report.elapsed_seconds = start.elapsed().as_secs_f64();
         return Ok(report);
     }
-    let (hypotheses, sources) = hypothesis_graph(&g, &repeats, p.flank);
-    let counts =
-        evidence::junction_support(&hypotheses, Some((&g, &sources)), inputs, &p, nuclear_flanked)?;
+    let sg = hypothesis_slices(&g, &repeats, p.flank);
+    let counts = evidence::junction_support_slices(&sg, inputs, &p, nuclear_flanked, |link| {
+        (link & 3) >= 2
+    })?;
     report.records_scanned = counts.records_scanned;
     report.unique_records = counts.unique_records;
-    let eligible = |i: usize| {
-        counts.witnesses[i]
-            .iter()
-            .filter(|r| !r.nuclear_flanked)
-            .count() as u64
-    };
     let mut bridges = Vec::new();
     for (index, r) in repeats.iter().enumerate() {
-        let normal = [eligible(index * 4), eligible(index * 4 + 1)];
-        let alternative = [eligible(index * 4 + 2), eligible(index * 4 + 3)];
+        let normal = [counts.eligible_counts[index * 4], counts.eligible_counts[index * 4 + 1]];
+        let alternative = [
+            counts.eligible_counts[index * 4 + 2],
+            counts.eligible_counts[index * 4 + 3],
+        ];
         let nuclear = [
             counts.witnesses[index * 4 + 2].len() as u64 - alternative[0],
             counts.witnesses[index * 4 + 3].len() as u64 - alternative[1],

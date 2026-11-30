@@ -67,6 +67,14 @@ const SEED_K: usize = 21;
 /// organelle's depth band stands at its depth. A small circle of a multipartite mitochondrion
 /// without seed genes is kept (it closes), as is any free component of a few reads' length.
 pub const WITHHOLD_READS: usize = 3;
+/// Reads a subcircle's closing junction must hold to be delivered apart (`withhold_subcircles`).
+pub const SUBCIRCLE_MIN_CLOSING_READS: u64 = 3;
+/// What `withhold_subcircles` rests on, written to chromosomes.json (`subcircle_rule`).
+pub const SUBCIRCLE_RULE: &str = "two tiers for a circle sharing its component with a longer molecule. Shorter than one \
+median read: never a molecule of its own (the reads cannot tell it from a tandem unit or variant of the longer molecule); \
+it moves to molecules.withheld.fasta as a short recombination unit or variant, and any segment only it walks stays in \
+organelle.gfa and is named with its bp. At least one median read long: withheld only when every segment of it is on the \
+longer molecule's path and fewer than 3 reads cross its closing junction; one with a segment of its own is delivered";
 /// What `withhold` rests on, written to chromosomes.json (`withhold_rule`).
 pub const WITHHOLD_RULE: &str = "a free component without seed sequence (under 300 bp), with no circle and no segment of 3 median read lengths is not delivered; the length bound is empirical, from two samples: ZM4 (nuclear pieces up to 402 bp brought in by read pairs) and JN-L (unplaced pieces of the mitochondrion's own repeats of 532-698 bp, kept)";
 
@@ -101,6 +109,8 @@ pub struct Conformation {
     pub name: String,
     pub length: usize,
     pub circular: bool,
+    /// Per-molecule chromosome status: `counted`, `source_pending`, or `fragment_unresolved`.
+    pub status: &'static str,
     /// Reads of the pairing it takes at the least supported repeat it crosses, over the reads of
     /// both pairings there; 1 when it crosses none with reads.
     pub share: f64,
@@ -142,6 +152,30 @@ pub struct Excluded {
     pub reason: &'static str,
 }
 
+/// Length of the GFA segment record split into `f` (`S name seq tags...`): its `LN:i` tag when it
+/// has one, else its sequence's length; a sequence of `*` (not stored) without `LN` is 0, not 1.
+fn gfa_segment_length(f: &[&str]) -> usize {
+    if let Some(n) = f.iter().skip(3).find_map(|t| t.strip_prefix("LN:i:")?.parse::<usize>().ok()) {
+        return n;
+    }
+    match f.get(2) {
+        Some(&"*") | None => 0,
+        Some(s) => s.len(),
+    }
+}
+
+/// What a withheld circle shorter than a read is taken for (`withhold_subcircles`).
+#[derive(Debug, Clone, Serialize)]
+pub struct SubcircleNote {
+    /// `short_recombination_unit_or_variant`: a tandem unit, a recombination product or the
+    /// other side of a variant or bubble on the longer molecule, not a molecule of its own.
+    pub kind: &'static str,
+    /// Segments it walks that the longer molecule's path does not; they stay in organelle.gfa.
+    pub own_segments: Vec<String>,
+    /// Their bases in the assembly graph (segment lengths, overlaps included).
+    pub own_segment_bp: usize,
+}
+
 /// A molecule not delivered (`withhold`), written to molecules.withheld.fasta.
 #[derive(Debug, Clone, Serialize)]
 pub struct Withheld {
@@ -164,6 +198,10 @@ pub struct Withheld {
     pub longest_segment: usize,
     pub max_bp: usize,
     pub reason: &'static str,
+    /// A circle shorter than a read (`withhold_subcircles`): what it is taken for and the
+    /// sequence only it holds, which stays in the graph.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subcircle: Option<SubcircleNote>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -189,10 +227,19 @@ pub struct ChromosomeReport {
     /// The rule `withhold` applied (`WITHHOLD_RULE`), when a run asked for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub withhold_rule: Option<&'static str>,
+    /// The rule `withhold_subcircles` applied (`SUBCIRCLE_RULE`), when a run asked for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subcircle_rule: Option<&'static str>,
+    pub elapsed_seconds: f64,
+    pub cpu_seconds: Option<f64>,
+    pub stage_peak_rss_mb: Option<f64>,
+    pub peak_rss_mb: Option<f64>,
 }
 
 struct Molecule {
     name: String,
+    /// Its record in molecules.fasta (from 1): `molecule_records`.
+    number: usize,
     path: Vec<(String, bool)>,
     length: usize,
     circular: bool,
@@ -246,6 +293,41 @@ fn seed_bp(seq: &[u8], seeds: &FxHashSet<u64>) -> usize {
 
 /// The calls of one organelle's output: its graph, evidence and linearization (FASTA order of
 /// molecules), optional whole-library depths per segment and optional seed k-mers.
+/// The record (from 1) and name in molecules.fasta of each molecule entry of the components'
+/// best covers, in the components' order. linearize names every entry after its record
+/// (`linear` when it is the only one, else `linear.N`, numbered by length, not by component);
+/// a report without names keeps the components' order, as before names were written.
+/// The molecule number a record name in molecules.fasta stands for, of `n` molecules: `linear`
+/// (the only one) is 1, `linear.N` is N. Shared by chromosomes.json, the FASTA and GFA labels
+/// and the PanSN path names `assemble unify` writes, so all of them number a molecule alike.
+pub(crate) fn record_number(name: &str, n: usize) -> Option<usize> {
+    match name {
+        "linear" if n == 1 => Some(1),
+        _ => name.strip_prefix("linear.").and_then(|x| x.parse::<usize>().ok()).filter(|&x| (1..=n).contains(&x)),
+    }
+}
+
+fn molecule_records(linearization: &Value) -> Vec<(usize, String)> {
+    let entries: Vec<&Value> = linearization["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|c| c["best"]["molecules"].as_array().into_iter().flatten())
+        .collect();
+    let n = entries.len();
+    entries
+        .iter()
+        .enumerate()
+        .map(|(k, m)| {
+            let named = m["name"].as_str().and_then(|s| record_number(s, n));
+            match named {
+                Some(x) => (x, m["name"].as_str().unwrap_or_default().to_string()),
+                None => (k + 1, if n == 1 { "linear".to_string() } else { format!("linear.{}", k + 1) }),
+            }
+        })
+        .collect()
+}
+
 pub fn call(
     gfa: &Path,
     evidence: &Value,
@@ -253,6 +335,7 @@ pub fn call(
     depths: Option<&BTreeMap<String, f64>>,
     seeds: Option<&FxHashSet<u64>>,
 ) -> Result<ChromosomeReport> {
+    let stage_guard = crate::metrics::StageGuard::start("chromosomes");
     crate::repeat_depth::validate_report_graph(gfa, evidence)?;
     let text = fs::read_to_string(gfa).with_context(|| format!("cannot read {}", gfa.display()))?;
     let mut length = BTreeMap::new();
@@ -302,10 +385,13 @@ pub fn call(
         members.entry(find(&mut parent, i)).or_default().push(s.clone());
     }
     let mut molecules = Vec::new();
+    let records = molecule_records(linearization);
     for c in linearization["components"].as_array().into_iter().flatten() {
         for m in c["best"]["molecules"].as_array().into_iter().flatten() {
+            let (number, name) = records[molecules.len()].clone();
             molecules.push(Molecule {
-                name: format!("linear.{}", molecules.len() + 1),
+                name,
+                number,
                 path: m["path"].as_str().unwrap_or_default().split_whitespace().map(oriented).collect(),
                 length: m["length"].as_u64().unwrap_or(0) as usize,
                 circular: m["circular"].as_bool().unwrap_or(false),
@@ -360,8 +446,13 @@ pub fn call(
         excluded: Vec::new(),
         withheld: Vec::new(),
         withhold_rule: None,
+        subcircle_rule: None,
+        elapsed_seconds: 0.0,
+        cpu_seconds: None,
+        stage_peak_rss_mb: None,
+        peak_rss_mb: None,
     };
-    let (mut lo, mut hi) = (0usize, 0usize);
+    let (mut lo, mut hi, mut counted_circular_lo) = (0usize, 0usize, 0usize);
     let mut main_seen = false;
     for c in &comps {
         let set: BTreeSet<&str> = c.iter().map(String::as_str).collect();
@@ -440,7 +531,7 @@ pub fn call(
                     pairings: None,
                     call: "not_crossed",
                     missing_share_upper: None,
-                    molecules: crossing.iter().map(|i| i + 1).collect(),
+                    molecules: crossing.iter().map(|&i| molecules[i].number).collect(),
                 });
                 continue;
             };
@@ -484,7 +575,7 @@ pub fn call(
                 pairings: Some(p),
                 call,
                 missing_share_upper: upper,
-                molecules: crossing.iter().map(|i| i + 1).collect(),
+                molecules: crossing.iter().map(|&i| molecules[i].number).collect(),
             });
         }
         // groups of the molecules that share repeats (the others join any of them): with the
@@ -514,6 +605,9 @@ pub fn call(
             ("source_pending", Some(why))
         } else {
             lo += at_least;
+            if mine.iter().all(|&i| molecules[i].circular) {
+                counted_circular_lo += at_least;
+            }
             ("counted", None)
         };
         hi += at_most;
@@ -521,7 +615,7 @@ pub fn call(
             report.reasons.push(format!(
                 "{} repeat(s) shared by molecules {:?} without enough reads across them",
                 open,
-                mine.iter().map(|i| i + 1).collect::<Vec<_>>()
+                mine.iter().map(|&i| molecules[i].number).collect::<Vec<_>>()
             ));
         }
         report.chromosomes.push(Chromosome {
@@ -529,10 +623,11 @@ pub fn call(
             conformations: mine
                 .iter()
                 .map(|&i| Conformation {
-                    molecule: i + 1,
+                    molecule: molecules[i].number,
                     name: molecules[i].name.clone(),
                     length: molecules[i].length,
                     circular: molecules[i].circular,
+                    status,
                     share: share[i],
                 })
                 .collect(),
@@ -553,24 +648,40 @@ pub fn call(
     let fragmented = report.chromosomes.len() > 1
         && report.chromosomes.iter().any(|c| c.conformations.iter().any(|m| !m.circular));
     if fragmented {
+        let range_lo = if counted_circular_lo > 0 { counted_circular_lo } else { usize::from(lo > 0) };
         report.fragmented_components = true;
         report.reasons.push("Disconnected graph components include linear paths; they may be assembly fragments. The range describes represented graph groups, not biological chromosome-count bounds.".into());
         for c in &mut report.chromosomes {
             if c.conformations.iter().any(|m| !m.circular) {
-                let why = "unconnected linear assembly path; biological separation is unresolved";
+                let mixed = c.conformations.iter().any(|m| m.circular);
+                let why = if mixed {
+                    "contains closed circular molecule(s) alongside unconnected linear assembly path; biological separation is unresolved"
+                } else {
+                    "unconnected linear assembly path; biological separation is unresolved"
+                };
                 c.reason = Some(match c.reason.take() {
                     Some(previous) => format!("{previous}; {why}"),
                     None => why.into(),
                 });
                 c.status = "fragment_unresolved";
+                for m in &mut c.conformations {
+                    if !m.circular {
+                        m.status = "fragment_unresolved";
+                    }
+                }
             }
         }
-        report.range = (usize::from(lo > 0), hi);
+        report.range = (range_lo, hi);
         report.count = None;
     } else {
         report.range = (lo, hi);
         report.count = (lo == hi).then_some(lo);
     }
+    let stage = stage_guard.finish();
+    report.elapsed_seconds = stage.elapsed_seconds;
+    report.cpu_seconds = stage.cpu_seconds;
+    report.stage_peak_rss_mb = stage.stage_peak_rss_mb;
+    report.peak_rss_mb = stage.peak_rss_mb;
     Ok(report)
 }
 
@@ -579,7 +690,7 @@ fn labels(report: &ChromosomeReport) -> BTreeMap<usize, (usize, usize, f64, &'st
     let mut out = BTreeMap::new();
     for c in &report.chromosomes {
         for (j, conf) in c.conformations.iter().enumerate() {
-            out.insert(conf.molecule, (c.index, j + 1, conf.share, c.status));
+            out.insert(conf.molecule, (c.index, j + 1, conf.share, conf.status));
         }
     }
     out
@@ -623,6 +734,7 @@ pub fn withhold(report: &mut ChromosomeReport, max_bp: usize) {
             longest_segment: cs.iter().map(|&ci| report.chromosomes[ci].longest_segment).max().unwrap_or(0),
             max_bp,
             reason: "free_fragment_without_seed",
+            subcircle: None,
         });
     }
     let mut unplaced = (0usize, 0usize);
@@ -647,6 +759,151 @@ pub fn withhold(report: &mut ChromosomeReport, max_bp: usize) {
         ));
     }
     report.withheld = withheld;
+}
+
+/// Subcircles not delivered apart (`SUBCIRCLE_RULE`): in a component holding more than one
+/// molecule, a circle other than the longest molecule, every segment of which the longest
+/// molecule's path also walks, is withheld when it is shorter than `min_bp` (one median read:
+/// the reads cannot tell a circle that short from a tandem copy on the longer molecule) or fewer
+/// than `SUBCIRCLE_MIN_CLOSING_READS` reads cross the link that closes it. A circle with a segment
+/// the longest molecule does not walk is delivered whatever its length: withholding it would take
+/// that segment's sequence out of molecules.fasta. Its segments stay in the graph (`segments` is
+/// empty, so `drop_withheld_gfa` and `write_withheld_segments` leave them); only the molecule
+/// moves to molecules.withheld.fasta (`split_withheld`, by name). A circle alone in its
+/// component (a minicircle) is never touched.
+pub fn withhold_subcircles(
+    report: &mut ChromosomeReport,
+    gfa: &Path,
+    evidence: &Value,
+    linearization: &Value,
+    min_bp: usize,
+) -> Result<()> {
+    report.subcircle_rule = Some(SUBCIRCLE_RULE);
+    let mut seg_len: BTreeMap<String, usize> = BTreeMap::new();
+    for line in fs::read_to_string(gfa).with_context(|| format!("cannot read {}", gfa.display()))?.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.first() == Some(&"S") && f.len() >= 3 {
+            seg_len.insert(f[1].to_string(), gfa_segment_length(&f));
+        }
+    }
+    // each molecule's path by its record in molecules.fasta (`Conformation::molecule`)
+    let paths: BTreeMap<usize, Vec<(String, bool)>> = molecule_records(linearization)
+        .into_iter()
+        .map(|(number, _)| number)
+        .zip(
+            linearization["components"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|c| c["best"]["molecules"].as_array().into_iter().flatten())
+                .map(|m| m["path"].as_str().unwrap_or_default().split_whitespace().map(oriented).collect()),
+        )
+        .collect();
+    let mut link_reads: BTreeMap<((String, bool), (String, bool)), u64> = BTreeMap::new();
+    for l in evidence["links"].as_array().into_iter().flatten() {
+        let (a, b) = (oriented(l["from"].as_str().unwrap_or_default()), oriented(l["to"].as_str().unwrap_or_default()));
+        let r = l["reads"].as_u64().unwrap_or(0);
+        for key in [(a.clone(), b.clone()), (flip(&b), flip(&a))] {
+            let e = link_reads.entry(key).or_default();
+            *e = (*e).max(r);
+        }
+    }
+    let already: BTreeSet<usize> = report.withheld.iter().map(|w| w.molecule).collect();
+    let mut found = Vec::new();
+    for c in &report.chromosomes {
+        if c.conformations.len() < 2 {
+            continue;
+        }
+        let longest = c.conformations.iter().map(|m| m.length).max().unwrap_or(0);
+        let main = c.conformations.iter().position(|m| m.length == longest).unwrap_or(0);
+        let on_main: BTreeSet<&str> = paths
+            .get(&c.conformations[main].molecule)
+            .into_iter()
+            .flatten()
+            .map(|s| s.0.as_str())
+            .collect();
+        for (j, m) in c.conformations.iter().enumerate() {
+            if j == main || !m.circular || already.contains(&m.molecule) {
+                continue;
+            }
+            let Some(path) = paths.get(&m.molecule) else {
+                continue;
+            };
+            if path.is_empty() {
+                continue;
+            }
+            // segments only this circle walks
+            let mut own: Vec<String> = Vec::new();
+            for s in path {
+                if !on_main.contains(s.0.as_str()) && !own.contains(&s.0) {
+                    own.push(s.0.clone());
+                }
+            }
+            let closing = Some((path[path.len() - 1].clone(), path[0].clone()))
+                .and_then(|k| link_reads.get(&k).copied())
+                .unwrap_or(0);
+            // tier 1: shorter than a read, never a molecule of its own; its own segments stay in
+            // the graph and are named. Tier 2: as long as a read, withheld only when the longer
+            // molecule holds all of it and few reads close it (a segment of its own would leave
+            // molecules.fasta with it)
+            let (reason, note) = if m.length < min_bp {
+                let own_segment_bp = own.iter().map(|s| seg_len.get(s).copied().unwrap_or(0)).sum();
+                (
+                    "subcircle_shorter_than_a_read",
+                    Some(SubcircleNote { kind: "short_recombination_unit_or_variant", own_segments: own, own_segment_bp }),
+                )
+            } else if own.is_empty() && closing < SUBCIRCLE_MIN_CLOSING_READS {
+                ("subcircle_closing_junction_unsupported", None)
+            } else {
+                continue;
+            };
+            found.push((c.index, j, closing, reason, Withheld {
+                molecule: m.molecule,
+                name: m.name.clone(),
+                length: m.length,
+                components: vec![c.index],
+                segments: Vec::new(),
+                joined_to_main: true,
+                seed_bp: None,
+                min_seed_bp: MIN_SEED_BP,
+                circular: true,
+                components_bp: c.bp,
+                longest_segment: c.longest_segment,
+                max_bp: min_bp,
+                reason,
+                subcircle: note,
+            }));
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let short: Vec<&Withheld> = found.iter().map(|f| &f.4).filter(|w| w.subcircle.is_some()).collect();
+    if !short.is_empty() {
+        report.reasons.push(format!(
+            "{} circle(s) of {} bp in all shorter than one median read ({min_bp} bp) not delivered apart: short \
+             recombination units or variants of the longer molecule, with {} bp of segments of their own kept in \
+             organelle.gfa (molecules.withheld.fasta)",
+            short.len(),
+            short.iter().map(|w| w.length).sum::<usize>(),
+            short.iter().filter_map(|w| w.subcircle.as_ref()).map(|n| n.own_segment_bp).sum::<usize>()
+        ));
+    }
+    let unsupported = found.len() - short.len();
+    if unsupported > 0 {
+        report.reasons.push(format!(
+            "{unsupported} subcircle(s) not delivered apart: every segment on the longer molecule's path and fewer \
+             than {SUBCIRCLE_MIN_CLOSING_READS} reads across the closing junction (molecules.withheld.fasta)"
+        ));
+    }
+    for (ci, j, _, _, w) in found {
+        if let Some(c) = report.chromosomes.iter_mut().find(|c| c.index == ci) {
+            c.conformations[j].status = "withheld_subcircle";
+        }
+        report.withheld.push(w);
+    }
+    report.withheld.sort_by_key(|w| w.molecule);
+    Ok(())
 }
 
 /// Take the withheld molecules' segments (`withhold`) out of the organelle graph at `path`
@@ -738,16 +995,63 @@ pub fn write_withheld_segments(gfa: &Path, to: &Path, report: &ChromosomeReport)
 
 /// Move the withheld molecules (`withhold`) from `path` to `to`, in their order.
 pub fn split_withheld(path: &Path, to: &Path, report: &ChromosomeReport) -> Result<()> {
-    let gone: BTreeSet<usize> = report.withheld.iter().map(|w| w.molecule).collect();
+    let gone_idx: BTreeSet<usize> = report.withheld.iter().map(|w| w.molecule).collect();
+    // withheld subcircles keep their segments (`withhold_subcircles`): taken by name
+    let gone_names: BTreeSet<&str> = report
+        .withheld
+        .iter()
+        .filter(|w| w.segments.is_empty())
+        .map(|w| w.name.as_str())
+        .collect();
+    let gone_segs: BTreeSet<&str> = report
+        .withheld
+        .iter()
+        .flat_map(|w| w.segments.iter().map(String::as_str))
+        .collect();
+    // a short circle's header in molecules.withheld.fasta says what it is taken for
+    let notes: BTreeMap<&str, String> = report
+        .withheld
+        .iter()
+        .filter_map(|w| {
+            let n = w.subcircle.as_ref()?;
+            let own = if n.own_segments.is_empty() { "none".to_string() } else { n.own_segments.join(",") };
+            Some((w.name.as_str(), format!(" withheld={} own_segments={own} own_segment_bp={}", n.kind, n.own_segment_bp)))
+        })
+        .collect();
     let text = fs::read_to_string(path)?;
     let (mut kept, mut moved) = (String::with_capacity(text.len()), String::new());
-    let mut n = 0;
+    let mut n = 0usize;
+    let mut drop_cur = false;
     for line in text.lines() {
-        if line.starts_with('>') {
+        if let Some(hdr) = line.strip_prefix('>') {
             n += 1;
+            if let Some(p_tok) = hdr.split_whitespace().find_map(|f| f.strip_prefix("path=")) {
+                let segs: Vec<&str> = p_tok
+                    .split(',')
+                    .map(|s| s.trim_end_matches(['+', '-']))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                drop_cur = !segs.is_empty() && segs.iter().all(|s| gone_segs.contains(s));
+            } else {
+                drop_cur = false;
+            }
+            if hdr.split_whitespace().next().is_some_and(|name| gone_names.contains(name)) {
+                drop_cur = true;
+            } else if !hdr.split_whitespace().any(|f| f.starts_with("path=")) {
+                drop_cur = gone_idx.contains(&n);
+            }
         }
-        let out = if gone.contains(&n) { &mut moved } else { &mut kept };
+        let out = if drop_cur { &mut moved } else { &mut kept };
         out.push_str(line);
+        if drop_cur {
+            if let Some(note) = line
+                .strip_prefix('>')
+                .and_then(|h| h.split_whitespace().next())
+                .and_then(|name| notes.get(name))
+            {
+                out.push_str(note);
+            }
+        }
         out.push('\n');
     }
     fs::write(path, kept)?;
@@ -855,6 +1159,104 @@ pub fn seed_kmers(paths: &[std::path::PathBuf]) -> Result<FxHashSet<u64>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn chromosome_labels_follow_molecule_names_not_component_order() {
+        // review C24: component A holds a long and a short circle, B one between them; the
+        // FASTA (by length) is A long, B, A short. Labels go to the records the names say.
+        let d = dir("names");
+        let g = gfa(&d, &[("a", 1000, 100.0), ("b", 800, 100.0), ("c", 100, 100.0)]);
+        let ev = json!({
+            "links": [link("a+", "a+", 40), link("a+", "c+", 40), link("c+", "c+", 40), link("b+", "b+", 40)],
+            "repeats": [], "repeat_segments": []});
+        let lin = json!({"components": [
+            {"best": {"molecules": [
+                {"path": "a+", "circular": true, "length": 1000, "name": "linear.1"},
+                {"path": "c+", "circular": true, "length": 100, "name": "linear.3"}]}},
+            {"best": {"molecules": [{"path": "b+", "circular": true, "length": 800, "name": "linear.2"}]}}]});
+        let r = call(&g, &ev, &lin, None, None).unwrap();
+        let of = |name: &str| r.chromosomes.iter()
+            .find_map(|c| c.conformations.iter().find(|m| m.name == name).map(|m| (c.index, m.molecule, m.length)))
+            .unwrap();
+        assert_eq!(of("linear.1"), (1, 1, 1000));
+        assert_eq!(of("linear.2"), (2, 2, 800));
+        assert_eq!(of("linear.3"), (1, 3, 100));
+        let fa = d.join("molecules.fasta");
+        fs::write(&fa, ">linear.1 circular=true\nACGT\n>linear.2 circular=true\nACGT\n>linear.3 circular=true\nACGT\n").unwrap();
+        annotate_fasta(&fa, &r).unwrap();
+        let heads: Vec<String> = fs::read_to_string(&fa).unwrap().lines().filter(|l| l.starts_with('>')).map(String::from).collect();
+        assert!(heads[0].contains("chromosome=1 "), "{}", heads[0]);
+        assert!(heads[1].contains("chromosome=2 "), "{}", heads[1]);
+        assert!(heads[2].contains("chromosome=1 "), "{}", heads[2]);
+        let paths = d.join("paths.gfa");
+        fs::write(&paths, "P\ts#1#mt.1\ta+\t*\nP\ts#1#mt.2\tb+\t*\nP\ts#1#mt.3\tc+\t*\n").unwrap();
+        annotate_gfa(&paths, &r).unwrap();
+        let p: Vec<String> = fs::read_to_string(&paths).unwrap().lines().map(String::from).collect();
+        assert!(p[0].contains("CH:i:1"), "{}", p[0]);
+        assert!(p[1].contains("CH:i:2"), "{}", p[1]);
+        assert!(p[2].contains("CH:i:1"), "{}", p[2]);
+        // a lone molecule is record `linear`
+        let one = json!({"components": [{"best": {"molecules": [
+            {"path": "b+", "circular": true, "length": 800, "name": "linear"}]}}]});
+        assert_eq!(molecule_records(&one), vec![(1, "linear".to_string())]);
+        // without names, the components' order (older reports)
+        let old = json!({"components": [{"best": {"molecules": [{"path": "a+"}, {"path": "c+"}]}}]});
+        assert_eq!(molecule_records(&old), vec![(1, "linear.1".to_string()), (2, "linear.2".to_string())]);
+        fs::remove_dir_all(&d).ok();
+    }
+
+    /// Review C37: the GFA `assemble unify` writes from the same linearization (A long, A short
+    /// in one component, B in another; FASTA A long, B, A short) carries the labels the names
+    /// say: unify numbers its paths by the record names, so mt.2 is B and mt.3 is A short.
+    #[test]
+    fn unify_paths_carry_the_labels_of_their_records() {
+        let d = dir("unify-names");
+        let g = gfa(&d, &[("a", 1000, 100.0), ("b", 800, 100.0), ("c", 100, 100.0)]);
+        let mut text = fs::read_to_string(&g).unwrap();
+        text.push_str("L\ta\t+\ta\t+\t0M\nL\tb\t+\tb\t+\t0M\nL\tc\t+\tc\t+\t0M\n");
+        fs::write(&g, text).unwrap();
+        let ev = json!({
+            "links": [link("a+", "a+", 40), link("a+", "c+", 40), link("c+", "c+", 40), link("b+", "b+", 40)],
+            "repeats": [], "repeat_segments": []});
+        let lin = json!({"components": [
+            {"decisive": true, "best": {"molecules": [
+                {"path": "a+", "circular": true, "length": 1000, "name": "linear.1"},
+                {"path": "c+", "circular": true, "length": 100, "name": "linear.3"}]}},
+            {"decisive": true, "best": {"molecules": [{"path": "b+", "circular": true, "length": 800, "name": "linear.2"}]}}]});
+        fs::write(d.join("lin.json"), lin.to_string()).unwrap();
+        let out = d.join("organelle.gfa");
+        crate::unify::run(&g, None, Some(&d.join("lin.json")),
+            &crate::unify::UnifyParams { sample: "s", backend: "ovasm", organelle: "mitochondrion", molecule: "mt", max_alternatives: 0 },
+            &out, &d.join("unify.json")).unwrap();
+        let r = call(&g, &ev, &lin, None, None).unwrap();
+        annotate_gfa(&out, &r).unwrap();
+        let text = fs::read_to_string(&out).unwrap();
+        let seg_len: BTreeMap<&str, usize> = text.lines().filter(|l| l.starts_with("S\t"))
+            .map(|l| { let f: Vec<&str> = l.split('\t').collect(); (f[1], f[2].len()) }).collect();
+        // (path name, length spelled, CH:i: label) of every path
+        let paths: Vec<(String, usize, String)> = text.lines().filter(|l| l.starts_with("P\t")).map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let len = f[2].split(',').map(|x| seg_len[&x[..x.len() - 1]]).sum();
+            let ch = f.iter().find(|x| x.starts_with("CH:i:")).map_or(String::new(), |x| x.to_string());
+            (f[1].to_string(), len, ch)
+        }).collect();
+        let of = |len: usize| paths.iter().find(|p| p.1 == len).cloned().unwrap();
+        assert_eq!(of(1000), ("s#1#mt.1".to_string(), 1000, "CH:i:1".to_string()), "{paths:?}");
+        assert_eq!(of(800), ("s#1#mt.2".to_string(), 800, "CH:i:2".to_string()), "{paths:?}");
+        assert_eq!(of(100), ("s#1#mt.3".to_string(), 100, "CH:i:1".to_string()), "{paths:?}");
+        // without names (older reports) unify keeps the components' order, as molecule_records does
+        let old = json!({"components": [
+            {"decisive": true, "best": {"molecules": [{"path": "a+", "circular": true}, {"path": "c+", "circular": true}]}},
+            {"decisive": true, "best": {"molecules": [{"path": "b+", "circular": true}]}}]});
+        fs::write(d.join("old.json"), old.to_string()).unwrap();
+        let rep = crate::unify::run(&g, None, Some(&d.join("old.json")),
+            &crate::unify::UnifyParams { sample: "s", backend: "ovasm", organelle: "mitochondrion", molecule: "mt", max_alternatives: 0 },
+            &d.join("old.gfa"), &d.join("old-unify.json")).unwrap();
+        assert_eq!(rep.paths, vec!["s#1#mt.1", "s#1#mt.2", "s#1#mt.3"]);
+        let records: Vec<usize> = molecule_records(&old).into_iter().map(|r| r.0).collect();
+        assert_eq!(records, vec![1, 2, 3]);
+        fs::remove_dir_all(&d).ok();
+    }
 
     fn gfa(dir: &Path, segs: &[(&str, usize, f64)]) -> std::path::PathBuf {
         let mut text = String::from("H\tVN:Z:1.0\n");
@@ -1018,6 +1420,111 @@ mod tests {
         fs::remove_dir_all(&d).ok();
     }
 
+    /// The linearizations of the two subcircle tests: the longer molecule walks x (a tandem copy
+    /// of the r-x unit) or does not (x only on the circle); y is a free minicircle.
+    fn subcircle_case(circle_len: u64) -> (std::path::PathBuf, std::path::PathBuf, Value, Value) {
+        // a directory per call: two tests build the 40 bp case at once and must not share (and
+        // remove) one directory
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = dir(&format!("subcircle-{circle_len}-{n}"));
+        let g = gfa(&d, &[("a", 3000, 130.0), ("r", 60, 130.0), ("x", 40, 130.0), ("y", 100, 125.0)]);
+        let lin = |main: &str, len: u64| json!({"components": [
+            {"best": {"molecules": [{"path": main, "circular": true, "length": len},
+                                    {"path": "r+ x+", "circular": true, "length": circle_len}]}},
+            {"best": {"molecules": [{"path": "y+", "circular": true, "length": 100}]}}]});
+        (d, g, lin("a+ r+ x+ r+", 3100), lin("a+ r+", 3060))
+    }
+
+    fn subcircle_ev(closing: u64) -> Value {
+        json!({"links": [link("a+", "r+", 50), link("r+", "a+", 50), link("r+", "x+", 20),
+            link("x+", "r+", closing), link("y+", "y+", 30)], "repeats": [], "repeat_segments": []})
+    }
+
+    /// Tier 1: a circle shorter than one median read is never delivered apart, whether or not
+    /// the longer molecule walks all of it; a segment only it walks stays in the graph and is
+    /// named, in chromosomes.json and in its molecules.withheld.fasta header. The free
+    /// minicircle is kept.
+    #[test]
+    fn a_circle_shorter_than_a_read_is_withheld_as_a_short_unit_and_its_own_segments_are_named() {
+        let (d, g, walks_x, skips_x) = subcircle_case(40);
+        for (lin, own, own_bp) in [(&walks_x, vec![], 0), (&skips_x, vec!["x".to_string()], 40)] {
+            let mut r = call(&g, &subcircle_ev(20), lin, None, None).unwrap();
+            withhold_subcircles(&mut r, &g, &subcircle_ev(20), lin, 150).unwrap();
+            assert_eq!(r.withheld.iter().map(|w| (w.molecule, w.reason)).collect::<Vec<_>>(),
+                vec![(2, "subcircle_shorter_than_a_read")]);
+            let note = r.withheld[0].subcircle.as_ref().unwrap();
+            assert_eq!((note.kind, &note.own_segments, note.own_segment_bp), ("short_recombination_unit_or_variant", &own, own_bp));
+            // its segments stay in the graph
+            assert!(r.withheld[0].segments.is_empty());
+        }
+        // the molecule leaves molecules.fasta by its name; its header says what it is taken for
+        let mut r = call(&g, &subcircle_ev(20), &skips_x, None, None).unwrap();
+        withhold_subcircles(&mut r, &g, &subcircle_ev(20), &skips_x, 150).unwrap();
+        let fa = d.join("molecules.fasta");
+        fs::write(&fa, ">linear.1 circular=true path=a+,r+\nAC\n>linear.2 circular=true path=r+,x+\nGT\n>linear.3 circular=true path=y+\nTT\n").unwrap();
+        split_withheld(&fa, &d.join("molecules.withheld.fasta"), &r).unwrap();
+        assert_eq!(fs::read_to_string(&fa).unwrap(), ">linear.1 circular=true path=a+,r+\nAC\n>linear.3 circular=true path=y+\nTT\n");
+        assert_eq!(fs::read_to_string(d.join("molecules.withheld.fasta")).unwrap(),
+            ">linear.2 circular=true path=r+,x+ withheld=short_recombination_unit_or_variant own_segments=x own_segment_bp=40\nGT\n");
+        // and x stays in organelle.gfa
+        let og = d.join("organelle.gfa");
+        fs::write(&og, "H\tVN:Z:1.0\nS\ta\tA\nS\tr\tA\nS\tx\tA\nL\tr\t+\tx\t+\t0M\n").unwrap();
+        drop_withheld_gfa(&og, &r).unwrap();
+        assert!(fs::read_to_string(&og).unwrap().contains("S\tx\t"));
+        fs::remove_dir_all(&d).ok();
+    }
+
+    /// A segment stored as `*` is as long as its `LN:i` tag, not 1 bp: the own-segment bases of a
+    /// withheld short circle, in chromosomes.json and its withheld header, count it in full.
+    #[test]
+    fn an_own_segment_stored_as_a_star_counts_its_ln_length() {
+        assert_eq!(gfa_segment_length(&["S", "x", "*", "LN:i:400"]), 400);
+        assert_eq!(gfa_segment_length(&["S", "x", "ACGT", "LN:i:400"]), 400);
+        assert_eq!(gfa_segment_length(&["S", "x", "ACGT"]), 4);
+        assert_eq!(gfa_segment_length(&["S", "x", "*"]), 0);
+        let (d, _, _, skips_x) = subcircle_case(41);
+        // the same graph with x stored as `*` and LN:i:400
+        let g = d.join("star.gfa");
+        fs::write(&g, "H\tVN:Z:1.0\nS\ta\tACGT\tLN:i:3000\tdp:f:130.0\nS\tr\t*\tLN:i:60\tdp:f:130.0\n\
+S\tx\t*\tLN:i:400\tdp:f:130.0\nS\ty\t*\tLN:i:100\tdp:f:125.0\n").unwrap();
+        let ev = subcircle_ev(20);
+        let mut r = call(&d.join("assembly.gfa"), &ev, &skips_x, None, None).unwrap();
+        withhold_subcircles(&mut r, &g, &ev, &skips_x, 150).unwrap();
+        let note = r.withheld[0].subcircle.as_ref().unwrap();
+        assert_eq!((note.own_segments.clone(), note.own_segment_bp), (vec!["x".to_string()], 400));
+        let fa = d.join("molecules.fasta");
+        fs::write(&fa, ">linear.1 circular=true path=a+,r+\nAC\n>linear.2 circular=true path=r+,x+\nGT\n>linear.3 circular=true path=y+\nTT\n").unwrap();
+        split_withheld(&fa, &d.join("molecules.withheld.fasta"), &r).unwrap();
+        assert!(fs::read_to_string(d.join("molecules.withheld.fasta")).unwrap().contains("own_segment_bp=400"));
+        fs::remove_dir_all(&d).ok();
+    }
+
+    /// Tier 2: a circle at least one median read long is withheld only when the longer molecule
+    /// walks every segment of it and fewer than 3 reads close it; with a segment of its own it is
+    /// delivered whatever its support.
+    #[test]
+    fn a_circle_as_long_as_a_read_is_withheld_only_when_the_longer_path_holds_it_and_few_reads_close_it() {
+        let (d, g, walks_x, skips_x) = subcircle_case(400);
+        // on the longer path, closed by 20 reads: delivered
+        let mut r = call(&g, &subcircle_ev(20), &walks_x, None, None).unwrap();
+        withhold_subcircles(&mut r, &g, &subcircle_ev(20), &walks_x, 150).unwrap();
+        assert!(r.withheld.is_empty());
+        // on the longer path, closed by 2 reads: withheld, without a short-unit note
+        let mut r = call(&g, &subcircle_ev(2), &walks_x, None, None).unwrap();
+        withhold_subcircles(&mut r, &g, &subcircle_ev(2), &walks_x, 150).unwrap();
+        assert_eq!(r.withheld.iter().map(|w| (w.molecule, w.reason)).collect::<Vec<_>>(),
+            vec![(2, "subcircle_closing_junction_unsupported")]);
+        assert!(r.withheld[0].subcircle.is_none());
+        // x only on the circle: delivered, closed by 2 reads or 20
+        for closing in [2, 20] {
+            let mut r = call(&g, &subcircle_ev(closing), &skips_x, None, None).unwrap();
+            withhold_subcircles(&mut r, &g, &subcircle_ev(closing), &skips_x, 150).unwrap();
+            assert!(r.withheld.is_empty(), "closing {closing}");
+        }
+        fs::remove_dir_all(&d).ok();
+    }
+
     #[test]
     fn a_free_fragment_without_seed_is_withheld_and_a_free_circle_is_not() {
         let d = dir("withhold");
@@ -1063,6 +1570,25 @@ TT
         assert_eq!(fs::read_to_string(d.join("molecules.withheld.fasta")).unwrap(), ">linear.2
 GT
 ");
+        // by their paths where the headers give them: JN-L (`run short`), its report's molecule 4
+        // a 150 bp fragment, the file's fourth record a 13.8 kb stretch of the molecule, withheld
+        // in its place
+        fs::write(&fa, ">linear.1 path=m+
+AC
+>linear.2 path=y+
+GT
+>linear.3 path=x+
+TT
+").unwrap();
+        split_withheld(&fa, &d.join("molecules.withheld.fasta"), &r).unwrap();
+        assert_eq!(fs::read_to_string(&fa).unwrap(), ">linear.1 path=m+
+AC
+>linear.2 path=y+
+GT
+");
+        assert_eq!(fs::read_to_string(d.join("molecules.withheld.fasta")).unwrap(), ">linear.3 path=x+
+TT
+");
         // the organelle graph loses the fragment, its link and its path; the free circle stays
         let og = d.join("organelle.gfa");
         let gfa_text = [
@@ -1086,6 +1612,88 @@ GT
 GGCC
 ", r.withheld[0].components[0])
         );
+        fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn mixed_circular_and_fragmented_components_preserve_circular_counts_and_labels() {
+        let d = dir("mixed_fragmented");
+        let g = d.join("graph.gfa");
+        let seq = |n: usize| "ACGT".repeat((n + 3) / 4)[..n].to_string();
+        let mut gfa_s = String::from("H	VN:Z:1.0
+");
+        for (name, len) in [("a", 4000), ("r", 500), ("b", 3000), ("c", 2000), ("d", 1500), ("e", 1200)] {
+            gfa_s.push_str(&format!("S	{name}	{}	dp:f:100.0
+", seq(len)));
+        }
+        gfa_s.push_str("L	a	+	r	+	0M
+L	r	+	b	+	0M
+L	c	+	r	+	0M
+L	d	+	d	+	0M
+L	e	+	e	+	0M
+");
+        fs::write(&g, gfa_s).unwrap();
+        let ev = json!({
+            "links": [
+                link("a+", "r+", 50), link("r+", "b+", 50), link("c+", "r+", 40),
+                link("c+", "c+", 40), link("d+", "d+", 30), link("e+", "e+", 25),
+            ],
+            "repeats": [],
+            "repeat_segments": ["r"],
+        });
+        let lin = json!({"components": [
+            {"best": {"molecules": [
+                {"path": "a+ r+ b+", "circular": false, "length": 7500},
+                {"path": "c+", "circular": true, "length": 2000},
+            ]}},
+            {"best": {"molecules": [{"path": "d+", "circular": true, "length": 1500}]}},
+            {"best": {"molecules": [{"path": "e+", "circular": true, "length": 1200}]}},
+        ]});
+        let r = call(&g, &ev, &lin, None, None).unwrap();
+        assert!(r.fragmented_components);
+        assert_eq!(r.count, None);
+        assert_eq!(r.range, (2, 3));
+        assert_eq!(r.chromosomes[0].status, "fragment_unresolved");
+        assert_eq!(r.chromosomes[0].conformations[0].status, "fragment_unresolved");
+        assert_eq!(r.chromosomes[0].conformations[1].status, "counted");
+        assert_eq!(r.chromosomes[1].status, "counted");
+        assert_eq!(r.chromosomes[2].status, "counted");
+
+        let fa = d.join("molecules.fa");
+        fs::write(&fa, ">linear.1
+ACGT
+>linear.2
+ACGT
+>linear.3
+ACGT
+>linear.4
+ACGT
+").unwrap();
+        annotate_fasta(&fa, &r).unwrap();
+        let ftxt = fs::read_to_string(&fa).unwrap();
+        let flines: Vec<&str> = ftxt.lines().filter(|l| l.starts_with('>')).collect();
+        assert!(flines[0].contains("graph_component_group=1 chromosome_status=fragment_unresolved reads_decide=false"), "{}", flines[0]);
+        assert!(flines[1].contains("chromosome=1 conformation=2 share="), "{}", flines[1]);
+        assert!(!flines[1].contains("fragment_unresolved"), "{}", flines[1]);
+        assert!(flines[2].contains("chromosome=2 conformation=1"), "{}", flines[2]);
+        assert!(flines[3].contains("chromosome=3 conformation=1"), "{}", flines[3]);
+
+        let paths = d.join("paths.gfa");
+        fs::write(
+            &paths,
+            "P	sample#1#mt.1	a+,r+,b+	*
+P	sample#1#mt.2	c+	*
+P	sample#1#mt.3	d+	*
+P	sample#1#mt.4	e+	*
+",
+        ).unwrap();
+        annotate_gfa(&paths, &r).unwrap();
+        let gtxt = fs::read_to_string(&paths).unwrap();
+        let glines: Vec<&str> = gtxt.lines().collect();
+        assert!(glines[0].contains("FG:i:1	up:Z:fragment_unresolved"), "{}", glines[0]);
+        assert!(glines[1].contains("CH:i:1	CF:i:2") && !glines[1].contains("fragment_unresolved"), "{}", glines[1]);
+        assert!(glines[2].contains("CH:i:2	CF:i:1"), "{}", glines[2]);
+        assert!(glines[3].contains("CH:i:3	CF:i:1"), "{}", glines[3]);
         fs::remove_dir_all(&d).ok();
     }
 }

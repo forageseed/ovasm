@@ -1041,7 +1041,7 @@ fn configurations(
         adaptive_steps: true,
         max_molecules: 0,
         max_alternatives: MAX_CONFIGURATIONS,
-        optional_below: 0.5,
+        optional_below: 0.5, master_circle: false,
     })?;
     // For compact graphs, attempt every possible cover size after the automatic envelope.
     // Keep the same hard per-size search budget and expose any truncation; a 12-anchor cap
@@ -1053,7 +1053,7 @@ fn configurations(
     {
         eprintln!("[ovasm] reconstruct {organelle}: expanding compact-graph cover search to {max_anchors} molecules");
         rep = solve(crate::linearize::LinearizeParams { min_reads: 2, max_steps: 5_000_000, adaptive_steps: false,
-            max_molecules: max_anchors, max_alternatives: MAX_CONFIGURATIONS, optional_below: 0.5 })?;
+            max_molecules: max_anchors, max_alternatives: MAX_CONFIGURATIONS, optional_below: 0.5, master_circle: false })?;
     }
     let repeats: BTreeSet<String> = rep.repeats.iter().cloned().collect();
     // the component holding most of the organelle
@@ -1238,7 +1238,7 @@ fn configurations(
             &de_novo_graph(&d), &path,
             crate::linearize::LinearizeParams { min_reads: 2, max_steps: 5_000_000,
                 adaptive_steps: true, max_molecules: 0, max_alternatives: MAX_CONFIGURATIONS,
-                optional_below: 0.5 },
+                optional_below: 0.5, master_circle: false },
             &native_fasta, Some(&native_partial), &native_json,
         )?;
         Some(json!({"inputs": target_hifi, "report": path, "reads_scanned": report.reads_scanned,
@@ -2158,7 +2158,7 @@ fn final_outputs(
         } else {
             Vec::new()
         };
-        let (report, all_steps) = js::analyse(&molecules, &segs, reads, &other_sequences)?;
+        let (mut report, all_steps) = js::analyse(&molecules, &segs, reads, &other_sequences)?;
         // the panel's view of each join: its bridge from the left anchor to the right one, read
         // either way, in the panel report of the configurations
         let pan = &configurations_found["pan_posterior"];
@@ -2192,21 +2192,12 @@ fn final_outputs(
             .map(|(h, _)| h.split(' ').next().unwrap_or("").to_string())
             .collect();
         let short = |s: &str| s.rsplit('.').next().unwrap_or(s).to_string();
-        let mut tsv = String::from("molecule\tleft\trepeat\tright\tx\ty\trepeat_bp\tcrossing_fragments\texpected\tp_at_most_observed\tclass\tpanel_probability\tpanel_takes\tsource\tanchor_gap_bp\n");
-        let mut sources: BTreeMap<&str, usize> = BTreeMap::new();
-        for j in &report.joins {
-            let p = bridge_p.get(&(short(&j.left), short(&j.right))).copied();
-            let source = js::join_source(j.class, p, adopted.contains(&j.molecule), mode);
-            *sources.entry(source).or_default() += 1;
-            writeln!(tsv, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{}", j.molecule, j.left, j.repeat.join(","), j.right, j.x, j.y, j.repeat_bp, j.crossing_fragments, j.expected, j.p_at_most_observed, j.class,
-                p.map_or("NA".to_string(), |x| format!("{:.4}", x.0)), p.map_or("NA", |x| if x.2 { "yes" } else { "no" }), source, j.anchor_gap_bp)?;
-        }
-        fs::write(dir.join("junctions.tsv"), tsv)?;
         // every pairing the graph allows at each anchor end with more than one (the panel
         // report's bridges, taken or not), crossed by the target's reads and pairs against what
         // its library gives: which repeats rearrange shows across a population (`pan cohort`
-        // keys the rows by panel segments)
-        {
+        // keys the rows by panel segments), and whether a join the reads do not cross is crossed
+        // another way (`require_alternative`)
+        let pairings = {
             let mut bridges: Vec<Vec<(String, bool)>> = Vec::new();
             let mut meta: Vec<&Value> = Vec::new();
             for b in pan["junctions"].as_array().into_iter().flatten() {
@@ -2238,7 +2229,22 @@ fn final_outputs(
                     b["probability"].as_f64().unwrap_or(f64::NAN), b["runs_holding"], b["runs_informative"], if b["taken"] == true { "yes" } else { "no" })?;
             }
             fs::write(dir.join("pairings.tsv"), t)?;
+            pairings
+        };
+        // without a panel no other pairing is listed: the joins are cut as the reads alone say
+        if mode != js::PanelMode::NoPanel {
+            js::require_alternative(&mut report, &pairings);
         }
+        let mut tsv = String::from("molecule\tleft\trepeat\tright\tx\ty\trepeat_bp\tcrossing_fragments\texpected\tp_at_most_observed\tclass\tpanel_probability\tpanel_takes\tsource\tanchor_gap_bp\n");
+        let mut sources: BTreeMap<&str, usize> = BTreeMap::new();
+        for j in &report.joins {
+            let p = bridge_p.get(&(short(&j.left), short(&j.right))).copied();
+            let source = js::join_source(j.class, p, adopted.contains(&j.molecule), mode);
+            *sources.entry(source).or_default() += 1;
+            writeln!(tsv, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{}", j.molecule, j.left, j.repeat.join(","), j.right, j.x, j.y, j.repeat_bp, j.crossing_fragments, j.expected, j.p_at_most_observed, j.class,
+                p.map_or("NA".to_string(), |x| format!("{:.4}", x.0)), p.map_or("NA", |x| if x.2 { "yes" } else { "no" }), source, j.anchor_gap_bp)?;
+        }
+        fs::write(dir.join("junctions.tsv"), tsv)?;
         // reads layer: the molecules cut at every join the target's reads do not decide
         let headers_all: BTreeMap<String, String> = records
             .iter()
@@ -2286,8 +2292,8 @@ fn final_outputs(
         }
         fs::write(dir.join("copy_numbers.tsv"), ctsv)?;
         eprintln!(
-            "[ovasm] reconstruct {organelle}: joins through repeats {} supported, {} unsupported (cut), {} undetermined (repeat beyond the library); segments under-traversed {}, over-traversed {}",
-            report.supported, report.unsupported, report.undetermined_long_repeat, report.under_traversed, report.over_traversed
+            "[ovasm] reconstruct {organelle}: joins through repeats {} supported, {} unsupported (cut: the reads cross another pairing there), {} undetermined (too few reads cross, none another way), {} undetermined (repeat beyond the library); segments under-traversed {}, over-traversed {}",
+            report.supported, report.unsupported, report.undetermined_low_support, report.undetermined_long_repeat, report.under_traversed, report.over_traversed
         );
         if report.unsupported > 0 {
             let headers: BTreeMap<String, String> = records
@@ -2782,6 +2788,9 @@ pub fn run(cfg: &Config) -> Result<Value> {
                 nuclear_depth: None,
                 genome_size: None,
                 growth_bound: cfg.one_shot_recruitment.then_some(PAN_GROWTH_BOUND),
+                precomputed_gate: None,
+                prebuilt_replay: None,
+                restore_qualities: true,
             },
         )?)?
     };
@@ -2811,6 +2820,7 @@ pub fn run(cfg: &Config) -> Result<Value> {
         let retry_floor = projection["certain_exact_reference_bases"].as_u64().filter(|&n| n > 0);
         let assembly = pipeline::run_with_experimental_deep_bubble(&pipeline::RunConfig {
             reads: reads.clone(),
+            high_error: false,
             organelle: if o == "mitochondrion" {
                 pipeline::OrganelleChoice::Mitochondrion
             } else {
@@ -2860,6 +2870,9 @@ pub fn run(cfg: &Config) -> Result<Value> {
             methylation: false,
             methylation_bam: Vec::new(),
             max_read_methylation: None,
+            shared_depth_gate: None,
+            shared_replay: None,
+            placeholder_recruit_qualities: false,
         }, retry_floor, cfg.experimental_deep_bubble_fraction.get(o).copied());
         let denovo_path = dir.join("de-novo/organelle.gfa");
         let integration = export_individual(
@@ -2990,7 +3003,7 @@ pub fn choose_configuration(cfg: &ChooseConfig) -> Result<Value> {
     let rep = crate::linearize::run_with_prior(
         &cfg.gfa,
         &cfg.evidence,
-        crate::linearize::LinearizeParams { min_reads: 2, max_steps: 200_000, adaptive_steps: false, max_molecules: 0, max_alternatives: 0, optional_below: 0.5 },
+        crate::linearize::LinearizeParams { min_reads: 2, max_steps: 200_000, adaptive_steps: false, max_molecules: 0, max_alternatives: 0, optional_below: 0.5, master_circle: false },
         &beside("search.fasta"),
         Some(&beside("search.partial.fasta")),
         &beside("search.json"),

@@ -126,6 +126,9 @@ pub struct Report {
     pub copies: Vec<CopyCall>,
     pub unsupported: usize,
     pub undetermined_long_repeat: usize,
+    /// Joins too few reads cross for their expectation while no other pairing of their anchor
+    /// ends is crossed instead (`require_alternative`): left joined, reported.
+    pub undetermined_low_support: usize,
     pub supported: usize,
     pub under_traversed: usize,
     pub over_traversed: usize,
@@ -699,6 +702,20 @@ pub fn pairing_support(
     reads: &[PathBuf],
     report: &Report,
 ) -> Result<Vec<Pairing>> {
+    pairing_support_with_hits(bridges, segs, overlaps, reads, report, |_, _| {})
+}
+
+/// Also report the identity of each original record supporting a pairing. Record
+/// identifiers are local to this scan. A caller can count a record just once
+/// across the two copy contexts of the same repeat.
+pub(crate) fn pairing_support_with_hits(
+    bridges: &[Vec<(String, bool)>],
+    segs: &BTreeMap<String, (Vec<u8>, f64)>,
+    overlaps: &BTreeMap<((String, bool), (String, bool)), usize>,
+    reads: &[PathBuf],
+    report: &Report,
+    mut on_read_crossing: impl FnMut(usize, usize),
+) -> Result<Vec<Pairing>> {
     let usable = |b: &Vec<(String, bool)>| b.len() >= 3 && b.iter().all(|s| segs.contains_key(&s.0));
     let names: Vec<&str> = bridges
         .iter()
@@ -836,7 +853,7 @@ pub fn pairing_support(
         let head_z = if z.1 { sz.0 } else { lz as usize - K - sz.1 };
         let anchor_gap = g + tail_a + head_z;
         let (mut reads_x, mut pairs_x) = (0u64, 0u64);
-        for recs in by_anchors.get(&(ia.min(iz), ia.max(iz))).unwrap_or(&none) {
+        for &recs in by_anchors.get(&(ia.min(iz), ia.max(iz))).unwrap_or(&none) {
             let on_a = |ps: &Vec<Placed>| ps.iter().filter(|p| p.mol == ia).map(|p| orient(p, a.1, la)).collect::<Vec<_>>();
             let on_z = |ps: &Vec<Placed>| ps.iter().filter(|p| p.mol == iz).map(|p| orient(p, z.1, lz)).collect::<Vec<_>>();
             let single = recs.iter().any(|ps| {
@@ -845,6 +862,8 @@ pub fn pairing_support(
             });
             if single {
                 reads_x += 1;
+                // Each read-name group is stored once and borrowed throughout the scan.
+                on_read_crossing(bi, std::ptr::from_ref(recs) as usize);
                 continue;
             }
             if recs.len() == 2 {
@@ -886,6 +905,57 @@ pub fn pairing_support(
         });
     }
     Ok(out)
+}
+
+/// Crossing fragments an other pairing of a join's anchor ends needs before the join is cut
+/// (`require_alternative`), and how many times the join's own count it must be.
+pub const ALT_MIN_FRAGMENTS: u64 = 5;
+pub const ALT_DOMINANCE: f64 = 5.0;
+
+/// A join `analyse` calls unsupported is cut only when the reads take another way out of one of
+/// its anchor ends: a pairing of `pairings` leaving its left anchor, or entering its right one,
+/// to another partner, `supported`, crossed by at least `ALT_MIN_FRAGMENTS` fragments and by
+/// `ALT_DOMINANCE` times the join's own count (the larger of the join's and its own pairing's,
+/// which counts read pairs too). Otherwise few reads cross the join and none cross anything else
+/// there: low local coverage, not a different arrangement; it becomes "undetermined_low_support",
+/// left joined. 1001 Arabidopsis panel (pv4-2f88f9a, 48 folds; held-out HiFi reads of each
+/// sample): of the 113 joins the reads layer cut, 55 were the sample's dominant form; at 54 of
+/// them no other pairing was crossed (the own pairing 27-91 fragments, every other 0-3), while
+/// the 15 minor configurations, the 5 joins one HiFi read crosses and 3 of the 4 joins HiFi
+/// contradicts had another pairing crossed 11-190 times against their own 0-4.
+/// Returns how many joins it left joined.
+pub fn require_alternative(report: &mut Report, pairings: &[Pairing]) -> usize {
+    let flip = |s: &str| -> String {
+        let (n, o) = s.split_at(s.len().saturating_sub(1));
+        format!("{n}{}", if o == "+" { "-" } else { "+" })
+    };
+    let mut left_joined = 0;
+    for j in report.joins.iter_mut().filter(|j| j.class == "unsupported") {
+        let own = [(j.left.clone(), j.right.clone()), (flip(&j.right), flip(&j.left))];
+        let is_own = |p: &Pairing| own.iter().any(|(l, r)| *l == p.left && *r == p.right);
+        let own_count = pairings
+            .iter()
+            .filter(|p| is_own(p))
+            .map(|p| p.crossing_fragments)
+            .max()
+            .unwrap_or(0)
+            .max(j.crossing_fragments);
+        let ends = [j.left.clone(), flip(&j.right)];
+        let elsewhere = pairings.iter().any(|p| {
+            !is_own(p)
+                && (ends.contains(&p.left) || ends.contains(&flip(&p.right)))
+                && p.class == "supported"
+                && p.crossing_fragments >= ALT_MIN_FRAGMENTS
+                && p.crossing_fragments as f64 >= ALT_DOMINANCE * own_count as f64
+        });
+        if !elsewhere {
+            j.class = "undetermined_low_support";
+            left_joined += 1;
+        }
+    }
+    report.unsupported = report.joins.iter().filter(|j| j.class == "unsupported").count();
+    report.undetermined_low_support = report.joins.iter().filter(|j| j.class == "undetermined_low_support").count();
+    left_joined
 }
 
 /// Cut molecules at their unsupported joins (at the start of the unique step after the
@@ -1302,6 +1372,65 @@ mod tests {
         let seq = b"ACGTACGTTTGACCATTGGCAACGT";
         let steps = locate_steps(seq, &[("a".into(), true), ("b".into(), true)], &g).unwrap();
         assert_eq!((steps[1].start, steps[1].end), (10, 25));
+    }
+
+    fn join(left: &str, right: &str, observed: u64) -> Join {
+        Join {
+            molecule: "m".into(),
+            left: left.into(),
+            right: right.into(),
+            repeat: vec!["r+".into()],
+            x: 100,
+            y: 300,
+            repeat_bp: 200,
+            anchor_gap_bp: 200,
+            crossing_fragments: observed,
+            expected: 100.0,
+            p_at_most_observed: 1e-9,
+            class: "unsupported",
+        }
+    }
+
+    fn pairing(left: &str, right: &str, observed: u64, class: &'static str) -> Pairing {
+        Pairing {
+            bridge: 0,
+            left: left.into(),
+            repeat: vec!["r+".into()],
+            right: right.into(),
+            repeat_bp: 200,
+            anchor_gap_bp: 200,
+            reads_crossing: observed,
+            pairs_crossing: 0,
+            crossing_fragments: observed,
+            expected: 100.0,
+            p_at_most_observed: 0.5,
+            class,
+        }
+    }
+
+    #[test]
+    fn a_join_is_cut_only_where_the_reads_go_another_way() {
+        let mut r = Report { joins: vec![join("a+", "b+", 0), join("c+", "d+", 0), join("e+", "f+", 1), join("g+", "h+", 30)], ..Report::default() };
+        let p = vec![
+            // a+ leaves into x+ instead, 120 times: cut
+            pairing("a+", "x+", 120, "supported"),
+            // c+'s own pairing has 60 with its read pairs, the other way out 2: low coverage, kept
+            pairing("c+", "d+", 60, "supported"),
+            pairing("c+", "y+", 2, "supported"),
+            // into f+ (as f- leaving) the reads come from z: cut
+            pairing("f-", "z-", 40, "supported"),
+            // g+ h+ 30 against 90 elsewhere: both forms are there, not five times apart: kept
+            pairing("g+", "w+", 90, "supported"),
+        ];
+        assert_eq!(require_alternative(&mut r, &p), 2);
+        let classes: Vec<&str> = r.joins.iter().map(|j| j.class).collect();
+        assert_eq!(classes, ["unsupported", "undetermined_low_support", "unsupported", "undetermined_low_support"]);
+        assert_eq!((r.unsupported, r.undetermined_low_support), (2, 2));
+        let m = Molecule { name: "m".into(), sequence: vec![b'A'; 1000], circular: false, path: None };
+        assert_eq!(cut(std::slice::from_ref(&m), &r.joins).len(), 2, "cut once, at y = 300");
+        // no pairing listed at all: nothing shows another way, nothing is cut
+        let mut r = Report { joins: vec![join("a+", "b+", 0)], ..Report::default() };
+        assert_eq!(require_alternative(&mut r, &[]), 1);
     }
 
     #[test]

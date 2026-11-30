@@ -717,6 +717,45 @@ The constants 0.5, 0.25, 0.3, $2k$ and $4k$ have stated purposes but no stated v
   between long-read dead ends (within one read's span). None of these numbers has stated evidence.
 - Then boundaries are normalised and links blunted.
 
+### 4.9 Lower-gate retry for one organelle from HiFi reads (`pipeline.rs::shallow_gate_retry`)
+
+Applies when one organelle is assembled from HiFi whole-genome reads with gated recruitment by seeds and no `--extend-gate-fold`.
+
+When the first assembly leaves a linear molecule, recruitment and assembly run once more with the gate at 1.5× the nuclear peak instead of 3×. The second attempt is kept only if all of these hold (`prefer_retry`):
+
+- it did not fail;
+- its molecules add up to at least as many bases as the first's;
+- it leaves fewer linear molecules.
+
+**Separate folders.** Each attempt, recruitment included, runs in a folder the run creates itself: `<out>/.ovasm_run_<pid>/default_gate` and `<out>/.ovasm_run_<pid>/lower_gate`. Only the attempt kept is published into `--out`:
+
+- Paths of its folder in its `*.json` reports become those of `--out`.
+- Its files move to the same relative paths.
+- A file of the same path is replaced.
+- The earlier results that an attempt deletes in place are deleted when the kept attempt has none of them. The list is `STALE_RESULTS`, applied by the same `clear_stale_results`: `molecules.fasta`, `.configurations.fasta`, `.partial.fasta`, `assembly.filtered.gfa`, `assembly.backbone.gfa` and `components.json`.
+- An earlier `replicates/<entry>` is replaced only where the kept attempt has an entry of that name.
+- Nothing else in `--out` is moved or deleted.
+
+`summary.json` records the outcome under `shallow_gate_retry`:
+
+- `kept`: whether the second attempt was kept;
+- when the second attempt failed, `second_attempt_failed` holds the error and `disk_full` is true if it ran out of disk.
+
+**Disk.** Both attempts' recruited reads stay on disk until one is chosen. A second attempt that ran out of room leaves the first in place for that reason alone. It does not show that the lower gate did no better.
+
+**When the run fails.** If the first attempt fails, the assembly products in `--out` are left as they were, and the failed attempt stays in its folder for inspection. Two things still change, as in any run:
+
+- The command line prepares the seeds before recruitment and writes them in place: `seeds/` (the built-in library's `manifest.json`) and `protein-seeds/`.
+- `result.json` records this run's status, `failed` included.
+
+**Known limitations.** These are not handled:
+
+- Two processes publishing into the same `--out` at once can interleave file by file.
+- A folder under `--out` mounted on another filesystem (for example `out/recruit`) makes the move fail with EXDEV.
+- A `--sample` label or other report string that contains the attempt folder's path is rewritten with the paths.
+- On Windows, a report path spelled with `/` where the run spells it with `\` is not rewritten.
+- Publishing is not atomic. Folders are made before anything is deleted, but a move that fails part-way leaves some files published.
+
 ## 5. Component filter (`components.rs`, `pipeline.rs::ComponentFilter`)
 
 Applied when reads came partly from depth clusters (`--recruit discover|both`) and, in gene-free mode, to the mitochondrion when protein-seed passes exceeded one.
@@ -777,6 +816,17 @@ $\hat p$, take the 2.5% and 97.5% quantiles). Every read is also recorded as a s
   where $f_i$ is the fraction of reads leaving an anchor end that take bridge $i$ (geometric mean of the two directions) and
   $\Delta_{\mathrm{copy}} = \sum_{\mathrm{repeats}} |\mathrm{passes} - \max(1, \mathrm{round}(\mathrm{depth}/\mathrm{median}))|$ over repeats the cover reaches (`COPY_PENALTY_LN` = 2, a factor $e^{-2}$ per copy; unstated justification).
 - Decisive: the best path is at least $\ln 2$ more log-likely than the runner-up (`DECISIVE_LN`).
+- Master circle (`--master-circle`, plant mitochondria; `promote_master_circle`): the best-ranked cover that is one circle through every anchor, with a read on every junction, goes
+  first; junctions with fewer than `MASTER_MIN_JUNCTION_READS` = 3 reads (or weak) stay on it as `unresolved`. The sub-circles of the best cover of two or more circles are its isoforms when each
+  junction has 3 reads and their lowest share is at least `MASTER_MIN_ISOFORM_SHARE` = 0.2. The reads can veto it: where, at a junction they decide, under `MASTER_MIN_JUNCTION_SHARE` = 0.5 of the
+  reads at either end go its way, the best cover of two or more circles goes first and the former master is demoted to an isoform (`minority_junctions`).
+  Without a multi-circle cover, two fully supported single circles visiting the same segment copies are retained as alternatives, with the originally ranked complete circle first and the result non-decisive.
+  When all joins of the full circle have crossing evidence but a local count barely favors a different join, keep the full circle and report the choice as non-decisive.
+  When neither form was found, the anchors are laid out the reads'
+  majority ways (`majority_split`: each walk from the anchor end the reads leave, checked against the phase constraints as in the search, then spelled and scored by the
+  read model like any cover; circles where they close, linear molecules listed `unresolved` where they do not; a layout that cannot be spelled or scored is
+  `split_error`, and the next cover goes first, or, with none, the master circle stays the output, not demoted). **Ranking uses the geometric mean of a bridge's shares at its two ends
+  (`exit_fractions`); the master-circle veto uses the lower end's share (`lower_end_shares`).** 4 of 10 reads at one end and 4 of 4 at the other rank as 0.632 and vote as 0.4.
 - Tails: a best path whose end leads back into its own interior is cut into a circle and a tail, only if the closing bridge is fully read-supported and the tail is at most `TAIL_MAX_FRACTION` =
   0.1 of the circle's anchor sequence (Nipponbare's 376 kb path would fall into 190 + 186 kb from ONT reads and 226 + 150 kb from short reads, so it stays whole).
 - Unbridged anchors of at least `MIN_UNBRIDGED_BP` = 1,000 are linear molecules; shorter ones and components without a cover go to `partial_paths` and the component stays unsolved. Shallow anchors
