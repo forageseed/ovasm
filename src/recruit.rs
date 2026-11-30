@@ -1343,6 +1343,74 @@ struct ScanPolicies<'a> {
     use_cached_quals: bool,
 }
 
+/// What a streaming run (no input cache) remembers of each read between passes so that its passes
+/// apply the same incremental rule as the cache's: a read no new bait k-mer touches keeps its call
+/// (`scan`'s `changed`). Per read 5 bytes: the call (2), its coverage bound (2) and the exclusive
+/// flank mask (1); the reads themselves are not kept.
+#[derive(Default)]
+pub struct StreamMeta {
+    calls: Vec<u16>,
+    bounds: Vec<u16>,
+    extras: Vec<u8>,
+}
+
+fn call_code(c: Call) -> u16 {
+    match c {
+        Call::Other => 0,
+        Call::Tandem => 1,
+        Call::Organelle(m) => 0x100 | u16::from(m),
+        Call::TandemArray(m) => 0x200 | u16::from(m),
+        Call::NumtCandidate(t) => {
+            debug_assert!(t < 256);
+            0x300 | t as u16
+        }
+    }
+}
+
+fn call_from_code(c: u16) -> Call {
+    match c >> 8 {
+        0 if c == 0 => Call::Other,
+        0 => Call::Tandem,
+        1 => Call::Organelle((c & 0xff) as u8),
+        2 => Call::TandemArray((c & 0xff) as u8),
+        _ => Call::NumtCandidate((c & 0xff) as usize),
+    }
+}
+
+impl StreamMeta {
+    pub fn len(&self) -> usize {
+        self.calls.len()
+    }
+    fn get(&self, rid: usize) -> (Call, u16, u8) {
+        (call_from_code(self.calls[rid]), self.bounds[rid], self.extras[rid])
+    }
+}
+
+/// The calls of the last pass, from the cache or from a streaming run's memory.
+#[derive(Clone, Copy)]
+enum Prev<'a> {
+    Cache(&'a [Call], &'a [u16], &'a [u8]),
+    Stream(&'a StreamMeta),
+}
+
+impl Prev<'_> {
+    fn call_bound(&self, rid: usize) -> (Call, u16) {
+        match self {
+            Prev::Cache(c, b, _) => (c[rid], b[rid]),
+            Prev::Stream(m) => {
+                let (c, b, _) = m.get(rid);
+                (c, b)
+            }
+        }
+    }
+    fn extra(&self, rid: usize) -> u8 {
+        match self {
+            Prev::Cache(_, _, e) => e.get(rid).copied().unwrap_or(0),
+            Prev::Stream(m) => m.extras.get(rid).copied().unwrap_or(0),
+        }
+    }
+}
+
 enum BatchSource {
     Full(crossbeam_channel::Receiver<Vec<crate::replay::Entry>>),
     Selected(crossbeam_channel::Receiver<crate::replay::SelectedBatch>),
@@ -1357,6 +1425,7 @@ fn scan(
     p: &ClassifyParams,
     w: &Writes,
     mut replay: Option<&mut crate::replay::Replay>,
+    mut meta: Option<&mut StreamMeta>,
     delta: Option<&BaitSet>,
     final_outputs: bool,
     restore_qualities: bool,
@@ -1368,6 +1437,9 @@ fn scan(
     let (out_dir, numt_path) = (w.out_dir, w.numt_path);
     let read_from_cache = replay.as_ref().is_some_and(|r| r.ready);
     let incremental = replay.as_ref().is_some_and(|r| !r.calls.is_empty());
+    // a pass that keeps the calls of the reads no new bait k-mer touches: from the cache, or from a
+    // streaming run's `StreamMeta` (the reads then come from the input files all the same)
+    let per_read_incremental = incremental || meta.as_ref().is_some_and(|m| m.len() > 0);
     let storing = !read_from_cache && replay.is_some();
     let use_cached_quals = policies.use_cached_quals
         && final_outputs
@@ -1478,7 +1550,7 @@ fn scan(
         None
     };
     let n_targets = bait.targets.len();
-    let other_deltas: Vec<Option<BaitSet>> = if incremental
+    let other_deltas: Vec<Option<BaitSet>> = if per_read_incremental
         && !final_outputs
         && p.numt_min_block < usize::MAX
         && n_targets > 1
@@ -1568,7 +1640,7 @@ fn scan(
         if batch.is_empty() {
             continue;
         }
-        let previous = if incremental {
+        let previous: Option<Prev> = if incremental {
             let cache = replay.as_ref().unwrap();
             if rids.is_empty() {
                 anyhow::ensure!(
@@ -1576,11 +1648,18 @@ fn scan(
                     "input has more records than the recruitment cache"
                 );
             }
-            Some((
+            Some(Prev::Cache(
                 &cache.calls[..],
                 &cache.cover_bounds[..],
                 &cache.extra_partial[..],
             ))
+        } else if per_read_incremental {
+            let m = meta.as_deref().unwrap();
+            anyhow::ensure!(
+                offset + batch.len() <= m.len(),
+                "input has more records than the first pass read"
+            );
+            Some(Prev::Stream(m))
         } else {
             None
         };
@@ -1626,12 +1705,12 @@ fn scan(
                             let bound = u16::try_from(score.cover).unwrap_or(u16::MAX);
                             (call, true, score.tandem, bound, score.judged, score.exclusive_flank_mask, score.trans_mtpt_mask)
                         };
-                        let Some((calls, bounds, extras)) = previous else {
+                        let Some(previous) = previous else {
                             return classified();
                         };
                         let rid = if rids.is_empty() { offset + i } else { rids[i] };
-                        let (call, bound) = (calls[rid], bounds[rid]);
-                        let cached_extra = extras.get(rid).copied().unwrap_or(0);
+                        let (call, bound) = previous.call_bound(rid);
+                        let cached_extra = previous.extra(rid);
                         if final_outputs {
                             // the final outputs take tandem reads as last decided
                             let call = match (call, tandem) {
@@ -1742,6 +1821,8 @@ fn scan(
                     .as_ref()
                     .and_then(|c| c.extra_partial.get(rid).copied())
                     .unwrap_or(0)
+            } else if per_read_incremental {
+                meta.as_deref().map_or(0, |m| m.extras.get(rid).copied().unwrap_or(0))
             } else {
                 0
             };
@@ -1766,6 +1847,18 @@ fn scan(
                     cache.calls.push(call);
                     cache.cover_bounds.push(bound);
                     cache.extra_partial.push(extra_byte);
+                }
+            } else if let Some(m) = meta.as_deref_mut() {
+                if per_read_incremental {
+                    m.calls[rid] = call_code(call);
+                    m.bounds[rid] = bound;
+                    if !final_outputs && changed && m.extras.len() > rid {
+                        m.extras[rid] = extra_byte;
+                    }
+                } else {
+                    m.calls.push(call_code(call));
+                    m.bounds.push(bound);
+                    m.extras.push(extra_byte);
                 }
             }
             // Cache the ordinary classifier result. Apply the source constraint
@@ -4169,7 +4262,10 @@ pub(crate) fn run_with_options_and_gate(
     };
     let prebuilt_replay_used = replay.as_ref().is_some_and(|r| r.prebuilt);
     let restore_qualities = cfg.restore_qualities || admission.is_some() || exclusions.is_some();
-    if replay.is_some() {
+    // Without a cache the passes read the input files, and remember the calls (`StreamMeta`) to
+    // apply the cache's rule for the reads a bait change does not touch
+    let mut stream_meta: Option<StreamMeta> = (replay.is_none() && cfg.iterations > 1).then(StreamMeta::default);
+    if replay.is_some() || stream_meta.is_some() {
         bait.track_changes();
     }
     let mut result: Option<ScanResult> = None;
@@ -4299,10 +4395,9 @@ pub(crate) fn run_with_options_and_gate(
             && !mate_reach
             && exclusions.is_none()
             && admission.is_none();
-        let delta = replay
-            .as_ref()
-            .filter(|r| !r.calls.is_empty())
-            .map(|_| bait.take_changes());
+        let delta = (replay.as_ref().is_some_and(|r| !r.calls.is_empty())
+            || stream_meta.as_ref().is_some_and(|m| m.len() > 0))
+            .then(|| bait.take_changes());
         let candidate_bits: Option<std::sync::Arc<Vec<u8>>> = if it > 0
             && replay.as_ref().is_some_and(|r| r.ready && !r.calls.is_empty())
             && !mate_reach
@@ -4361,6 +4456,7 @@ pub(crate) fn run_with_options_and_gate(
                 anchors: anchors.as_ref().filter(|_| growth_guard_active(gate.as_ref())),
             },
             replay.as_mut(),
+            stream_meta.as_mut(),
             delta.as_ref(),
             false,
             restore_qualities,
@@ -4450,7 +4546,7 @@ pub(crate) fn run_with_options_and_gate(
                         keep: None, mates: None, pt_targets_mask,
                         anchors: None,
                     },
-                    None, None, false, true, None, None, restored_tandem.as_ref(),
+                    None, None, None, false, true, None, None, restored_tandem.as_ref(),
                     ScanPolicies { admission: admission.as_mut(), exclusions: exclusions.as_mut(), pass: None, candidate_bits: None, use_cached_quals: false },
                 )?;
                 anyhow::ensure!(restored.reads == prior.reads && restored.bases == prior.bases
@@ -5656,6 +5752,7 @@ pub(crate) fn run_with_options_and_gate(
                 anchors: None,
             },
             replay.as_mut(),
+            None,
             None,
             true,
             restore_qualities,
@@ -9458,7 +9555,7 @@ mod tests {
             pt_targets_mask: plastid_targets_mask(&bait),
             anchors: None,
         };
-        let res = scan(&[fa], &bait, &p, &w, None, None, false, true, None, None, None, ScanPolicies::default()).unwrap();
+        let res = scan(&[fa], &bait, &p, &w, None, None, None, false, true, None, None, None, ScanPolicies::default()).unwrap();
         assert_eq!(res.recruited[mt].reads, 1);
         assert_eq!(res.recruited[pt].reads, 0);
         assert!(res.frontier[pt].reads().is_empty(), "plastid frontier must never pull mt reads carrying an MTPT");
@@ -9964,7 +10061,7 @@ mod tests {
             &bait,
             &p,
             &Writes { out_dir: &out_a, numt_path: &numt_a, used: &used, keep: Some(&keep_all), mates: None, pt_targets_mask: 0, anchors: None },
-            None, None, false, false, None, None, None,
+            None, None, None, false, false, None, None, None,
             ScanPolicies::default(),
         ).unwrap();
         let res_cache = scan(
@@ -9972,7 +10069,7 @@ mod tests {
             &bait,
             &p,
             &Writes { out_dir: &out_c, numt_path: &numt_c, used: &used, keep: Some(&keep_cache), mates: None, pt_targets_mask: 0, anchors: None },
-            None, None, false, false, None, None, None,
+            None, None, None, false, false, None, None, None,
             ScanPolicies::default(),
         ).unwrap();
 
@@ -9980,6 +10077,86 @@ mod tests {
         assert!(!res_cache.frontier[mt].kept.is_empty());
         assert!(std::fs::metadata(pass_path(&out_a, "mitochondrion")).unwrap().len() > 0);
         assert_eq!(std::fs::metadata(pass_path(&out_c, "mitochondrion")).unwrap().len(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_streaming_pass_offers_the_frontier_the_reads_a_cached_pass_does() {
+        // More NUMT-candidate reads than a frontier holds (`FRONTIER_READS`): 20,000 reads of 100
+        // seeded bases and 200 of their own, beside the reads that walk along a 6 kb genome
+        // seeded with its first 2 kb. After the bait gains 400 bases, a cached pass offers the
+        // frontier the reads those bases touch; a streaming pass remembers the calls of the
+        // first pass (`StreamMeta`) and must offer the same reads. A streaming pass without them
+        // reclassifies and offers every candidate again: the same ten thousand reads each pass.
+        let genome = pseudo_random(6_000, 77);
+        let dir = std::env::temp_dir().join(format!("ovasm-stream-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let reads = dir.join("reads.fq");
+        let mut fastq = String::new();
+        let mut add = |id: String, seq: &[u8]| {
+            fastq.push_str(&format!("@{id}\n{}\n+\n{}\n", std::str::from_utf8(seq).unwrap(), "I".repeat(seq.len())));
+        };
+        for st in (1_700..2_300).step_by(10) {
+            add(format!("e{st}"), &genome[st..st + 300]);
+        }
+        for i in 0..2 * FRONTIER_READS {
+            let junk = pseudo_random(200, 5_000 + i as u64);
+            add(format!("j{i}"), &[&genome[..100], junk.as_slice()].concat());
+        }
+        std::fs::write(&reads, fastq).unwrap();
+        let mut p = test_config(&reads, dir.join("unused"), 5, false).params;
+        p.numt_min_block = 100;
+        let used = vec![FxHashSet::default()];
+        let numt = dir.join("numt.fastq");
+        let new_bait = || {
+            let mut b = bait_from(&genome[..2000], 21);
+            b.track_changes();
+            b.prepare_lookup();
+            b
+        };
+        let pass = |bait: &BaitSet, replay: Option<&mut crate::replay::Replay>, meta: Option<&mut StreamMeta>, delta: Option<&BaitSet>| {
+            scan(
+                std::slice::from_ref(&reads),
+                bait,
+                &p,
+                &Writes { out_dir: &dir, numt_path: &numt, used: &used, keep: None, mates: None, pt_targets_mask: 0, anchors: None },
+                replay, meta, delta, false, false, None, None, None,
+                ScanPolicies::default(),
+            )
+            .unwrap()
+        };
+        let grow = |bait: &mut BaitSet| {
+            bait.add_sequence(0, &genome[2_000..2_400]);
+            let delta = bait.take_changes();
+            bait.prepare_lookup();
+            delta
+        };
+        let first = pass(&new_bait(), None, None, None);
+        assert!(first.numt.reads > FRONTIER_READS as u64);
+
+        let mut cache = crate::replay::Replay::new(&dir.join("cache")).unwrap();
+        let mut b = new_bait();
+        pass(&b, Some(&mut cache), None, None);
+        let delta = grow(&mut b);
+        let cached = pass(&b, Some(&mut cache), None, Some(&delta)).frontier[0].reads().iter().map(|r| r.to_vec()).collect::<Vec<_>>();
+
+        let mut meta = StreamMeta::default();
+        let mut b = new_bait();
+        pass(&b, None, Some(&mut meta), None);
+        assert_eq!(meta.len() as u64, first.reads);
+        let delta = grow(&mut b);
+        let streamed = pass(&b, None, Some(&mut meta), Some(&delta)).frontier[0].reads().iter().map(|r| r.to_vec()).collect::<Vec<_>>();
+
+        let mut b = new_bait();
+        grow(&mut b);
+        let reclassified = pass(&b, None, None, None).frontier[0].reads().iter().map(|r| r.to_vec()).collect::<Vec<_>>();
+
+        assert!(!cached.is_empty() && cached.len() < FRONTIER_READS, "only the reads the new bases touch: {}", cached.len());
+        assert_eq!(streamed, cached);
+        assert_eq!(reclassified.len(), FRONTIER_READS, "every candidate again: the frontier is full");
+        assert_ne!(reclassified, cached);
+        crate::replay::Replay::remove_dir(&dir.join("cache")).ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 }
@@ -10035,4 +10212,5 @@ mod adapter_tests {
         assert_eq!(got, vec![(&b"a"[..], insert.len(), insert.len()), (&b"c"[..], insert.len(), insert.len())]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
 }
