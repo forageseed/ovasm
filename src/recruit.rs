@@ -2744,6 +2744,22 @@ fn leftover_bootstrap_deep(g: &DepthGate, own: f64) -> f64 {
 /// under which three of them are not there at 95% of the edges (P(N >= 3) = 0.95 at 6.3).
 const EDGE_READS_FOR_THREE: f64 = 6.3;
 
+/// Reads expected past a bait edge under which two of them are not there at one edge in five
+/// (P(N >= 2) = 0.8 at 2.99): the bait of a shallow target stops at such edges.
+const EDGE_READS_FOR_TWO: f64 = 3.0;
+
+/// Whether a target of core depth `core` has under `EDGE_READS_FOR_TWO` reads past an edge when a
+/// read joins at `min_cover`.
+fn too_few_reads_past_edge(core: f64, min_cover: f64) -> bool {
+    core * (1.0 - min_cover) < EDGE_READS_FOR_TWO
+}
+
+/// The share of a read the bait must hold for it to join a shallow target in a library read to
+/// the nucleus's floor (`EDGE_READS_FOR_TWO`): half of a read lies past the edge, 2.5 times as
+/// many reads as at the usual 0.8. Carex laevigata at nuclear 1x (mitochondrion 12x, 2.77 Mb):
+/// 1,325 of 3,004 mitochondrial reads joined and a third of the genome had none.
+const SHALLOW_MIN_COVER: f64 = 0.5;
+
 /// Reads a new k-mer needs to join a target's bait in extension: `extend_min_count`, but 2 under
 /// the HiFi automatic policy (`auto_shallow_edge_support`) for a target whose measured core depth
 /// gives fewer than `EDGE_READS_FOR_THREE` reads past an edge (under ~32x at min_cover 0.8). Two
@@ -4050,6 +4066,8 @@ pub(crate) fn run_with_options_and_gate(
     let mut shallow_leftover_depth: Vec<Option<f64>> = vec![None; n_targets];
     // `edge_min_count` under `extend_min_count` for the target: logged once
     let mut edge_lowered = vec![false; n_targets];
+    // the read cover lowered for a shallow target of a low-depth library (`SHALLOW_MIN_COVER`)
+    let mut cover_relaxed = false;
     // the k-mer gate's table and each target's k-mer depth, from after the first pass
     let mut kmer_table: Option<crate::frontier::KmerCounts> = None;
     let mut kmer_target_depth: Vec<Option<f64>> = vec![None; n_targets];
@@ -4368,6 +4386,35 @@ pub(crate) fn run_with_options_and_gate(
                 eprintln!(
                     "[ovasm] {}: edge support {edge} (of {}) from pass {}: core depth {:.0}x gives fewer than {EDGE_READS_FOR_THREE} reads past an edge",
                     bait.targets[t].name, cfg.extend_min_count, it + 1, core_depth[t].unwrap_or(0.0)
+                );
+            }
+        }
+        // A target whose reads past an edge are too few for two of them to be there at four edges
+        // in five (`EDGE_READS_FOR_TWO`), in a library read to the nucleus's floor: the bait
+        // stops at its islands, since a read joins only when the bait holds `min_cover` of it.
+        // From the next pass a read joins at `SHALLOW_MIN_COVER`, all reads judged again.
+        if !cover_relaxed
+            && !last
+            && cfg.auto_shallow_edge_support
+            && cfg.params.min_cover > SHALLOW_MIN_COVER
+            && gate.as_ref().is_some_and(|g| g.report.nuclear_source.starts_with("low-depth"))
+        {
+            let shallow: Vec<usize> = (0..n_targets)
+                .filter(|&t| !saturated[t] && core_depth[t].is_some_and(|c| too_few_reads_past_edge(c, cfg.params.min_cover)))
+                .collect();
+            if !shallow.is_empty() {
+                cover_relaxed = true;
+                let before = cfg.params.min_cover;
+                cfg.params.min_cover = SHALLOW_MIN_COVER;
+                if let Some(r) = replay.as_mut() {
+                    r.calls.clear();
+                    r.cover_bounds.clear();
+                    r.extra_partial.clear();
+                }
+                let names: Vec<String> = shallow.iter().map(|&t| format!("{} {:.0}x", bait.targets[t].name, core_depth[t].unwrap_or(0.0))).collect();
+                eprintln!(
+                    "[ovasm] recruit: {} too shallow for two reads past an edge at min cover {before}: a read joins at {SHALLOW_MIN_COVER} from pass {}",
+                    names.join(", "), it + 2
                 );
             }
         }
@@ -5691,6 +5738,23 @@ pub fn peak_rss_mb() -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_target_with_few_reads_past_its_edges_is_judged_at_a_lower_cover() {
+        // ld1 depth ladder, measured mitochondrial depths at nuclear 1x: Potentilla anserina 8x,
+        // Carex laevigata 12x (both under two reads past an edge at 0.8), Acer campestre 21x,
+        // Gnaphalium uliginosum 21x, Medicago arabica 38x (above it)
+        for core in [8.0, 9.0, 12.0, 14.9] {
+            assert!(too_few_reads_past_edge(core, 0.8), "{core}");
+        }
+        for core in [15.5, 21.0, 38.0, 250.0] {
+            assert!(!too_few_reads_past_edge(core, 0.8), "{core}");
+        }
+        // a lowered cover leaves it: 12x at 0.5 has six reads past an edge, enough for the
+        // support `edge_min_count` asks of a target at that depth
+        assert!(!too_few_reads_past_edge(12.0, SHALLOW_MIN_COVER));
+        assert!(SHALLOW_MIN_COVER < 0.8);
+    }
+
     #[test]
     fn targets_at_one_depth_are_measured_on_their_own_kmers() {
         // rice SAMEA115396709 at 15x of mitochondrion: both at the plastid's 52x; the
