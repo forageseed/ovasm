@@ -100,15 +100,23 @@ pub(crate) fn write(dir: &Path, run: &Value) -> io::Result<()> {
 
     writeln!(out, "\nRun")?;
     writeln!(out, "Version\t{}", text(&run["version"]))?;
+    writeln!(out, "Build commit\t{}", text(&run["build_commit"]))?;
+    writeln!(out, "Modified source at build\t{}", text(&run["build_dirty"]))?;
     writeln!(out, "Status\t{}", text(&run["status"]))?;
-    writeln!(out, "Elapsed seconds\t{}", text(&run["seconds"]))?;
-    writeln!(out, "Peak memory (MB)\t{}", text(&run["peak_memory_mb"]))?;
+    writeln!(out, "Started (UTC)\t{}", text(&run["start_time_utc"]))?;
+    writeln!(out, "Finished (UTC)\t{}", text(&run["end_time_utc"]))?;
+    let elapsed = run["elapsed"].as_str().map(str::to_string).or_else(|| {
+        run["seconds"].as_f64().map(crate::run_log::elapsed)
+    });
+    writeln!(out, "Elapsed\t{}", elapsed.as_deref().unwrap_or("unavailable"))?;
+    writeln!(out, "CPU time\t{}", crate::run_log::duration(run["cpu_seconds"].as_f64()))?;
+    writeln!(out, "Peak RSS\t{}", crate::run_log::memory(run["peak_rss_mib"].as_f64()))?;
     if let Some(error) = run["error"].as_str() {
         writeln!(out, "Error\t{error}")?;
     }
     if let Some(argv) = run["command"].as_array() {
-        let command = argv.iter().map(|arg| arg.to_string()).collect::<Vec<_>>().join(" ");
-        writeln!(out, "Command (arguments in quotes)\n{command}")?;
+        let argv = argv.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+        writeln!(out, "Command\n{}", crate::run_log::command(&argv))?;
     }
     if let Some(organelles) = run["organelles"].as_array() {
         for organelle in organelles {
@@ -159,10 +167,13 @@ pub(crate) fn write(dir: &Path, run: &Value) -> io::Result<()> {
             tigs(if final_graph.is_file() { &final_graph } else { &fallback_graph }, &mut out)?;
             if let Some(stages) = summary["stage_profiles"].as_array().filter(|s| !s.is_empty()) {
                 writeln!(out, "\nStage timings")?;
-                writeln!(out, "Stage\tElapsed seconds")?;
+                writeln!(out, "Stage\tElapsed\tCPU time\tSampled RSS peak")?;
                 for stage in stages {
                     if let (Some(name), Some(seconds)) = (stage["stage"].as_str(), stage["elapsed_seconds"].as_f64()) {
-                        writeln!(out, "{name}\t{seconds:.2}")?;
+                        writeln!(out, "{name}\t{}\t{}\t{}",
+                            crate::run_log::elapsed(seconds),
+                            crate::run_log::duration(stage["cpu_seconds"].as_f64()),
+                            crate::run_log::memory(stage["stage_peak_rss_mb"].as_f64()))?;
                     }
                 }
             }
@@ -171,6 +182,9 @@ pub(crate) fn write(dir: &Path, run: &Value) -> io::Result<()> {
     writeln!(out, "\nFiles and log")?;
     writeln!(out, "result.json gives the run outcome. summary.json and assessment.json give metrics where available.")?;
     writeln!(out, "evidence.json and linearization.json give junction support and candidate path details.")?;
+    if let Some(log) = run["log"].as_str() {
+        writeln!(out, "Timestamped progress log\t{log} (UTC)")?;
+    }
     for name in ["run.log", "run.err"] {
         if dir.join(name).is_file() {
             writeln!(out, "Captured log\t{name}")?;

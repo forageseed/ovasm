@@ -248,9 +248,18 @@ impl Argv {
     /// Run the subcommand in this process. Its thread pool is the one `ovasm run` set up.
     pub(crate) fn run(self) -> Result<()> {
         let name = self.0[1..3].iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
+        let argv = self.0.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        crate::run_log::detail(format_args!("[ovasm::subcommand] CMD: {}", crate::run_log::command(&argv)));
+        let started = Instant::now();
         let cli = crate::Cli::try_parse_from(&self.0)
             .map_err(|e| anyhow!("internal: bad arguments for `ovasm {name}`: {e}"))?;
-        crate::dispatch(cli.command).with_context(|| format!("`ovasm {name}` failed"))
+        let result = crate::dispatch(cli.command).with_context(|| format!("`ovasm {name}` failed"));
+        crate::run_log::detail(format_args!(
+            "[ovasm::subcommand] {name} | {} | wall: {}",
+            if result.is_ok() { "done" } else { "failed" },
+            crate::run_log::elapsed(started.elapsed().as_secs_f64())
+        ));
+        result
     }
 }
 
@@ -940,16 +949,6 @@ impl Attempts for GraphAttempts<'_> {
         let linearization = read_json(&d.join("linearization.json"))?;
         let molecules = molecules_of(&linearization);
         let k_val = assembly["k"].as_u64().context("assembly.json has no k")? as usize;
-        let rec = attempt_guard.finish();
-        self.profiles.borrow_mut().push(AttemptProfile {
-            k: k_val,
-            elapsed_seconds: rec.elapsed_seconds,
-            assemble_seconds,
-            filter_seconds,
-            evidence_seconds,
-            linearize_seconds,
-            stage_peak_rss_mb: rec.stage_peak_rss_mb,
-        });
         let o = Outcome {
             k: k_val,
             molecules: molecules.len(),
@@ -967,6 +966,25 @@ impl Attempts for GraphAttempts<'_> {
             unitigs,
             open_ends,
         };
+        let rec = attempt_guard.finish_with(json!({
+            "k": k_val,
+            "unitigs": unitigs,
+            "graph_bp": total_length,
+            "molecule_bp": o.molecule_bases,
+            "circular_bp": o.circular_bases,
+            "open_ends": open_ends,
+            "explained_fraction": o.explained(),
+            "accepted": o.accepted(),
+        }));
+        self.profiles.borrow_mut().push(AttemptProfile {
+            k: k_val,
+            elapsed_seconds: rec.elapsed_seconds,
+            assemble_seconds,
+            filter_seconds,
+            evidence_seconds,
+            linearize_seconds,
+            stage_peak_rss_mb: rec.stage_peak_rss_mb,
+        });
         if !o.accepted() {
             log(&format!(
                 "k={} gave {} molecule(s) of {} bp in a graph of {} bp: under {:.0}% explained",
@@ -4708,7 +4726,12 @@ fn assemble_organelle(
         ReadType::Hifi => k_ladder(&mut attempts, true, start)?,
         ReadType::Sr => sr_ladder_with_evidence_floor(&mut attempts, sr_min_graph_bases, organelle == "plastid")?,
     };
-    stage_profiles.push(k_ladder_guard.finish());
+    stage_profiles.push(k_ladder_guard.finish_with(json!({
+        "tried": ladder.tried.iter().map(|o| o.k).collect::<Vec<_>>(),
+        "chosen_k": ladder.result().k,
+        "accepted": ladder.accepted,
+        "min_explained_fraction": MIN_EXPLAINED,
+    })));
     crate::metrics::trim_allocator();
     let primary_k_profiles = attempt_profiles.borrow().clone();
     // reads the open ends of the mitochondrion's graph left among the NUMT candidates
@@ -5528,6 +5551,13 @@ fn assemble_organelle(
             ("assembled", String::new())
         }
     };
+    crate::run_log::detail(format_args!(
+        "[ovasm::selection] {organelle} | status: {status} | reason: {} | k: {} | graph: {} | +         supported links: {}/{} | decisive: {} | molecule lengths: {} bp | unresolved paths: {}",
+        if status_reason.is_empty() { status } else { &status_reason },
+        ladder.result().k,
+        linear["graph"].as_str().unwrap_or_else(|| graph.to_str().unwrap_or("unavailable")),
+        report["supported_links"], report["links"], report["decisive"], report["lengths"], report["partial_paths"]
+    ));
     if graph_end_retry_accepted { finalize_graph_end_addback(dir, status)?; }
     if let ("assembled", Some(pt)) = (status, finished_plastid) {
         let g = parse_gfa(&graph)?;
@@ -5799,6 +5829,11 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
     let t0 = Instant::now();
     let pipeline_guard = StageGuard::start("pipeline");
     validate(cfg)?;
+    crate::run_log::detail(format_args!(
+        "[ovasm::run] {:?} | {:?} | {:?} | {:?} mode | lineage: {} | threads: {} | +         input files: {} | sample: {}",
+        cfg.read_type, cfg.read_set, cfg.organelle, cfg.mode, cfg.seed_lineage.name(),
+        rayon::current_num_threads(), cfg.reads.len(), cfg.sample.as_deref().unwrap_or("unlabeled")
+    ));
     fs::create_dir_all(&cfg.out)?;
     let retained_replay_dir = if cfg.read_type == ReadType::Hifi
         && cfg.gated_recruit
@@ -5824,7 +5859,11 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
     };
     if let [organelle] = organelles {
         if shallow_retry_applies(cfg) {
-            return shallow_gate_retry(cfg, organelle, sr_min_graph_bases, experimental_deep_bubble_fraction);
+            let report = shallow_gate_retry(cfg, organelle, sr_min_graph_bases, experimental_deep_bubble_fraction);
+            if report.is_ok() {
+                pipeline_guard.finish();
+            }
+            return report;
         }
     }
     let preserve_pools = post_plastid_addback(cfg);
@@ -5872,7 +5911,11 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
         let r = recruited
             .remove(organelle)
             .expect("one entry per organelle")?;
-        return assemble_organelle(cfg, organelle, &r, &cfg.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, &[], shared_gate.as_deref(), None, retained_replay_dir.as_deref());
+        let report = assemble_organelle(cfg, organelle, &r, &cfg.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, &[], shared_gate.as_deref(), None, retained_replay_dir.as_deref());
+        if report.is_ok() {
+            pipeline_guard.finish();
+        }
+        return report;
     }
     let mut results = Map::new();
     let mut failed = Vec::new();

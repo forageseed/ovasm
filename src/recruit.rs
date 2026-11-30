@@ -5547,8 +5547,8 @@ pub(crate) fn run_with_options_and_gate(
                 added[t], stopped[t].unwrap_or("active"))
         }).collect::<Vec<_>>().join("; ");
         stages.push(ext_guard.finish());
-        eprintln!("[ovasm] recruit pass {}/{} ({:.1}s): {}",
-            it + 1, cfg.iterations.max(1), t0.elapsed().as_secs_f64(), progress);
+        eprintln!("[ovasm] recruit pass {}/{} ({}): {}",
+            it + 1, cfg.iterations.max(1), crate::run_log::elapsed(t0.elapsed().as_secs_f64()), progress);
         iterations.push(IterationStats {
             iteration: it + 1,
             seconds: t0.elapsed().as_secs_f64(),
@@ -5974,12 +5974,9 @@ pub(crate) fn run_with_options_and_gate(
     Ok((report, RecruitmentEvidence { gate, plastid_bait }))
 }
 
-/// Peak resident memory from /proc (Linux); `None` elsewhere.
+/// Peak resident memory in MiB.
 pub fn peak_rss_mb() -> Option<f64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
-    let kb: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kb / 1024.0)
+    crate::metrics::vm_hwm_mb()
 }
 
 #[cfg(test)]

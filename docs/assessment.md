@@ -1,10 +1,17 @@
 # Assembly assessment (`assessment.json`)
 
 Each `ovasm run` also writes `assembly-report.txt`. It explains the
-workflow, shows the command and run status, lists representative and candidate
-sequences, and tabulates the length and k-mer depth of each exported graph
-tig. To keep the terminal's progress messages with the results, capture
-standard error with `2> run.log`.
+workflow, shows the command, start time, finish time and run status, lists
+representative and candidate sequences, and tabulates the length and k-mer
+depth of each exported graph tig. `ovasm.log` starts with the full command,
+working directory, package version, and Git source revision when available.
+Each line has a UTC timestamp. Stage records include elapsed time, CPU time,
+sampled peak resident memory, and available counters. The log also records
+recruitment passes, the k attempts, the selected graph, and the run outcome.
+The final resource summary uses process CPU time and the OS process high-water
+mark for resident memory. Durations use seconds, minutes above five minutes,
+and hours, minutes, and seconds above one hour. Reusing an output directory
+appends the new run to its log.
 
 ## Repeat pairing evidence from original reads
 

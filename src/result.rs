@@ -163,6 +163,25 @@ fn build_profile(out: &Path, report: &Result<Value>, total_seconds: f64, total_c
     Value::Object(profile)
 }
 
+fn log_outcome(organelles: &[Value], error: Option<&str>) {
+    if let Some(error) = error {
+        crate::run_log::detail(format_args!("[ovasm::result] error: {error}"));
+    }
+    for organelle in organelles {
+        let name = organelle["organelle"].as_str().unwrap_or("organelle");
+        let status = organelle["status"].as_str().unwrap_or("failed");
+        let output = &organelle["files"];
+        crate::run_log::detail(format_args!(
+            "[ovasm::result] {name} | status: {status} | k: {} | molecules: {} | total: {} bp | files: {output}",
+            organelle["k"], organelle["molecules"].as_array().map_or(0, Vec::len),
+            organelle["total_length"]
+        ));
+        for warning in organelle["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            crate::run_log::detail(format_args!("[ovasm::result] {name} | warning: {warning}"));
+        }
+    }
+}
+
 /// Write `<out>/result.json` from the pipeline's outcome; returns what was written.
 pub fn write(out: &Path, report: &Result<Value>, seconds: f64) -> Result<Value> {
     fs::create_dir_all(out)?;
@@ -199,18 +218,37 @@ pub fn write(out: &Path, report: &Result<Value>, seconds: f64) -> Result<Value> 
             .max_by_key(|s| rank(s))
             .unwrap_or("failed")
     };
-    let profile = build_profile(out, report, seconds, crate::metrics::cpu_seconds(), peak);
-    let result = json!({
+    log_outcome(&organelles, error.as_deref());
+    let timing = crate::run_log::finish(status);
+    let wall_seconds = timing.as_ref().map_or(seconds, |t| t.seconds);
+    let cpu_seconds = timing.as_ref().map_or_else(crate::metrics::cpu_seconds, |t| t.cpu_seconds);
+    let peak_rss_mib = timing.as_ref().and_then(|t| t.peak_rss_mib);
+    let peak = peak_rss_mib.unwrap_or(peak);
+    let profile = build_profile(out, report, wall_seconds, cpu_seconds, peak);
+    let mut result = json!({
         "schema": "ovasm.result.v1",
         "version": env!("CARGO_PKG_VERSION"),
-        "command": std::env::args().collect::<Vec<_>>(),
+        "build_commit": crate::run_log::BUILD_COMMIT,
+        "build_dirty": crate::run_log::BUILD_DIRTY.map(|dirty| dirty == "true"),
+        "command": crate::run_log::arguments(),
         "status": status,
         "error": error,
         "organelles": organelles,
-        "seconds": (seconds * 10.0).round() / 10.0,
+        "seconds": (wall_seconds * 10.0).round() / 10.0,
+        "wall_seconds": wall_seconds,
+        "cpu_seconds": cpu_seconds,
+        "peak_rss_mib": peak_rss_mib,
         "peak_memory_mb": peak.round(),
         "profile": profile,
     });
+    if let Some(timing) = timing {
+        result["start_time_utc"] = timing.start_time_utc.into();
+        result["end_time_utc"] = timing.end_time_utc.into();
+        result["elapsed"] = timing.elapsed.into();
+        if timing.log_written {
+            result["log"] = crate::run_log::NAME.into();
+        }
+    }
     fs::write(out.join("result.json"), serde_json::to_string_pretty(&result)? + "\n")?;
     if let Err(error) = crate::assembly_report::write(out, &result) {
         eprintln!("[ovasm] cannot write {}: {error}", out.join(crate::assembly_report::NAME).display());

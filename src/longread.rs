@@ -348,21 +348,27 @@ fn log(message: &str) {
 }
 
 pub fn run_ont(mut args: OntArgs) -> Result<()> {
-    let started = Instant::now();
-    args.options.chemistry = crate::r10_correct::OntChemistry::resolve(args.chemistry, args.r10);
-    let report = run(&args.reads, None, &args.options);
-    finish(report, &args.options, started)
+    let out = args.options.out.clone();
+    crate::run_log::record(&out, || {
+        let started = Instant::now();
+        args.options.chemistry = crate::r10_correct::OntChemistry::resolve(args.chemistry, args.r10);
+        let report = run(&args.reads, None, &args.options);
+        finish(report, &args.options, started)
+    })
 }
 
 pub fn run_hybrid(mut args: HybridArgs) -> Result<()> {
-    let started = Instant::now();
-    args.options.chemistry = crate::r10_correct::OntChemistry::Legacy;
-    let short = Short {
-        reads: &args.short,
-        max_bases: args.short_max_bases,
-    };
-    let report = run(&args.long, Some(short), &args.options);
-    finish(report, &args.options, started)
+    let out = args.options.out.clone();
+    crate::run_log::record(&out, || {
+        let started = Instant::now();
+        args.options.chemistry = crate::r10_correct::OntChemistry::Legacy;
+        let short = Short {
+            reads: &args.short,
+            max_bases: args.short_max_bases,
+        };
+        let report = run(&args.long, Some(short), &args.options);
+        finish(report, &args.options, started)
+    })
 }
 
 fn finish(report: Result<Value>, o: &LongOptions, started: Instant) -> Result<()> {
@@ -1784,6 +1790,7 @@ fn correct(
     fasta: &Path,
     salt: u64,
 ) -> Result<Value> {
+    let stage = crate::metrics::StageGuard::start("long_read_correction");
     let json = fasta.with_extension("json");
     let (reads, depth_cap) =
         cap_depth(reads, &fasta.with_extension("capped.fasta"), salt, !ks.is_empty())?;
@@ -1838,6 +1845,13 @@ fn correct(
     if !report["r10"].is_null() {
         out["r10"] = report["r10"].clone();
     }
+    stage.finish_with(json!({
+        "output": out["reads"],
+        "chemistry": out["chemistry"],
+        "reads_out": count,
+        "bases_out": out["bases_out"],
+        "rounds": out["rounds"],
+    }));
     Ok(out)
 }
 
@@ -1890,6 +1904,11 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
             .build_global()?;
     }
     let pipeline_name = if short.is_some() { "hybrid" } else { "ont" };
+    crate::run_log::detail(format_args!(
+        "[ovasm::run] {pipeline_name} | {:?} | {:?} | {:?} mode | lineage: {} | +         threads: {} | long-read input files: {} | short-read input files: {}",
+        o.read_set, o.organelle, o.mode, o.lineage.name(), rayon::current_num_threads(),
+        long.len(), short.as_ref().map_or(0, |s| s.reads.len())
+    ));
     // `run ont` only: `run hybrid` corrects with the short reads
     let high_error = if short.is_none() { high_error(long)? } else { None };
     let recruit_rounds = o.recruit_rounds(high_error.is_some());

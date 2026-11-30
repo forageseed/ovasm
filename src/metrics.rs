@@ -1,4 +1,4 @@
-//! Per-stage wall time, CPU time, and stage-local `VmRSS` sampling.
+//! Per-stage wall time, process CPU time, and resident memory sampling.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -22,31 +22,39 @@ pub struct StageRecord {
     pub detail: Option<Value>,
 }
 
-/// Current process resident set size (`VmRSS`) in KiB on Linux.
+/// Current process resident memory in KiB (Linux RSS or Windows working set).
 pub fn vm_rss_kb() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         parse_proc_status_kb("VmRSS:")
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        windows::memory().map(|m| m.working_set / 1024)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         None
     }
 }
 
-/// Current process resident set size (`VmRSS`) in MiB on Linux.
+/// Current process resident memory in MiB.
 #[allow(dead_code)]
 pub fn vm_rss_mb() -> Option<f64> {
     vm_rss_kb().map(|kb| kb as f64 / 1024.0)
 }
 
-/// Process high-water mark RSS (`VmHWM`) in MiB on Linux.
+/// Process peak resident memory in MiB.
 pub fn vm_hwm_mb() -> Option<f64> {
     #[cfg(target_os = "linux")]
     {
         parse_proc_status_kb("VmHWM:").map(|kb| kb as f64 / 1024.0)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        windows::memory().map(|m| m.peak_working_set as f64 / (1024.0 * 1024.0))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         None
     }
@@ -95,7 +103,11 @@ pub fn cpu_seconds() -> Option<f64> {
         let sys = usage.ru_stime.tv_sec as f64 + usage.ru_stime.tv_usec as f64 * 1e-6;
         Some(user + sys)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        windows::cpu_seconds()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         None
     }
@@ -108,7 +120,75 @@ fn parse_proc_status_kb(key: &str) -> Option<u64> {
     line.split_whitespace().nth(1)?.parse::<u64>().ok()
 }
 
-/// RAII stage timer + 200 ms `VmRSS` peak tracker (wakes immediately on drop/finish).
+#[cfg(windows)]
+mod windows {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    impl FileTime {
+        fn seconds(&self) -> f64 {
+            ((u64::from(self.high) << 32) | u64::from(self.low)) as f64 * 1e-7
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        size: u32,
+        page_faults: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        pool_and_pagefile: [usize; 6],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCounters,
+            size: u32,
+        ) -> i32;
+    }
+
+    pub(super) struct Memory {
+        pub working_set: u64,
+        pub peak_working_set: u64,
+    }
+
+    pub(super) fn memory() -> Option<Memory> {
+        let size = size_of::<ProcessMemoryCounters>() as u32;
+        let mut counters = ProcessMemoryCounters { size, ..Default::default() };
+        // The pseudo-handle needs no close. The output matches PROCESS_MEMORY_COUNTERS.
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+        (ok != 0).then(|| Memory {
+            working_set: counters.working_set as u64,
+            peak_working_set: counters.peak_working_set as u64,
+        })
+    }
+
+    pub(super) fn cpu_seconds() -> Option<f64> {
+        let [mut creation, mut exit, mut kernel, mut user] = [(); 4].map(|()| FileTime::default());
+        let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user) };
+        (ok != 0).then(|| kernel.seconds() + user.seconds())
+    }
+}
+
+/// RAII stage timer and 200 ms resident-memory peak tracker.
 pub struct StageGuard {
     stage: String,
     start: Instant,
@@ -121,10 +201,11 @@ pub struct StageGuard {
 impl StageGuard {
     pub fn start(stage: impl Into<String>) -> Self {
         let stage = stage.into();
+        crate::run_log::detail(format_args!("[ovasm::stage] {stage} | start"));
         let initial_kb = vm_rss_kb().unwrap_or(0);
         let peak_kb = Arc::new(AtomicU64::new(initial_kb));
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
-        let sampler = if cfg!(target_os = "linux") {
+        let sampler = if initial_kb > 0 {
             let peak = Arc::clone(&peak_kb);
             let stop_flag = Arc::clone(&stop);
             Some(thread::spawn(move || {
@@ -183,26 +264,36 @@ impl StageGuard {
             (Some(a), Some(b)) => Some((b - a).max(0.0)),
             _ => None,
         };
-        let stage_peak_rss_mb = if cfg!(target_os = "linux") {
-            let kb = self.peak_kb.load(Ordering::Relaxed);
-            (kb > 0).then(|| kb as f64 / 1024.0)
-        } else {
-            None
-        };
-        StageRecord {
+        let kb = self.peak_kb.load(Ordering::Relaxed);
+        let record = StageRecord {
             stage: std::mem::take(&mut self.stage),
             elapsed_seconds,
             cpu_seconds,
-            stage_peak_rss_mb,
+            stage_peak_rss_mb: (kb > 0).then(|| kb as f64 / 1024.0),
             peak_rss_mb: vm_hwm_mb(),
             detail,
+        };
+        crate::run_log::detail(format_args!(
+            "[ovasm::stage] {} | done | wall: {} | CPU: {} | sampled RSS peak: {}",
+            record.stage, crate::run_log::elapsed(record.elapsed_seconds),
+            crate::run_log::duration(record.cpu_seconds), crate::run_log::memory(record.stage_peak_rss_mb)
+        ));
+        if let Some(detail) = &record.detail {
+            crate::run_log::detail(format_args!("[ovasm::stage] {} | counters: {detail}", record.stage));
         }
+        record
     }
 }
 
 impl Drop for StageGuard {
     fn drop(&mut self) {
         self.shutdown();
+        if !self.stage.is_empty() {
+            crate::run_log::detail(format_args!(
+                "[ovasm::stage] {} | interrupted | wall: {}",
+                self.stage, crate::run_log::elapsed(self.start.elapsed().as_secs_f64())
+            ));
+        }
     }
 }
 
@@ -222,7 +313,7 @@ mod tests {
             wall.elapsed() < Duration::from_millis(150),
             "StageGuard shutdown blocked instead of waking on Condvar"
         );
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", windows)) {
             assert!(rec.cpu_seconds.is_some());
             assert!(rec.stage_peak_rss_mb.unwrap_or(0.0) > 0.0);
         } else {

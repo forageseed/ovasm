@@ -1,6 +1,11 @@
 //! ovasm: OrganelleVerse organelle assembler. `ovasm <module> <command>`: run (short, hifi, ont,
 //! hybrid), find, assemble, check, solve, pan.
 
+macro_rules! eprintln {
+    () => { $crate::run_log::emit(format_args!("")) };
+    ($($arg:tt)*) => { $crate::run_log::emit(format_args!($($arg)*)) };
+}
+
 mod assemble;
 mod assembly_report;
 mod assess;
@@ -50,6 +55,7 @@ mod reconstruct;
 mod recruit;
 mod repeat_check;
 mod result;
+mod run_log;
 mod replay;
 mod replicate;
 mod repeat_depth;
@@ -1108,7 +1114,12 @@ fn seed_organelle(name: &str) -> &str {
     }
 }
 
-fn run(mut args: RunArgs) -> Result<()> {
+fn run(args: RunArgs) -> Result<()> {
+    let out = args.out.clone();
+    run_log::record(&out, || run_inner(args))
+}
+
+fn run_inner(mut args: RunArgs) -> Result<()> {
     let run_started = std::time::Instant::now();
     if let Some(n) = args.threads {
         rayon::ThreadPoolBuilder::new()
@@ -1604,8 +1615,8 @@ fn correct(args: CorrectArgs) -> Result<()> {
         &args.out_json,
     )?;
     eprintln!(
-        "[ovasm] corrected reads ({}) -> {}; {:.1}s",
-        r.chemistry, r.output, r.elapsed_seconds
+        "[ovasm] corrected reads ({}) -> {}; {}",
+        r.chemistry, r.output, run_log::elapsed(r.elapsed_seconds)
     );
     Ok(())
 }
@@ -1735,8 +1746,8 @@ fn assemble_with_mtpt(args: AssembleArgs, mtpt: Option<&graph_end_addback::MtptR
     let r = match report {
         assemble::EngineReport::HomopolymerRuns(r) => {
             eprintln!(
-                "[ovasm] homopolymer-run coordinates: {} unitigs, {} bp, {} links; {:.1}s (experimental)",
-                r.unitigs, r.total_length, r.links, r.elapsed_seconds
+                "[ovasm] homopolymer-run coordinates: {} unitigs, {} bp, {} links; {} (experimental)",
+                r.unitigs, r.total_length, r.links, run_log::elapsed(r.elapsed_seconds)
             );
             return Ok(());
         }
@@ -1751,9 +1762,9 @@ fn assemble_with_mtpt(args: AssembleArgs, mtpt: Option<&graph_end_addback::MtptR
         eprintln!("[ovasm] automatic k {} ({})", r.k, tried.join(", "));
     }
     eprintln!(
-        "[ovasm] {} reads; {} sampled k-mers, {} distinct; depth ~{:.0}, min count {}; {} nodes, {} edges -> {} unitigs ({} bp, N50 {}), {} links; {:.1}s",
+        "[ovasm] {} reads; {} sampled k-mers, {} distinct; depth ~{:.0}, min count {}; {} nodes, {} edges -> {} unitigs ({} bp, N50 {}), {} links; {}",
         r.reads, r.sampled_kmers, r.distinct_nodes, r.node_depth, r.min_count, r.nodes_kept,
-        r.edges_kept, r.unitigs, r.total_length, r.n50, r.links, r.elapsed_seconds
+        r.edges_kept, r.unitigs, r.total_length, r.n50, r.links, run_log::elapsed(r.elapsed_seconds)
     );
     Ok(())
 }
