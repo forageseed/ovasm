@@ -5844,7 +5844,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
     crate::run_log::detail(format_args!(
         "[ovasm:run] {:?} | {:?} | {:?} | {:?} mode | lineage: {} | threads: {} | input files: {} | sample: {}",
         cfg.read_type, cfg.read_set, cfg.organelle, cfg.mode, cfg.seed_lineage.name(),
-        rayon::current_num_threads(), cfg.reads.len(), cfg.sample.as_deref().unwrap_or("unlabeled")
+        rayon::current_num_threads(), cfg.reads.len(), cfg.sample
     ));
     fs::create_dir_all(&cfg.out)?;
     let retained_replay_dir = if cfg.read_type == ReadType::Hifi
