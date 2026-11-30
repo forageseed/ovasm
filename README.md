@@ -10,7 +10,7 @@ OVASM recruits organelle reads directly from unsorted whole-genome libraries, st
 
 It ships as **one self-contained Rust executable** with zero external runtime dependencies—no Conda environment, Docker container, Python wrapper, external assembler or `htslib` required. A typical whole-genome HiFi dataset finishes in ~20 minutes on 8 threads in ~2 GB of RAM (median **18 seconds** on animal and fungal mitogenomes).
 
-![How OVASM works](docs/figures/ovasm-mechanism-v2.svg)
+![How OVASM works](docs/figures/fig1_ovasm_architecture.png)
 
 ---
 
@@ -147,40 +147,23 @@ Further details: [algorithm & thresholds](docs/method.md) · [ONT & hybrid assem
 
 ## Benchmarks Across Kingdoms & Scales
 
-### 1. 120 Darwin Tree of Life land plants (HiFi, vs published Oatk assemblies)
+### 1. Land-plant organelle assembly (101 PacBio HiFi libraries)
 
-Across 120 DToL vascular plants and bryophytes with paired public Oatk assemblies (Zenodo 15053552), evaluated with origin-independent 10 kb sliding windows (5 kb step, `minimap2 -x asm5`) on 8 threads:
+OVASM completed all **101 land-plant libraries** with a median peak memory of **2.0 GB**. Of the **87 libraries with mitochondrial references**, **79/87** met both the reference coverage and assembly precision thresholds (≥95% each), and **85/87** met the coverage threshold. The plant benchmark also covers complex mitogenomes, a 40× to 1× nuclear-depth dilution series, and HiFi, ONT, hybrid, CLR, and Illumina inputs.
 
-| Metric | Plastid | Mitochondrion |
-|---|---:|---:|
-| Species compared | 120 | 120 |
-| OVASM covers ≥ 99% of Oatk | **118 / 120** | **109 / 120** (112 ≥ 95%) |
-| ≥ 99% of OVASM lies within Oatk | **119 / 120** | **114 / 120** |
-| Median coverage / alignment identity | **99.99% / 100%** | **99.98% / 100%** |
-| Median wall time / peak memory (8 threads) | **21 min / 1.9 GB** | (max 3.2 h / 7.3 GB) |
+![Land-plant organelle assembly benchmarks across genome complexity, sequencing depth, and sequencing platforms](docs/figures/fig2_plant_benchmark.png)
 
-![OVASM compared with published Oatk assemblies on DToL species](docs/figures/ovasm-vs-oatk-dtol.svg)
+In panel a, paired counts above bars show clean passes and passes by the reference coverage criterion. The percentage is the clean-pass rate out of 87. The [earlier DToL comparison data](docs/figures/ovasm-vs-oatk-dtol.tsv) are available separately.
 
-Read-level arbitration on discordant loci showed zero nuclear-depth leakage and recovered **>120 kb of genuine read-backed mitochondrial sequence** omitted from public FASTAs (including *Schoenoplectus lacustris* +113 kb, *Buxus sempervirens* +22.5 kb subcircle, *Fallopia convolvulus* +6.6 kb and *Triglochin maritima* +6.6 kb).
+### 2. Animal and fungal mitogenome assembly (97 PacBio HiFi datasets)
 
-### 2. Deep plant libraries & curated *Oryza* gold standard
+The cohort included **76 reference-backed datasets** and **21 taxa without a reference**. Under native HiFi read validation, OVASM produced complete and accurate mitogenomes for **51/53 metazoans** and **23/23 fungi** (**74/76** overall). For **18/21** taxa without a reference, the assembled length was within 10% of the published length. Median resource use was **1.25 CPU-min** and **0.43 GB** peak memory in the 76-dataset benchmark.
 
-| Dataset & Platform | OVASM | Comparison |
-|---|---|---|
-| **Alfalfa ZM4** (`134 Gb` HiFi, 8 threads) | **210 min · 1.98 GiB** (exact 125,509 bp plastid + 160,953 & 146,073 bp mt circles + 307,026 bp graph alternative) | Oatk 1.0: **942 min · 310.4 GiB** (`155×` higher peak RAM) |
-| **Alfalfa ZM4** (`38 Gb` ONT, 8 threads) | **52 min · 3.4 GiB** (plastid + both mt circles, 99.993% identity) | — |
-| **Rice Nipponbare** curated `NIP_mt.gfa` (HiFi) | **61 min · 2.61 GiB**, **16/16** strict junctions, **8/8** branch nodes, **99.999%** coverage + 5 read-backed substoichiometric branches (+15,744 bp) | Oatk: **46.12 GiB** (10/16 strict junctions); PMAT2: failed at 10 h / 60 GB |
-| **Plant modBAM NUMT rescue** (HiFi & ONT R10.4.1) | **100%** repeat/IR CpG retention; `--max-read-methylation` rescues *Astragalus alpinus* (HiFi, `287.4 kb → 313,827 bp` circle) & *Medicago arabica* (ONT R10 Dorado modBAM, `247.2 kb → 334,332 bp` circle, 33/33 genes) | Linear `MAPQ` filters lose 32–81% of repeat CpGs |
+![Animal and fungal mitochondrial assembly benchmarks, read-level validation, reference-free controls, and resource use](docs/figures/fig3_animal_fungal_benchmark.png)
 
-### 3. 80 animal & fungal species without nucleotide seed libraries (PMAT2 multi-kingdom benchmark)
+### 3. Lineage-adaptive methylation filtering
 
-Evaluated on the 80 NCBI-referenced HiFi libraries (57 Metazoa, 23 Fungi) from the PMAT2 benchmark using default six-frame BLOSUM62 self-seeding:
-
-| Assembler | Complete (≥ 95% cov) | Metazoa (n = 57) | Fungi (n = 23) | Perfect single-contig | Median time / sample |
-|---|---:|---:|---:|---:|---:|
-| **OVASM** | **63 / 80** | **45 / 57** | **18 / 23** | **59 / 80** | **18 s** |
-| PMAT2 | 56 / 80 | 42 / 57 | 14 / 23 | 51 / 80 | 2,710 s (`151×` slower) |
-| HiMT | 56 / 80 | 44 / 57 | 12 / 23 | 45 / 80 | 289 s (`16×` slower) |
+The methylation benchmark evaluated **30 native modBAM datasets** spanning plant and animal HiFi and ONT libraries. The adaptive CpG cutoff uses each sample’s organellar methylation baseline. Filtering restored an **85.7-kb** mitochondrial segment and nine genes in *Medicago arabica* ONT data, and recovered a **313.8-kb** mitochondrial circle in *Astragalus alpinus* HiFi data.
 
 ### 4. Species pan-graph + Illumina short-read reconstruction (leave-one-out validation)
 
