@@ -60,6 +60,8 @@ mod replay;
 mod replicate;
 mod repeat_depth;
 mod retained;
+mod seed_detect;
+mod seed_detect_cli;
 mod seed_source;
 mod seeddb;
 mod seedfree;
@@ -89,6 +91,9 @@ enum Command {
     /// Find the organelle's reads in sequencing data.
     #[command(subcommand)]
     Find(FindCommand),
+    /// Scan explicit seed marker packs.
+    #[command(subcommand)]
+    Seedlib(SeedlibCommand),
     /// Assemble organelle reads into a graph.
     #[command(subcommand)]
     Assemble(AssembleCommand),
@@ -146,6 +151,12 @@ enum RunCommand {
     /// rounds), go through the HiFi stages, and the graph is checked against both: evidence.json
     /// (corrected long reads) and evidence.short.json (short reads).
     Hybrid(longread::HybridArgs),
+}
+
+#[derive(Subcommand)]
+enum SeedlibCommand {
+    /// Detect markers in FASTA or FASTQ.
+    Detect(seed_detect_cli::DetectArgs),
 }
 
 #[derive(Subcommand)]
@@ -3243,6 +3254,7 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Find(FindCommand::Discover(args)) => discover(args),
         Command::Find(FindCommand::Classify(args)) => panel(args),
         Command::Find(FindCommand::ProteinSeeds(args)) => protein_seeds(args),
+        Command::Seedlib(SeedlibCommand::Detect(args)) => seed_detect_cli::run(args),
         Command::Find(FindCommand::ExactPlacements(args)) => find_exact_placements(args),
         Command::Find(FindCommand::Label(args)) => label(args),
         Command::Assemble(AssembleCommand::Correct(args)) => correct(args),

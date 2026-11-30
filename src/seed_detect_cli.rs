@@ -1,0 +1,445 @@
+//! Marker pack loading and explicit marker detection.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{bail, Context, Result};
+use clap::Args;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::seed_detect::{is_unvetoed_seed, Detection, Detector, Hit, Marker, Method, Profile, Role};
+
+
+const BATCH_BASES: usize = 4 * 1024 * 1024;
+const BATCH_RECORDS: usize = 4096;
+
+#[derive(Args)]
+pub(crate) struct DetectArgs {
+    /// Prototype .ovseed JSON marker pack.
+    #[arg(long)]
+    library: PathBuf,
+    /// FASTQ or FASTA from one chemistry, optionally gzipped.
+    #[arg(long, required = true, num_args = 1..)]
+    reads: Vec<PathBuf>,
+    /// Read type for this scan. Scan each input library of a hybrid independently.
+    #[arg(long, value_enum)]
+    profile: Profile,
+    /// Marker matching strategy.
+    #[arg(long, value_enum, default_value_t = Method::Linked)]
+    method: Method,
+    /// Bases per exact anchor. The profile chooses the default.
+    #[arg(long)]
+    k: Option<usize>,
+    /// Maximum exported sample seeds per target, from distinct marker families.
+    #[arg(long, default_value_t = 0)]
+    max_seeds: usize,
+    /// Sample bases to keep on either side of a marker hit in an exported seed.
+    #[arg(long, default_value_t = 0)]
+    bait_flank: usize,
+    /// Number of search threads.
+    #[arg(short, long, default_value_t = 4)]
+    threads: usize,
+    /// New output directory for candidates.jsonl, report.json and optional bait FASTA.
+    #[arg(short, long)]
+    out: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarkerPack {
+    format_version: u32,
+    name: String,
+    #[serde(default)]
+    #[serde(rename = "metadata")]
+    _metadata: serde_json::Value,
+    markers: Vec<MarkerEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarkerEntry {
+    id: String,
+    target: String,
+    family: String,
+    role: Role,
+    template: String,
+    #[serde(default)]
+    alleles: Vec<Allele>,
+    #[serde(default)]
+    #[serde(rename = "provenance")]
+    _provenance: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Allele {
+    id: String,
+    edits: Vec<Edit>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    start: usize,
+    end: usize,
+    sequence: String,
+}
+
+fn concrete_bases(text: &str) -> Result<Vec<u8>> {
+    let mut bases = text.as_bytes().to_vec();
+    bases.make_ascii_uppercase();
+    if bases.iter().any(|base| !b"ACGT".contains(base)) {
+        bail!("expected DNA with A, C, G and T");
+    }
+    Ok(bases)
+}
+
+fn apply_edits(template: &[u8], edits: Vec<Edit>) -> Result<Vec<u8>> {
+    let mut allele = Vec::new();
+    let mut cursor = 0;
+    let mut previous_start = None;
+    for edit in edits {
+        if edit.start < cursor
+            || edit.end < edit.start
+            || edit.end > template.len()
+            || previous_start == Some(edit.start)
+        {
+            bail!("edits must be sorted, non-overlapping, and within the template");
+        }
+        allele.extend_from_slice(&template[cursor..edit.start]);
+        allele.extend(concrete_bases(&edit.sequence)?);
+        cursor = edit.end;
+        previous_start = Some(edit.start);
+    }
+    allele.extend_from_slice(&template[cursor..]);
+    Ok(allele)
+}
+
+impl MarkerEntry {
+    fn into_marker(self) -> Result<Marker> {
+        if self.id.trim().is_empty() || self.family.trim().is_empty() {
+            bail!("marker and family IDs must have a value");
+        }
+        if !matches!(self.target.as_str(), "mitochondrion" | "plastid" | "nucleus")
+            || matches!(self.role, Role::Seed) && self.target == "nucleus"
+        {
+            bail!("invalid target {:?} for marker {:?}", self.target, self.id);
+        }
+        let template = concrete_bases(&self.template)?;
+        if template.is_empty() {
+            bail!("empty template");
+        }
+        let mut allele_ids = BTreeSet::new();
+        let mut variants = vec![template.clone()];
+        for allele in self.alleles {
+            if allele.id.trim().is_empty() || !allele_ids.insert(allele.id.clone()) {
+                bail!("missing or duplicate allele ID {:?}", allele.id);
+            }
+            let variant = apply_edits(&template, allele.edits)
+                .with_context(|| format!("allele {:?}", allele.id))?;
+            if !variants.contains(&variant) {
+                variants.push(variant);
+            }
+        }
+        Ok(Marker {
+            id: self.id,
+            family: self.family,
+            target: self.target,
+            role: self.role,
+            variants,
+        })
+    }
+}
+
+struct LoadedLibrary {
+    name: String,
+    sha256: String,
+    markers: Vec<Marker>,
+}
+
+fn load_library(path: &Path) -> Result<LoadedLibrary> {
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let pack: MarkerPack =
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+    if pack.format_version != 1 || pack.name.trim().is_empty() || pack.markers.is_empty() {
+        bail!("expected marker pack format 1, a name, and at least one marker");
+    }
+    let mut ids = BTreeSet::new();
+    let mut markers = Vec::with_capacity(pack.markers.len());
+    for entry in pack.markers {
+        let id = entry.id.clone();
+        if !ids.insert(id.clone()) {
+            bail!("duplicate marker ID {id:?}");
+        }
+        markers.push(entry.into_marker().with_context(|| format!("marker {id:?}"))?);
+    }
+    Ok(LoadedLibrary {
+        name: pack.name,
+        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        markers,
+    })
+}
+
+#[derive(Serialize)]
+struct Candidate<'a> {
+    file_index: usize,
+    ordinal: usize,
+    read_id: &'a str,
+    target: &'a Option<String>,
+    truncated: bool,
+    anchor_hits: usize,
+    verifications: usize,
+    pair_checks: usize,
+    hits: &'a [Hit],
+}
+
+struct Record {
+    file_index: usize,
+    ordinal: usize,
+    id: String,
+    bases: Vec<u8>,
+}
+
+fn scan_records(
+    reads: &[PathBuf],
+    detector: &Detector,
+    mut visit: impl FnMut(Record, Detection) -> Result<()>,
+) -> Result<()> {
+    let mut emit = |records: &mut Vec<Record>| -> Result<()> {
+        let detections: Vec<_> = records
+            .par_iter()
+            .map(|record| detector.detect(&record.bases))
+            .collect();
+        for (record, detection) in records.drain(..).zip(detections) {
+            visit(record, detection)?;
+        }
+        Ok(())
+    };
+    let mut batch = Vec::with_capacity(BATCH_RECORDS);
+    let mut bases_in_batch = 0;
+    for (file_index, path) in reads.iter().enumerate() {
+        let mut reader = needletail::parse_fastx_file(path)
+            .with_context(|| format!("opening FASTX {}", path.display()))?;
+        let mut ordinal = 0;
+        while let Some(record) = reader.next() {
+            let record = record.with_context(|| format!("reading {} record {}", path.display(), ordinal + 1))?;
+            let id = record.id().split(|byte| byte.is_ascii_whitespace()).next().unwrap_or_default();
+            if id.is_empty() {
+                bail!("empty read ID at {} record {}", path.display(), ordinal + 1);
+            }
+            let id = std::str::from_utf8(id)
+                .with_context(|| format!("non-UTF-8 read ID in {} record {}", path.display(), ordinal + 1))?;
+            let bases = record.seq().into_owned();
+            bases_in_batch += bases.len();
+            batch.push(Record { file_index, ordinal, id: id.to_string(), bases });
+            ordinal += 1;
+            if bases_in_batch >= BATCH_BASES || batch.len() == BATCH_RECORDS {
+                emit(&mut batch)?;
+                bases_in_batch = 0;
+            }
+        }
+    }
+    emit(&mut batch)
+}
+
+struct SampleSeed {
+    file_index: usize,
+    ordinal: usize,
+    read_id: String,
+    marker_id: String,
+    family: String,
+    start: usize,
+    end: usize,
+    edits: usize,
+    bases: Vec<u8>,
+}
+
+impl SampleSeed {
+    fn rank(&self) -> (usize, std::cmp::Reverse<usize>, usize, usize, usize) {
+        (self.edits, std::cmp::Reverse(self.bases.len()), self.file_index, self.ordinal, self.start)
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Counts {
+    reads_scanned: u64,
+    bases_scanned: u64,
+    candidate_reads: u64,
+    unassigned_candidate_reads: u64,
+    truncated_reads: u64,
+    anchor_hits: u64,
+    verifications: u64,
+    pair_checks: u64,
+    assigned: BTreeMap<String, u64>,
+}
+
+#[derive(Default)]
+struct Scan {
+    counts: Counts,
+    seeds: BTreeMap<(String, String), SampleSeed>,
+}
+
+impl Scan {
+    fn consume(
+        &mut self,
+        record: Record,
+        detection: Detection,
+        args: &DetectArgs,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        self.counts.reads_scanned += 1;
+        self.counts.bases_scanned += record.bases.len() as u64;
+        self.counts.anchor_hits += detection.anchor_hits as u64;
+        self.counts.verifications += detection.verifications as u64;
+        self.counts.pair_checks += detection.pair_checks as u64;
+        self.counts.truncated_reads += u64::from(detection.truncated);
+        if detection.hits.is_empty() && !detection.truncated {
+            return Ok(());
+        }
+        self.counts.candidate_reads += 1;
+        let target = if detection.truncated { None } else { detection.target };
+        if let Some(organelle) = &target {
+            *self.counts.assigned.entry(organelle.clone()).or_default() += 1;
+            if args.max_seeds != 0 {
+                self.retain_sample_seeds(organelle, &record, &detection.hits, args.bait_flank);
+            }
+        } else {
+            self.counts.unassigned_candidate_reads += 1;
+        }
+        serde_json::to_writer(&mut *out, &Candidate {
+            file_index: record.file_index,
+            ordinal: record.ordinal,
+            read_id: &record.id,
+            target: &target,
+            truncated: detection.truncated,
+            anchor_hits: detection.anchor_hits,
+            verifications: detection.verifications,
+            pair_checks: detection.pair_checks,
+            hits: &detection.hits,
+        })?;
+        writeln!(out)?;
+        Ok(())
+    }
+
+    fn retain_sample_seeds(&mut self, target: &str, record: &Record, hits: &[Hit], flank: usize) {
+        for hit in hits.iter().filter(|hit| hit.target == target && is_unvetoed_seed(hit, hits)) {
+            let start = hit.start.saturating_sub(flank);
+            let end = hit.end.saturating_add(flank).min(record.bases.len());
+            let Some(bases) = record.bases.get(start..end) else { continue };
+            if bases.is_empty() {
+                continue;
+            }
+            let seed = SampleSeed {
+                file_index: record.file_index,
+                ordinal: record.ordinal,
+                read_id: record.id.clone(),
+                marker_id: hit.marker_id.clone(),
+                family: hit.family.clone(),
+                start,
+                end,
+                edits: hit.edits,
+                bases: bases.to_vec(),
+            };
+            let key = (target.to_string(), hit.family.clone());
+            if self.seeds.get(&key).map_or(true, |old| seed.rank() < old.rank()) {
+                self.seeds.insert(key, seed);
+            }
+        }
+    }
+
+    fn write_sample_seeds(&self, path: &Path, cap: usize) -> Result<BTreeMap<String, usize>> {
+        let mut targets: BTreeMap<String, Vec<&SampleSeed>> = BTreeMap::new();
+        for ((target, _), seed) in &self.seeds {
+            targets.entry(target.clone()).or_default().push(seed);
+        }
+        let mut counts = BTreeMap::new();
+        let mut audit = BufWriter::new(File::create(path.join("bait-sources.jsonl"))?);
+        for (target, seeds) in &mut targets {
+            seeds.sort_by_key(|seed| seed.rank());
+            let mut unique = BTreeSet::new();
+            let mut fasta = BufWriter::new(File::create(path.join(format!("bait.{target}.fasta")))?);
+            for seed in seeds.iter().filter(|seed| unique.insert(&seed.bases)).take(cap) {
+                let id = format!("source{}-read{}-{}-{}", seed.file_index, seed.ordinal, seed.start, seed.end);
+                writeln!(fasta, ">{id}")?;
+                fasta.write_all(&seed.bases)?;
+                writeln!(fasta)?;
+                serde_json::to_writer(&mut audit, &serde_json::json!({
+                    "seed_id": id, "target": target, "file_index": seed.file_index,
+                    "ordinal": seed.ordinal, "read_id": seed.read_id, "marker_id": seed.marker_id,
+                    "family": seed.family, "start": seed.start, "end": seed.end, "edits": seed.edits,
+                }))?;
+                writeln!(audit)?;
+                *counts.entry(target.clone()).or_default() += 1;
+            }
+            fasta.flush()?;
+        }
+        audit.flush()?;
+        Ok(counts)
+    }
+}
+
+pub(crate) fn run(args: DetectArgs) -> Result<()> {
+    let started = Instant::now();
+    if args.threads == 0 {
+        bail!("--threads must be positive");
+    }
+    let LoadedLibrary { name, sha256, markers } = load_library(&args.library)?;
+    let markers_loaded = markers.len();
+    let k = args.k.unwrap_or(match args.profile {
+        Profile::Hifi | Profile::Short => 17,
+        Profile::Ont => 15,
+        Profile::Clr => 13,
+    });
+    let detector = Detector::new(markers, args.profile, args.method, k)?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(args.threads).build()?;
+    fs::create_dir(&args.out).with_context(|| format!("creating new directory {}", args.out.display()))?;
+    let part = args.out.join("candidates.jsonl.part");
+    let mut output = BufWriter::new(File::create(&part)?);
+    let mut scan = Scan::default();
+    pool.install(|| {
+        scan_records(&args.reads, &detector, |record, detection| {
+            scan.consume(record, detection, &args, &mut output)
+        })
+    })?;
+    output.flush()?;
+    drop(output);
+    fs::rename(part, args.out.join("candidates.jsonl"))?;
+    let seeds_written = if args.max_seeds == 0 {
+        BTreeMap::new()
+    } else {
+        scan.write_sample_seeds(&args.out, args.max_seeds)?
+    };
+    let report = serde_json::json!({
+        "format_version": 1,
+        "tool": "ovasm seedlib detect",
+        "library": name,
+        "library_path": args.library,
+        "library_sha256": sha256,
+        "markers": markers_loaded,
+        "index_keys": detector.key_count(),
+        "dropped_keys": detector.dropped_keys(),
+        "reads": args.reads,
+        "profile": args.profile,
+        "method": args.method,
+        "k": k,
+        "threads": args.threads,
+        "bait_flank": args.bait_flank,
+        "max_seeds_per_target": args.max_seeds,
+        "seeds_written": seeds_written,
+        "counts": scan.counts,
+        "elapsed_seconds": started.elapsed().as_secs_f64(),
+        "peak_rss_mb": crate::recruit::peak_rss_mb(),
+    });
+    let report_path = args.out.join("report.json");
+    let mut out = BufWriter::new(File::create(&report_path)?);
+    serde_json::to_writer_pretty(&mut out, &report)?;
+    writeln!(out)?;
+    out.flush()?;
+    println!("{}", report_path.display());
+    Ok(())
+}
