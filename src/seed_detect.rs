@@ -20,6 +20,7 @@ const MAX_READ_POSTINGS: usize = 8_192;
 const MAX_READ_VERIFICATIONS: usize = 256;
 const MAX_READ_PAIR_CHECKS: usize = 65_536;
 const MAX_INDEX_POSTINGS: usize = 2_000_000;
+const MAX_FILTER_BITS: usize = 1 << 19;
 
 #[derive(Clone, Copy, Debug, ValueEnum, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -169,6 +170,7 @@ impl AnchorPair {
 pub struct Detector {
     markers: Vec<PreparedMarker>,
     index: FxHashMap<u64, Vec<Posting>>,
+    key_filter: Vec<u64>,
     dropped_keys: usize,
     k: usize,
     profile: Profile,
@@ -272,10 +274,23 @@ impl Detector {
         let initial_keys = index.len();
         index.retain(|_, postings| postings.len() <= MAX_KEY_POSTINGS);
         ensure!(!index.is_empty(), "no usable anchor keys after repeat filtering");
+        // A suffix bit set cheaply rejects absent keys before hashing. Its
+        // positives still use the full key and the original posting order.
+        let filter_bits = (index.len() * 32).next_power_of_two().clamp(64, MAX_FILTER_BITS);
+        let mut key_filter = vec![0u64; filter_bits / 64];
+        for &key in index.keys() {
+            let bit = (key as usize) & (filter_bits - 1);
+            key_filter[bit / 64] |= 1 << (bit % 64);
+        }
+        let occupied: usize = key_filter.iter().map(|word| word.count_ones() as usize).sum();
+        if occupied > filter_bits / 2 {
+            key_filter.clear();
+        }
         Ok(Self {
             markers: prepared,
             dropped_keys: initial_keys - index.len(),
             index,
+            key_filter,
             k,
             profile,
             method,
@@ -295,6 +310,12 @@ impl Detector {
         let mut by_marker: FxHashMap<(usize, usize), Vec<Anchor>> = FxHashMap::default();
         let mut posting_count = 0;
         for (read_pos, key) in CanonicalKmers::new(read, self.k) {
+            if !self.key_filter.is_empty() {
+                let bit = (key as usize) & (self.key_filter.len() * 64 - 1);
+                if self.key_filter[bit / 64] & (1 << (bit % 64)) == 0 {
+                    continue;
+                }
+            }
             let Some(postings) = self.index.get(&key) else {
                 continue;
             };
@@ -629,6 +650,12 @@ fn edit_prefix(
     let m = read.len();
     if m < n.saturating_sub(limit) || (exact_end && m > n + limit) {
         return None;
+    }
+    if m >= n && (!exact_end || m == n) {
+        let exact = if reverse { &read[m - n..] } else { &read[..n] };
+        if template.eq_ignore_ascii_case(exact) {
+            return Some((0, n));
+        }
     }
     debug_assert!(m <= MAX_MARKER_LEN + MAX_EDIT);
     let mut prev = [INF; MAX_MARKER_LEN + MAX_EDIT + 2];

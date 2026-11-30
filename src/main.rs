@@ -870,6 +870,9 @@ struct RunArgs {
     /// Both organelles are always seeded unless --single-seed, so that each claims its own reads.
     #[arg(short = 'S', long = "seeds")]
     seeds: Vec<String>,
+    /// Experimental .ovseed marker pack for additional initial bait from whole-genome FASTQ or FASTA.
+    #[arg(long)]
+    ovseed: Option<PathBuf>,
     /// Audit JSON as ORGANELLE=PATH for one retained FASTA supplied with --seeds.
     #[arg(long = "seed-source-audit")]
     seed_source_audits: Vec<String>,
@@ -1145,6 +1148,19 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
     }
     if args.recruit_iterations == Some(0) {
         bail!("--recruit-iterations must be at least 1");
+    }
+    if args.ovseed.is_some() {
+        if args.read_set != pipeline::ReadSet::WholeGenome
+            || args.recruit != pipeline::RecruitBy::Seeds
+        {
+            bail!("--ovseed requires --read-set whole-genome and --recruit seeds");
+        }
+        if args.read_admission_manifest.is_some() || args.read_source_exclusions.is_some() {
+            bail!("--ovseed cannot be combined with --read-admission-manifest or --read-source-exclusions");
+        }
+        if args.reads.iter().any(|path| methylation::is_bam_path(path)) {
+            bail!("--ovseed requires FASTQ or FASTA reads");
+        }
     }
     if args.extend_gate_fold.is_some_and(|f| f.is_nan() || f <= 0.0) {
         bail!("--extend-gate-fold must be positive");
@@ -1447,6 +1463,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
         read_type: args.read_type,
         read_set: args.read_set,
         seeds,
+        ovseed: args.ovseed,
         builtin_seeds,
         seed_source_audits,
         read_admission_manifest: args.read_admission_manifest,
@@ -3051,6 +3068,7 @@ pub(crate) fn run_recruit_with_gate(
     precomputed_gate: Option<crate::seedfree::DepthGate>,
     retain_assembly_pools: bool,
     prebuilt_replay: Option<crate::replay::Replay>,
+    initial_baits: &[(String, PathBuf)],
 ) -> Result<recruit::RecruitmentEvidence> {
     let name = argv[1..3]
         .iter()
@@ -3061,7 +3079,7 @@ pub(crate) fn run_recruit_with_gate(
         .map_err(|e| anyhow::anyhow!("internal: bad arguments for `ovasm {name}`: {e}"))?;
     match cli.command {
         Command::Find(FindCommand::Recruit(args)) => {
-            recruit_with_gate(args, precomputed_gate, retain_assembly_pools, prebuilt_replay)
+            recruit_with_gate(args, precomputed_gate, retain_assembly_pools, prebuilt_replay, initial_baits)
                 .with_context(|| format!("`ovasm {name}` failed"))
         }
         other => dispatch(other)
@@ -3071,7 +3089,7 @@ pub(crate) fn run_recruit_with_gate(
 }
 
 fn recruit(args: RecruitArgs) -> Result<()> {
-    recruit_with_gate(args, None, false, None).map(|_| ())
+    recruit_with_gate(args, None, false, None, &[]).map(|_| ())
 }
 
 fn recruit_with_gate(
@@ -3079,6 +3097,7 @@ fn recruit_with_gate(
     precomputed_gate: Option<crate::seedfree::DepthGate>,
     retain_assembly_pools: bool,
     prebuilt_replay: Option<crate::replay::Replay>,
+    initial_baits: &[(String, PathBuf)],
 ) -> Result<recruit::RecruitmentEvidence> {
     if let Some(m) = args.max_read_methylation {
         anyhow::ensure!((0.0..=1.0).contains(&m), "--max-read-methylation must be in [0, 1]");
@@ -3158,6 +3177,29 @@ fn recruit_with_gate(
         )?;
         eprintln!("[ovasm] seed {name}: {n} solid k-mers from reads {path}");
     }
+    let mut initial_seed_reads = Vec::new();
+    for (name, path) in initial_baits {
+        let target = bait
+            .targets
+            .iter()
+            .position(|target| &target.name == name)
+            .with_context(|| format!(".ovseed needs an existing seed target {name:?}"))?;
+        let seed_length = bait.targets[target].seed_length;
+        let from_reads = bait.targets[target].from_reads;
+        let target_words = bait.target_kmers(target).len();
+        let union_words = bait.len();
+        let solid_kmers = bait.add_seed_reads(target, path, args.extend_min_count)?;
+        // These windows augment an existing bait. Keep its normal extension and depth policy.
+        bait.targets[target].seed_length = seed_length;
+        bait.targets[target].from_reads = from_reads;
+        initial_seed_reads.push(recruit::InitialSeedReads {
+            target: name.clone(),
+            path: path.display().to_string(),
+            solid_kmers,
+            added_target_kmers: bait.target_kmers(target).len() - target_words,
+            added_union_kmers: bait.len() - union_words,
+        });
+    }
     eprintln!(
         "[ovasm] bait: {} k-mers, k={}, targets={:?}",
         bait.len(),
@@ -3210,6 +3252,7 @@ fn recruit_with_gate(
         args.read_source_exclusions.as_deref(),
         retain_assembly_pools,
         report_anchors.as_ref(),
+        initial_seed_reads,
     )?;
     for o in &report.outputs {
         let depth = match (o.read_depth, o.implied_size) {

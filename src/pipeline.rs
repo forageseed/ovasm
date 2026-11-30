@@ -126,6 +126,8 @@ pub struct RunConfig {
     pub read_set: ReadSet,
     /// Seed FASTA files per organelle (`mitochondrion`, `plastid`).
     pub seeds: BTreeMap<String, Vec<PathBuf>>,
+    /// Optional marker pack supplying additional sample words to the initial seed bait.
+    pub ovseed: Option<PathBuf>,
     /// The organelles whose `seeds` are the built-in library (`summary.json` says `builtin`).
     pub builtin_seeds: BTreeSet<String>,
     /// Provenance of each explicitly audited retained seed FASTA.
@@ -1573,6 +1575,35 @@ fn recruit_all(
                 argv = argv.opt("--seed", spec);
             }
         }
+        let initial_baits = if let Some(pack) = &cfg.ovseed {
+            use crate::seed_detect::Profile;
+            let (profile, preset) = match cfg.read_type {
+                ReadType::Hifi => (Profile::Hifi, crate::Preset::Hifi),
+                ReadType::Sr => (Profile::Short, crate::Preset::Sr),
+            };
+            let directory = cfg.out.join("ovseed-first-round");
+            let targets: Vec<_> = organelles
+                .iter()
+                .copied()
+                .filter(|target| cfg.seeds.contains_key(*target))
+                .collect();
+            log("preparing .ovseed sample bait for the first recruitment pass");
+            let baits = crate::seed_detect_cli::first_round::prepare(
+                pack,
+                &cfg.reads,
+                &targets,
+                &directory,
+                preset.defaults().0,
+                profile,
+            )?;
+            files.insert(
+                "ovseed_first_round".into(),
+                path_str(&directory.join("report.json")),
+            );
+            baits
+        } else {
+            Vec::new()
+        };
         let prebuilt_replay = cfg
             .shared_replay
             .as_ref()
@@ -1664,7 +1695,7 @@ fn recruit_all(
             argv = argv.opt("--iterations", n.to_string());
         }
         let evidence = crate::run_recruit_with_gate(
-            &argv.0, shared_gate.as_deref().cloned(), post_plastid_addback(cfg), prebuilt_replay,
+            &argv.0, shared_gate.as_deref().cloned(), post_plastid_addback(cfg), prebuilt_replay, &initial_baits,
         )?;
         if shared_gate.is_none() {
             *shared_gate = evidence.gate.map(std::sync::Arc::new);
@@ -7307,6 +7338,7 @@ mod tests {
             read_type: ReadType::Hifi,
             read_set: ReadSet::Target,
             seeds: BTreeMap::new(),
+            ovseed: None,
             builtin_seeds: BTreeSet::new(),
             seed_source_audits: BTreeMap::new(),
             read_admission_manifest: None,

@@ -2067,6 +2067,15 @@ pub struct TargetOutput {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub(crate) struct InitialSeedReads {
+    pub target: String,
+    pub path: String,
+    pub solid_kmers: usize,
+    pub added_target_kmers: usize,
+    pub added_union_kmers: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RecruitReport {
     pub tool: &'static str,
     pub version: &'static str,
@@ -2088,6 +2097,8 @@ pub struct RecruitReport {
     pub salt: u64,
     pub inputs: Vec<String>,
     pub targets: Vec<crate::bait::Target>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) initial_seed_reads: Vec<InitialSeedReads>,
     pub iterations: Vec<IterationStats>,
     pub outputs: Vec<TargetOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4094,7 +4105,7 @@ pub(crate) fn run_with_options(
     admission_manifest: Option<&Path>,
     exclusion_manifest: Option<&Path>,
 ) -> Result<RecruitReport> {
-    run_with_options_and_gate(bait, cfg, audit_frontier, admission_manifest, exclusion_manifest, false, None)
+    run_with_options_and_gate(bait, cfg, audit_frontier, admission_manifest, exclusion_manifest, false, None, Vec::new())
         .map(|(r, _)| r)
 }
 
@@ -4111,6 +4122,7 @@ pub(crate) fn run_with_options_and_gate(
     exclusion_manifest: Option<&Path>,
     retain_assembly_pools: bool,
     report_anchors: Option<&BaitSet>,
+    initial_seed_reads: Vec<InitialSeedReads>,
 ) -> Result<(RecruitReport, RecruitmentEvidence)> {
     use crate::retained::{FrontierAudit, FrontierReason};
 
@@ -5929,6 +5941,7 @@ pub(crate) fn run_with_options_and_gate(
         salt: cfg.salt,
         inputs: cfg.inputs.iter().map(|p| p.display().to_string()).collect(),
         targets: bait.targets.clone(),
+        initial_seed_reads,
         iterations,
         outputs,
         read_admission: admission.map(|plan| plan.report()),

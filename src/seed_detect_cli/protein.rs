@@ -1,6 +1,7 @@
 //! Find protein-family candidates with spaced anchors and verify family coverage.
 
 mod align;
+mod translate;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,8 +13,7 @@ use anyhow::{ensure, Context, Result};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::evidence::revcomp;
-use crate::panel::{genetic_code, residue_code, translate_with, STOP};
+use crate::panel::{genetic_code, residue_code, STOP};
 
 use super::{scan_with, DetectArgs};
 
@@ -66,7 +66,7 @@ struct Donor {
 }
 
 struct Detector {
-    code: [u8; 64],
+    codons: translate::Codons,
     families: Vec<(String, String)>,
     donors: Vec<Donor>,
     index: FxHashMap<u32, Vec<(usize, usize)>>,
@@ -103,6 +103,7 @@ struct Budget {
     postings: usize,
     pairs: usize,
     cells: usize,
+    alignment: align::Workspace,
 }
 
 struct Orf<'a> {
@@ -158,7 +159,7 @@ struct Detection {
 
 impl Detector {
     fn new(pack: Pack) -> Result<Self> {
-        let code = genetic_code(pack.genetic_code)?;
+        let codons = translate::Codons::new(genetic_code(pack.genetic_code)?);
         ensure!(!pack.families.is_empty(), "the protein section needs at least one family");
         let mut family_ids = BTreeSet::new();
         let mut families = Vec::new();
@@ -202,22 +203,21 @@ impl Detector {
             }
             families <= MAX_KEY_FAMILIES
         });
-        Ok(Self { code, families, donors, index })
+        Ok(Self { codons, families, donors, index })
     }
 
     fn detect(&self, read: &[u8], min_orf: usize) -> Detection {
-        let reverse_read = revcomp(read);
         let mut budget = Budget::default();
         let mut hits = BTreeMap::new();
         let mut truncated = false;
-        'strands: for (reverse, sequence) in [(false, read), (true, reverse_read.as_slice())] {
-            for frame in 0..3.min(sequence.len()) {
+        let mut residues = Vec::new();
+        'strands: for reverse in [false, true] {
+            for frame in 0..3.min(read.len()) {
                 let mut start = frame;
-                let mut residues = Vec::new();
                 // A sentinel stop flushes the final ORF even if the read ends inside a gene.
-                let codons = sequence[frame..].chunks_exact(3).map(|codon| translate_with(&self.code, codon));
-                for (position, aa) in codons.chain(std::iter::once(None)).enumerate() {
-                    if let Some(aa) = aa.filter(|&aa| aa != STOP) {
+                let codons = self.codons.frame(read, frame, reverse);
+                for (position, aa) in codons.chain(std::iter::once(STOP)).enumerate() {
+                    if aa != STOP {
                         residues.push(aa);
                         continue;
                     }
@@ -282,7 +282,7 @@ impl Detector {
             .min(orf.residues.len());
         budget.cells = budget.cells.saturating_add((hi - lo).saturating_mul(family_length));
         if budget.cells > MAX_ALIGNMENT_CELLS { return None; }
-        let alignment = align::local(&orf.residues[lo..hi], &donor.sequence);
+        let alignment = budget.alignment.local(&orf.residues[lo..hi], &donor.sequence);
         let query_start = lo + alignment.query_start;
         let query_end = lo + alignment.query_end;
         let supported = |a: Anchor| {
@@ -399,6 +399,7 @@ pub(super) fn run(args: DetectArgs, name: String, sha256: String, pack: Pack, st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evidence::revcomp;
 
     const DONOR: &str = concat!(
         "MIKWFQTPGADNVHSLERYCWQFLPGDRSNHYVATIEKMCHVQREQPKALD",

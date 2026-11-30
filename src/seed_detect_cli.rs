@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::seed_detect::{is_unvetoed_seed, Detection, Detector, Hit, Marker, Method, Profile, Role};
 
+pub(crate) mod first_round;
 mod protein;
 
 const BATCH_BASES: usize = 4 * 1024 * 1024;
@@ -74,6 +75,16 @@ struct MarkerPack {
     markers: Vec<MarkerEntry>,
     #[serde(default)]
     protein: Option<protein::Pack>,
+    #[serde(default)]
+    recruit_support: RecruitSupport,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RecruitSupport {
+    #[default]
+    Window,
+    GeneFamily,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +93,8 @@ struct MarkerEntry {
     id: String,
     target: String,
     family: String,
+    #[serde(default)]
+    gene_family: Option<String>,
     role: Role,
     template: String,
     #[serde(default)]
@@ -177,6 +190,8 @@ struct LoadedLibrary {
     sha256: String,
     markers: Vec<Marker>,
     protein: Option<protein::Pack>,
+    gene_families: BTreeMap<String, String>,
+    recruit_support: RecruitSupport,
 }
 
 fn load_library(path: &Path) -> Result<LoadedLibrary> {
@@ -184,7 +199,12 @@ fn load_library(path: &Path) -> Result<LoadedLibrary> {
     let pack: MarkerPack =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
     let usable = match pack.format_version {
-        1 => pack.protein.is_none() && !pack.markers.is_empty(),
+        1 => {
+            pack.protein.is_none()
+                && !pack.markers.is_empty()
+                && pack.markers.iter().all(|marker| marker.gene_family.is_none())
+                && pack.recruit_support == RecruitSupport::Window
+        }
         2 => pack.protein.is_some() || !pack.markers.is_empty(),
         _ => false,
     };
@@ -193,18 +213,52 @@ fn load_library(path: &Path) -> Result<LoadedLibrary> {
     }
     let mut ids = BTreeSet::new();
     let mut markers = Vec::with_capacity(pack.markers.len());
+    let mut gene_families = BTreeMap::new();
+    let mut windows = BTreeMap::new();
+    let mut annotated_seeds = 0;
     for entry in pack.markers {
         let id = entry.id.clone();
         if !ids.insert(id.clone()) {
             bail!("duplicate marker ID {id:?}");
         }
+        if let Some(gene) = &entry.gene_family {
+            if gene.is_empty()
+                || !gene
+                    .bytes()
+                    .all(|symbol| {
+                        symbol.is_ascii_lowercase()
+                            || symbol.is_ascii_digit()
+                            || b"._-".contains(&symbol)
+                    })
+            {
+                bail!("invalid gene_family {gene:?} for marker {id:?}");
+            }
+            gene_families.insert(id.clone(), gene.clone());
+            annotated_seeds += usize::from(entry.role == Role::Seed);
+        }
+        if pack.recruit_support == RecruitSupport::GeneFamily && entry.role == Role::Seed {
+            let key = (entry.target.clone(), entry.family.clone());
+            let existing = windows.entry(key).or_insert_with(|| entry.gene_family.clone());
+            if *existing != entry.gene_family {
+                bail!(
+                    "seed window family {:?} in target {:?} has inconsistent gene annotations",
+                    entry.family,
+                    entry.target
+                );
+            }
+        }
         markers.push(entry.into_marker().with_context(|| format!("marker {id:?}"))?);
+    }
+    if pack.recruit_support == RecruitSupport::GeneFamily && annotated_seeds == 0 {
+        bail!("gene_family recruitment support requires annotated DNA seed markers");
     }
     Ok(LoadedLibrary {
         name: pack.name,
         sha256: format!("{:x}", Sha256::digest(&bytes)),
         markers,
         protein: pack.protein,
+        gene_families,
+        recruit_support: pack.recruit_support,
     })
 }
 
@@ -313,6 +367,7 @@ struct Counts {
 struct Scan {
     counts: Counts,
     seeds: BTreeMap<(String, String), SampleSeed>,
+    gene_family_reads: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
 impl Scan {
@@ -320,6 +375,7 @@ impl Scan {
         &mut self,
         record: Record,
         detection: Detection,
+        gene_families: &BTreeMap<String, String>,
         args: &DetectArgs,
         out: &mut impl Write,
     ) -> Result<()> {
@@ -336,6 +392,22 @@ impl Scan {
         let target = if detection.truncated { None } else { detection.target };
         if let Some(organelle) = &target {
             *self.counts.assigned.entry(organelle.clone()).or_default() += 1;
+            if !gene_families.is_empty() {
+                let genes: BTreeSet<_> = detection
+                    .hits
+                    .iter()
+                    .filter(|hit| hit.target == *organelle && is_unvetoed_seed(hit, &detection.hits))
+                    .filter_map(|hit| gene_families.get(&hit.marker_id))
+                    .collect();
+                for gene in genes {
+                    *self
+                        .gene_family_reads
+                        .entry(organelle.clone())
+                        .or_default()
+                        .entry(gene.clone())
+                        .or_default() += 1;
+                }
+            }
             if args.max_seeds != 0 {
                 self.retain_sample_seeds(organelle, &record, &detection.hits, args.bait_flank);
             }
@@ -419,7 +491,7 @@ pub(crate) fn run(args: DetectArgs) -> Result<()> {
     if args.threads == 0 {
         bail!("--threads must be positive");
     }
-    let LoadedLibrary { name, sha256, markers, protein } = load_library(&args.library)?;
+    let LoadedLibrary { name, sha256, markers, protein, gene_families, .. } = load_library(&args.library)?;
     let kind = match args.detector {
         Some(kind) => kind,
         None if markers.is_empty() => DetectorKind::Protein,
@@ -451,7 +523,7 @@ pub(crate) fn run(args: DetectArgs) -> Result<()> {
     let mut scan = Scan::default();
     pool.install(|| {
         scan_records(&args.reads, &detector, |record, detection| {
-            scan.consume(record, detection, &args, &mut output)
+            scan.consume(record, detection, &gene_families, &args, &mut output)
         })
     })?;
     output.flush()?;
@@ -462,7 +534,7 @@ pub(crate) fn run(args: DetectArgs) -> Result<()> {
     } else {
         scan.write_sample_seeds(&args.out, args.max_seeds)?
     };
-    let report = serde_json::json!({
+    let mut report = serde_json::json!({
         "format_version": 1,
         "tool": "ovasm seedlib detect",
         "library": name,
@@ -483,6 +555,10 @@ pub(crate) fn run(args: DetectArgs) -> Result<()> {
         "elapsed_seconds": started.elapsed().as_secs_f64(),
         "peak_rss_mb": crate::recruit::peak_rss_mb(),
     });
+    if !gene_families.is_empty() {
+        report["gene_family_by_marker"] = serde_json::json!(gene_families);
+        report["assigned_reads_by_gene_family"] = serde_json::json!(scan.gene_family_reads);
+    }
     let report_path = args.out.join("report.json");
     let mut out = BufWriter::new(File::create(&report_path)?);
     serde_json::to_writer_pretty(&mut out, &report)?;

@@ -2830,6 +2830,7 @@ pub fn run(cfg: &Config) -> Result<Value> {
             read_type: pipeline::ReadType::Sr,
             read_set: pipeline::ReadSet::Target,
             seeds: BTreeMap::new(),
+            ovseed: None,
             builtin_seeds: BTreeSet::new(),
             seed_source_audits: Default::default(),
             read_admission_manifest: None,

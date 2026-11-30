@@ -48,6 +48,7 @@ use crate::pipeline::{
 use crate::bait::BaitSet;
 use crate::kmer::CanonicalKmers;
 use crate::recruit::{classify, peak_rss_mb, Call, ClassifyParams};
+use crate::seed_detect::Profile;
 
 /// k of long-read recruitment. `find recruit --preset ont` defaults to 15, which with the
 /// built-in seed library (tens of Mb of k-mers, a twentieth of all 15-mers) covers every read
@@ -211,6 +212,12 @@ fn parse_assemble_k(s: &str) -> Result<usize, String> {
 /// used, and ends the rounds.
 pub const ROUND_GROWTH: f64 = 0.05;
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OvseedProfile {
+    Ont,
+    Clr,
+}
+
 #[derive(clap::Args)]
 pub struct LongOptions {
     /// Organelle to assemble; `both` recruits once and assembles each into <out>/<organelle>/.
@@ -231,6 +238,13 @@ pub struct LongOptions {
     /// Both organelles are seeded unless --single-seed, so that each claims its own reads.
     #[arg(long = "seeds")]
     seeds: Vec<String>,
+    /// Experimental .ovseed marker pack for first-round bait from whole-genome FASTQ or FASTA.
+    #[arg(long)]
+    ovseed: Option<PathBuf>,
+    /// Profile for .ovseed long-read matching: ont or clr. Explicit R10 correction defaults
+    /// to ont. For auto or legacy correction, use ont for known ONT libraries; otherwise clr.
+    #[arg(long, value_enum, requires = "ovseed")]
+    ovseed_profile: Option<OvseedProfile>,
     /// Built-in seed library: landplants (mitochondrion and plastid), metazoa or fungi
     /// (mitochondrion only).
     #[arg(short = 'x', long, value_enum, default_value_t = crate::seeddb::Lineage::Landplants)]
@@ -423,6 +437,14 @@ fn validate(long: &[PathBuf], short: Option<&Short>, o: &LongOptions) -> Result<
             "--read-set target takes the long reads of one organelle; run mitochondrion and \
              plastid each on their own reads"
         );
+    }
+    if o.ovseed.is_some() {
+        if o.read_set != ReadSet::WholeGenome {
+            bail!("--ovseed requires --read-set whole-genome");
+        }
+        if long.iter().any(|path| crate::methylation::is_bam_path(path)) {
+            bail!("--ovseed requires FASTQ or FASTA long reads");
+        }
     }
     Ok(())
 }
@@ -1982,18 +2004,44 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
             );
         }
         ReadSet::WholeGenome => {
+            let first_round_baits = if let Some(pack) = &o.ovseed {
+                let directory = o.out.join("ovseed-first-round");
+                let targets: Vec<_> = organelles.iter().copied()
+                    .filter(|target| seeds.contains_key(*target))
+                    .collect();
+                let profile = match o.ovseed_profile {
+                    Some(OvseedProfile::Ont) => Profile::Ont,
+                    Some(OvseedProfile::Clr) => Profile::Clr,
+                    None if self_chemistry == crate::r10_correct::OntChemistry::R10 => Profile::Ont,
+                    None => Profile::Clr,
+                };
+                log("preparing .ovseed sample bait for the first long-read round");
+                let baits = crate::seed_detect_cli::first_round::prepare(
+                    pack, long, &targets, &directory, o.recruit_k, profile,
+                )?;
+                files.insert("ovseed_first_round".into(), path_str(&directory.join("report.json")));
+                baits
+            } else {
+                Vec::new()
+            };
             for round in 1..=recruit_rounds {
                 let dir = o.out.join("recruit").join(format!("round{round}"));
                 // the corrected reads that grew in the round before, as bait
-                let seed_reads: Vec<(String, PathBuf)> = reads
+                let mut seed_reads: Vec<(String, PathBuf)> = reads
                     .iter()
                     .filter_map(|(name, r)| {
                         r.as_ref().ok()?.bait.clone().map(|b| (name.to_string(), b))
                     })
                     .collect();
+                let symbolic = round == 1 && !first_round_baits.is_empty();
+                if symbolic {
+                    seed_reads.extend(first_round_baits.iter().cloned());
+                }
                 log(&format!(
                     "long-read recruitment round {round}: {}",
-                    if seed_reads.is_empty() {
+                    if symbolic {
+                        "seeds and .ovseed sample reads"
+                    } else if seed_reads.is_empty() {
                         "seeds"
                     } else {
                         "seeds and the corrected reads of the round before"
@@ -2099,7 +2147,9 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     let at_cap = grew && raw_cap;
                     let mut entry = json!({
                         "round": round,
-                        "bait": if seed_reads.iter().any(|(s, _)| s == organelle) {
+                        "bait": if symbolic && first_round_baits.iter().any(|(s, _)| s == organelle) {
+                            "seeds + .ovseed sample reads"
+                        } else if seed_reads.iter().any(|(s, _)| s == organelle) {
                             "seeds + corrected reads"
                         } else {
                             "seeds"
@@ -2536,6 +2586,7 @@ fn assemble(
         read_type: ReadType::Hifi,
         read_set: ReadSet::Target,
         seeds: own_seeds,
+        ovseed: None,
         builtin_seeds: builtin.clone(),
         seed_source_audits: Default::default(),
         read_admission_manifest: None,
