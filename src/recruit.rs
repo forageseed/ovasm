@@ -494,20 +494,34 @@ fn classify_from_hits<'a>(
         exclusive_flank_mask,
         trans_mtpt_mask,
     };
-    let call = if score.cover_frac >= bait.cover_of(best, p.min_cover) && score.hit_frac >= p.min_hit_frac {
+    // A target in the tie joins the call only where its own cover is met (`Target::min_cover`):
+    // a read half on a mitochondrion at a lowered cover and on a plastid alike goes to the
+    // mitochondrion alone, even where the tie put the plastid first. Where no target has its own
+    // cover this is the best's verdict for the whole tie (a tie is the same coverage), so
+    // `eligible` is `tied` or empty, as before.
+    let best_ok = (block_cover[best] as f64 / seq_len as f64) >= bait.cover_of(best, p.min_cover);
+    let eligible: u8 = (0..n)
+        .filter(|&t| {
+            tied & (1 << t) != 0
+                && (block_cover[t] as f64 / seq_len as f64) >= bait.cover_of(t, p.min_cover)
+                && (best_ok || key(t) == key(best))
+        })
+        .fold(0, |m, t| m | (1 << t));
+    let lead = if eligible & (1 << best) != 0 || eligible == 0 { best } else { eligible.trailing_zeros() as usize };
+    let call = if eligible != 0 && score.hit_frac >= p.min_hit_frac {
         let _ = tandem;
         if is_tandem {
-            let ratio = tandem_ratio(best);
-            score.judged = ratio.map(|(_, r)| (best, r as f32));
+            let ratio = tandem_ratio(lead);
+            score.judged = ratio.map(|(_, r)| (lead, r as f32));
             match ratio {
-                Some((c, r)) if c.admits(best) && r <= HIGH_COPY_FOLD => Call::TandemArray(tied),
+                Some((c, r)) if c.admits(lead) && r <= HIGH_COPY_FOLD => Call::TandemArray(eligible),
                 _ => {
                     score.tandem = true;
                     Call::Tandem
                 }
             }
         } else {
-            Call::Organelle(tied)
+            Call::Organelle(eligible)
         }
     } else if score.longest_block >= p.numt_min_block {
         Call::NumtCandidate(best)
@@ -4777,7 +4791,7 @@ pub(crate) fn run_with_options_and_gate(
                     let mut new = bait.new_from_reads(t, reads.iter().copied(), edge_min_count_at(&cfg, core_depth[t], bait.cover_of(t, cfg.params.min_cover)));
                     if let (Some(g), Some(d)) = (extend_gate, shallow_leftover_depth[t]) {
                         new.extend(shallow_edge_kmers(&bait, t, &reads, g, d,
-                            cfg.params.min_cover, cfg.extend_min_count));
+                            bait.cover_of(t, cfg.params.min_cover), cfg.extend_min_count));
                         new.sort_unstable();
                         new.dedup();
                     }
@@ -5041,7 +5055,7 @@ pub(crate) fn run_with_options_and_gate(
                         let mut new = bait.new_from_reads(t, picked.iter().copied(), edge_min_count_at(&cfg, core_depth[t], bait.cover_of(t, cfg.params.min_cover)));
                         if let Some(d) = shallow_leftover_depth[t] {
                             new.extend(shallow_edge_kmers(&bait, t, &picked, g, d,
-                                cfg.params.min_cover, cfg.extend_min_count));
+                                bait.cover_of(t, cfg.params.min_cover), cfg.extend_min_count));
                             new.sort_unstable();
                             new.dedup();
                         }
@@ -5186,7 +5200,7 @@ pub(crate) fn run_with_options_and_gate(
                             warnings.push(format!(
                                 "{}: validated shallow mitochondrial leftovers at {:.1}x; edge support {} (minimum 2), only reads within 0.8-1.25x that depth",
                                 bait.targets[t].name, d,
-                                cfg.extend_min_count.min(((d * (1.0 - cfg.params.min_cover)).floor() as u32).max(2)),
+                                cfg.extend_min_count.min(((d * (1.0 - bait.cover_of(t, cfg.params.min_cover))).floor() as u32).max(2)),
                             ));
                         }
                     }
@@ -5880,6 +5894,30 @@ mod tests {
         assert!(shallow_cover_targets(false, true, 0.8, ratio, &[false, true], &core).is_empty());
         assert!(shallow_cover_targets(false, true, 0.8, ratio, &open, &[Some(250.0), None]).is_empty());
         assert!(shallow_cover_targets(false, true, 0.8, ratio, &open, &[Some(250.0), Some(16.0)]).is_empty());
+    }
+
+    #[test]
+    fn a_tied_target_joins_a_call_only_at_its_own_cover() {
+        // an MTPT-like sequence held by both baits: a read half on it ties the two
+        let genome = pseudo_random(2000, 7);
+        let other = pseudo_random(2000, 8);
+        let mut bait = bait_from(&genome, 15);
+        let plastid = bait.target("plastid").unwrap();
+        bait.add_sequence(plastid, &genome);
+        let read = [&genome[100..440], &other[..260]].concat();
+        // at the run's cover neither takes it
+        assert!(!matches!(classify(&read, &bait, &params()).0, Call::Organelle(_)));
+        // the mitochondrion lowered to 0.5: it takes the read, the plastid (0.8) does not
+        bait.targets[0].min_cover = Some(SHALLOW_MIN_COVER);
+        assert_eq!(classify(&read, &bait, &params()).0, Call::Organelle(1));
+        // both lowered: the tie stands
+        bait.targets[plastid].min_cover = Some(SHALLOW_MIN_COVER);
+        assert_eq!(classify(&read, &bait, &params()).0, Call::Organelle(0b11));
+        // a whole read ties them at the run's cover as before
+        let mut bait = bait_from(&genome, 15);
+        let plastid = bait.target("plastid").unwrap();
+        bait.add_sequence(plastid, &genome);
+        assert_eq!(classify(&genome[100..600], &bait, &params()).0, Call::Organelle(0b11));
     }
 
     #[test]
