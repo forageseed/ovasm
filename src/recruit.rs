@@ -1349,6 +1349,15 @@ struct ScanPolicies<'a> {
 /// flank mask (1); the reads themselves are not kept.
 #[derive(Default)]
 pub struct StreamMeta {
+    chunks: Vec<MetaChunk>,
+    len: usize,
+}
+
+/// Reads per chunk: a chunk is allocated whole, so growing the memory never copies what is held
+/// (a vector doubling at 300 M reads would peak at several GB above its content).
+const META_CHUNK: usize = 1 << 20;
+
+struct MetaChunk {
     calls: Vec<u16>,
     bounds: Vec<u16>,
     extras: Vec<u8>,
@@ -1379,10 +1388,37 @@ fn call_from_code(c: u16) -> Call {
 
 impl StreamMeta {
     pub fn len(&self) -> usize {
-        self.calls.len()
+        self.len
     }
     fn get(&self, rid: usize) -> (Call, u16, u8) {
-        (call_from_code(self.calls[rid]), self.bounds[rid], self.extras[rid])
+        let c = &self.chunks[rid / META_CHUNK];
+        let i = rid % META_CHUNK;
+        (call_from_code(c.calls[i]), c.bounds[i], c.extras[i])
+    }
+    fn push(&mut self, call: Call, bound: u16, extra: u8) {
+        if self.len % META_CHUNK == 0 {
+            self.chunks.push(MetaChunk {
+                calls: Vec::with_capacity(META_CHUNK),
+                bounds: Vec::with_capacity(META_CHUNK),
+                extras: Vec::with_capacity(META_CHUNK),
+            });
+        }
+        let c = self.chunks.last_mut().unwrap();
+        c.calls.push(call_code(call));
+        c.bounds.push(bound);
+        c.extras.push(extra);
+        self.len += 1;
+    }
+    /// A read's call and bound as this pass decided them; its flank mask only when it was
+    /// reclassified (`extra`).
+    fn set(&mut self, rid: usize, call: Call, bound: u16, extra: Option<u8>) {
+        let c = &mut self.chunks[rid / META_CHUNK];
+        let i = rid % META_CHUNK;
+        c.calls[i] = call_code(call);
+        c.bounds[i] = bound;
+        if let Some(e) = extra {
+            c.extras[i] = e;
+        }
     }
 }
 
@@ -1406,7 +1442,7 @@ impl Prev<'_> {
     fn extra(&self, rid: usize) -> u8 {
         match self {
             Prev::Cache(_, _, e) => e.get(rid).copied().unwrap_or(0),
-            Prev::Stream(m) => m.extras.get(rid).copied().unwrap_or(0),
+            Prev::Stream(m) => m.get(rid).2,
         }
     }
 }
@@ -1822,7 +1858,7 @@ fn scan(
                     .and_then(|c| c.extra_partial.get(rid).copied())
                     .unwrap_or(0)
             } else if per_read_incremental {
-                meta.as_deref().map_or(0, |m| m.extras.get(rid).copied().unwrap_or(0))
+                meta.as_deref().map_or(0, |m| m.get(rid).2)
             } else {
                 0
             };
@@ -1850,15 +1886,9 @@ fn scan(
                 }
             } else if let Some(m) = meta.as_deref_mut() {
                 if per_read_incremental {
-                    m.calls[rid] = call_code(call);
-                    m.bounds[rid] = bound;
-                    if !final_outputs && changed && m.extras.len() > rid {
-                        m.extras[rid] = extra_byte;
-                    }
+                    m.set(rid, call, bound, (!final_outputs && changed).then_some(extra_byte));
                 } else {
-                    m.calls.push(call_code(call));
-                    m.bounds.push(bound);
-                    m.extras.push(extra_byte);
+                    m.push(call, bound, extra_byte);
                 }
             }
             // Cache the ordinary classifier result. Apply the source constraint
@@ -2009,6 +2039,14 @@ fn scan(
     }
     let t_loop = scan_start.elapsed().as_secs_f64();
     reader.join().expect("reader thread panicked")?;
+    if let Some(m) = meta.as_deref().filter(|_| per_read_incremental) {
+        anyhow::ensure!(
+            out.reads as usize == m.len(),
+            "the input has {} records, the first pass read {}",
+            out.reads,
+            m.len()
+        );
+    }
     if let Some((expected, reader)) = expected_input {
         anyhow::ensure!(
             expected.recv().is_err(),
@@ -10156,6 +10194,178 @@ mod tests {
         assert_eq!(streamed, cached);
         assert_eq!(reclassified.len(), FRONTIER_READS, "every candidate again: the frontier is full");
         assert_ne!(reclassified, cached);
+        crate::replay::Replay::remove_dir(&dir.join("cache")).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn streaming_passes_match_cached_passes_across_batches_files_and_targets() {
+        // Two targets (mitochondrion, plastid) with a shared MTPT and reads crossing it, more than
+        // one batch of the first file, a second file of two gzip members, the baits changing
+        // between passes. A pass of a streaming run (`StreamMeta`) must give what the same pass
+        // over the cache gives, whatever it counts: a call kept for the wrong read (an index
+        // shifted by a batch or a file) changes the counts of kinds of read that are mixed through
+        // the whole input.
+        use std::io::Write as _;
+        let m_seq = pseudo_random(6_000, 301);
+        let p_seq = pseudo_random(6_000, 302);
+        let shared = pseudo_random(3_000, 303);
+        let flank = pseudo_random(1_500, 304);
+        let mtpt = pseudo_random(8_500, 305);
+        let trans: Vec<u8> = [flank.as_slice(), mtpt.as_slice()].concat();
+        let mut recs: Vec<(String, Vec<u8>)> = Vec::new();
+        for st in (0..2_600).step_by(40) {
+            recs.push((format!("m{st}"), m_seq[st..st + 1_400].to_vec()));
+            recs.push((format!("p{st}"), p_seq[st..st + 1_400].to_vec()));
+        }
+        // reads that end a little past a bait's end: partial NUMT candidates until the bait grows
+        for st in (1_380..1_500).step_by(5).chain((2_180..2_300).step_by(5)).chain((2_785..2_900).step_by(5)) {
+            recs.push((format!("em{st}"), m_seq[st..st + 1_400].to_vec()));
+            recs.push((format!("ep{st}"), p_seq[st..st + 1_400].to_vec()));
+        }
+        for st in (0..1_800).step_by(100) {
+            recs.push((format!("s{st}"), shared[st..st + 1_200].to_vec()));
+        }
+        for i in 0..40 {
+            recs.push((format!("t{i}"), trans.clone()));
+        }
+        for i in 0..300u64 {
+            recs.push((format!("n{i}"), [&m_seq[..1_200], pseudo_random(900, 7_000 + i).as_slice()].concat()));
+        }
+        for i in 0..4_700u64 {
+            recs.push((format!("j{i}"), pseudo_random(2_000, 20_000 + i)));
+        }
+        // a fixed shuffle: the kinds are mixed through both files
+        let mut x = 88_172_645_463_325_252u64;
+        for i in (1..recs.len()).rev() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            recs.swap(i, (x % (i as u64 + 1)) as usize);
+        }
+        let fastq = |rs: &[(String, Vec<u8>)]| -> String {
+            rs.iter()
+                .map(|(id, seq)| format!("@{id}\n{}\n+\n{}\n", std::str::from_utf8(seq).unwrap(), "I".repeat(seq.len())))
+                .collect()
+        };
+        let cut = recs.len() * 92 / 100;
+        let first_bases: usize = recs[..cut].iter().map(|r| r.1.len()).sum();
+        assert!(first_bases > BATCH_BASES, "the first file is more than one batch: {first_bases}");
+        let dir = std::env::temp_dir().join(format!("ovasm-stream-meta-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("a.fq");
+        std::fs::write(&file_a, fastq(&recs[..cut])).unwrap();
+        let file_b = dir.join("b.fq.gz");
+        let half = cut + (recs.len() - cut) / 2;
+        let mut gz = Vec::new();
+        for part in [&recs[cut..half], &recs[half..]] {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(fastq(part).as_bytes()).unwrap();
+            gz.extend(enc.finish().unwrap());
+        }
+        std::fs::write(&file_b, gz).unwrap();
+        let inputs = vec![file_a, file_b];
+
+        let mut p = test_config(&inputs[0], dir.join("unused"), 5, false).params;
+        p.numt_min_block = 1_000;
+        let used = vec![FxHashSet::default(), FxHashSet::default()];
+        let numt = dir.join("numt.fastq");
+        let new_bait = || {
+            let mut b = BaitSet::new(21);
+            let mt = b.target("mitochondrion").unwrap();
+            let pt = b.target("plastid").unwrap();
+            b.add_sequence(mt, &m_seq[..2_500]);
+            b.add_sequence(mt, &shared);
+            b.add_sequence(mt, &trans[..8_100]);
+            b.add_sequence(pt, &p_seq[..2_500]);
+            b.add_sequence(pt, &shared);
+            b.add_sequence(pt, &mtpt);
+            b.track_changes();
+            b.prepare_lookup();
+            b
+        };
+        // what the bait gains before pass 2 and pass 3
+        let grow = |bait: &mut BaitSet, step: usize| {
+            if step == 1 {
+                bait.add_sequence(0, &m_seq[2_500..3_300]);
+                bait.add_sequence(1, &p_seq[2_500..3_300]);
+            } else {
+                bait.add_sequence(0, &trans[8_100..]);
+                bait.add_sequence(0, &m_seq[3_300..3_900]);
+                bait.add_sequence(1, &p_seq[3_300..3_900]);
+            }
+            let delta = bait.take_changes();
+            bait.prepare_lookup();
+            delta
+        };
+        let pass = |bait: &BaitSet, replay: Option<&mut crate::replay::Replay>, meta: Option<&mut StreamMeta>, delta: Option<&BaitSet>| {
+            scan(
+                &inputs,
+                bait,
+                &p,
+                &Writes { out_dir: &dir, numt_path: &numt, used: &used, keep: None, mates: None, pt_targets_mask: 1 << 1, anchors: None },
+                replay, meta, delta, false, false, None, None, None,
+                ScanPolicies::default(),
+            )
+            .unwrap()
+        };
+        let digest = |reads: Vec<&[u8]>| -> u64 {
+            let mut h = FxHasher::default();
+            for r in reads {
+                h.write(r);
+            }
+            h.finish()
+        };
+        let snap = |r: &ScanResult| -> Vec<String> {
+            let mut v = vec![
+                format!("reads {} bases {} reclassified {} multi {} tandem {}", r.reads, r.bases, r.reclassified, r.multi_target, r.tandem),
+                format!("numt {} {} partial {:?} trans {:?}", r.numt.reads, r.numt.bases, r.partial_candidates, r.trans_mtpt_fresh),
+            ];
+            for t in 0..2 {
+                v.push(format!(
+                    "t{t} recruited {} {} fresh {} {} frontier {} {:x} all {:x} fresh_sample {:x}",
+                    r.recruited[t].reads, r.recruited[t].bases, r.fresh[t].reads, r.fresh[t].bases,
+                    r.frontier[t].reads().len(), digest(r.frontier[t].reads()), digest(r.all_sample[t].reads()), digest(r.fresh_sample[t].reads()),
+                ));
+            }
+            v
+        };
+
+        let mut cache = crate::replay::Replay::new(&dir.join("cache")).unwrap();
+        let mut meta = StreamMeta::default();
+        let (mut bc, mut bs) = (new_bait(), new_bait());
+        let first_c = pass(&bc, Some(&mut cache), None, None);
+        let first_s = pass(&bs, None, Some(&mut meta), None);
+        assert_eq!(snap(&first_c), snap(&first_s), "first pass");
+        assert_eq!(meta.len() as u64, first_s.reads);
+        assert!(first_s.numt.reads > 0, "NUMT candidates");
+        assert!(first_s.multi_target > 0, "reads of both targets");
+        assert!(first_s.trans_mtpt_fresh.iter().sum::<u64>() > 0, "trans-MTPT reads");
+        assert!(first_s.partial_candidates.iter().any(|&c| c), "partial candidates");
+        for step in 1..=2 {
+            let (dc, ds) = (grow(&mut bc, step), grow(&mut bs, step));
+            let res_c = pass(&bc, Some(&mut cache), None, Some(&dc));
+            let res_s = pass(&bs, None, Some(&mut meta), Some(&ds));
+            assert_eq!(snap(&res_c), snap(&res_s), "pass {}", step + 1);
+            assert!(res_s.reclassified > 0 && res_s.reclassified < res_s.reads, "an incremental pass: {}", res_s.reclassified);
+            assert!(res_s.frontier.iter().any(|f| !f.reads().is_empty()), "a frontier in pass {}: {:?}", step + 1, snap(&res_s));
+        }
+        // a later pass over a shorter input is an error, not a shifted index
+        let (d, mut b) = (bs.take_changes(), new_bait());
+        drop(d);
+        b.add_sequence(0, &m_seq[2_500..3_300]);
+        let delta = b.take_changes();
+        b.prepare_lookup();
+        let short = scan(
+            &inputs[..1],
+            &b,
+            &p,
+            &Writes { out_dir: &dir, numt_path: &numt, used: &used, keep: None, mates: None, pt_targets_mask: 1 << 1, anchors: None },
+            None, Some(&mut meta), Some(&delta), false, false, None, None, None,
+            ScanPolicies::default(),
+        );
+        assert!(short.is_err(), "fewer records than the first pass read");
         crate::replay::Replay::remove_dir(&dir.join("cache")).ok();
         std::fs::remove_dir_all(&dir).ok();
     }
