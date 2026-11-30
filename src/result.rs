@@ -229,6 +229,12 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("molecules.fasta"), ">linear.1 circular=true length=16014 path=u0+\nACGT\n").unwrap();
         fs::write(dir.join("organelle.gfa"), "S\tsample.u0\tACGT\tLN:i:4\tdp:f:83.700\n").unwrap();
+        // A folder kept from an earlier both-organelle run is unrelated to this
+        // run's flat output. Follow the result's recorded file paths.
+        let previous = dir.join("mitochondrion");
+        fs::create_dir_all(&previous).unwrap();
+        fs::write(previous.join("summary.json"), "{}\n").unwrap();
+        fs::write(previous.join("organelle.gfa"), "S\tstale\tAAA\tLN:i:3\tdp:f:5.0\n").unwrap();
         let ok: Result<Value> = Ok(json!({"organelle": "mitochondrion", "k": 1001, "decisive": false,
             "elapsed_seconds": 1.5, "peak_rss_mb": 420.0, "assessment": {"gene_calls": ["complete"]}}));
         let r = write(&dir, &ok, 2.04).unwrap();
@@ -240,6 +246,7 @@ mod tests {
         let text = fs::read_to_string(dir.join(crate::assembly_report::NAME)).unwrap();
         assert!(text.contains("\nMethod\n"));
         assert!(text.contains("sample.u0\t4\t83.700"));
+        assert!(!text.contains("stale\t"));
         assert!(text.contains("linear.1\t16014\tcircular"));
         let failed: Result<Value> = Err(anyhow::anyhow!("no k gave the reads an assembly graph"));
         let r = write(&dir, &failed, 1.0).unwrap();

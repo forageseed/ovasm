@@ -113,10 +113,11 @@ pub(crate) fn write(dir: &Path, run: &Value) -> io::Result<()> {
     if let Some(organelles) = run["organelles"].as_array() {
         for organelle in organelles {
             let name = organelle["organelle"].as_str().unwrap_or("organelle");
-            let sub = dir.join(name);
-            let assembly = if sub.is_dir() && (sub.join("summary.json").is_file()
-                || !dir.join("molecules.fasta").is_file()
-            ) { sub.as_path() } else { dir };
+            let assembly = ["summary.json", "organelle.gfa", "molecules.fasta", "assembly.gfa"]
+                .into_iter()
+                .find_map(|name| organelle["files"][name].as_str())
+                .and_then(|path| Path::new(path).parent())
+                .map_or_else(|| dir.to_path_buf(), |path| dir.join(path));
             writeln!(out, "\n{name}\nStatus\t{}", text(&organelle["status"]))?;
             if let Some(error) = organelle["error"].as_str() {
                 writeln!(out, "Error\t{error}")?;
