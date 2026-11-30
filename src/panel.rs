@@ -66,12 +66,12 @@ pub fn genetic_code(table: u8) -> Result<[u8; 64]> {
     }
     Ok(c)
 }
-const STOP: u8 = 20;
+pub(crate) const STOP: u8 = 20;
 const RESIDUES: &[u8; 20] = b"ACDEFGHIKLMNPQRSTVWY";
 
 /// BLOSUM62 in `RESIDUES` order, for the score of a gene stretch against its panel proteins.
 #[rustfmt::skip]
-const BLOSUM62: [[i8; 20]; 20] = [
+pub(crate) const BLOSUM62: [[i8; 20]; 20] = [
     [ 4,  0, -2, -1, -2,  0, -2, -1, -1, -1, -1, -2, -1, -1, -1,  1,  0,  0, -3, -2], // A
     [ 0,  9, -3, -4, -2, -3, -3, -1, -3, -1, -1, -3, -3, -3, -3, -1, -1, -1, -2, -2], // C
     [-2, -3,  6,  2, -3, -1, -1, -3, -1, -4, -3,  1, -1,  0, -2,  0, -1, -3, -4, -3], // D
@@ -182,7 +182,7 @@ pub struct Panel {
 }
 
 #[inline]
-fn residue_code(b: u8) -> Option<u8> {
+pub(crate) fn residue_code(b: u8) -> Option<u8> {
     RESIDUES
         .iter()
         .position(|&r| r == b.to_ascii_uppercase())
@@ -210,7 +210,7 @@ fn translate_codon(s: &[u8]) -> Option<u8> {
 
 /// `translate_codon` with the codon table `code`.
 #[inline]
-fn translate_with(code: &[u8; 64], s: &[u8]) -> Option<u8> {
+pub(crate) fn translate_with(code: &[u8; 64], s: &[u8]) -> Option<u8> {
     let i = 16 * base_code(s[0])? + 4 * base_code(s[1])? + base_code(s[2])?;
     let aa = code[i];
     if aa == b'*' {

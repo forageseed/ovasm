@@ -1,0 +1,459 @@
+//! Find protein-family candidates with spaced anchors and verify family coverage.
+
+mod align;
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::time::Instant;
+
+use anyhow::{ensure, Context, Result};
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+use crate::evidence::revcomp;
+use crate::panel::{genetic_code, residue_code, translate_with, STOP};
+
+use super::{scan_with, DetectArgs};
+
+const OFFSETS: [usize; 7] = [0, 1, 3, 4, 6, 7, 9];
+const PATTERN_WIDTH: usize = 10;
+const AA_GROUPS: [&str; 10] = ["A", "C", "DENQ", "FWY", "G", "H", "ILMV", "KR", "P", "ST"];
+// In the panel's ACDEFGHIKLMNPQRSTVWY residue-code order.
+const REDUCED: [u8; 20] = [0, 1, 2, 2, 3, 4, 5, 6, 7, 6, 6, 2, 8, 2, 7, 9, 9, 6, 3, 3];
+const MIN_GAP: usize = 12;
+const MAX_GAP: usize = 80;
+pub(super) const MIN_ORF: usize = 80;
+const MIN_COVERAGE: usize = 35;
+const MIN_IDENTITY: usize = 25;
+const MIN_SCORE: i32 = 45;
+const MAX_REPRESENTATIVE_LEN: usize = 4_096;
+const MAX_INDEX_RESIDUES: usize = 2_000_000;
+const MAX_KEY_FAMILIES: usize = 4;
+const MAX_KEY_POSTINGS: usize = 128;
+const MAX_READ_POSTINGS: usize = 65_536;
+const MAX_READ_PAIR_CHECKS: usize = 1_048_576;
+const MAX_ALIGNMENT_CELLS: usize = 16_000_000;
+const VERIFY_DONORS_PER_FAMILY: usize = 4;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Pack {
+    genetic_code: u8,
+    families: Vec<Family>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Family {
+    id: String,
+    target: String,
+    representatives: Vec<Representative>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Representative {
+    id: String,
+    sequence: String,
+}
+
+struct Donor {
+    family: usize,
+    id: String,
+    sequence: Vec<u8>,
+}
+
+struct Detector {
+    code: [u8; 64],
+    families: Vec<(String, String)>,
+    donors: Vec<Donor>,
+    index: FxHashMap<u32, Vec<(usize, usize)>>,
+}
+
+fn motifs(sequence: &[u8]) -> impl Iterator<Item = (usize, u32)> + '_ {
+    sequence.windows(PATTERN_WIDTH).enumerate().filter_map(|(position, window)| {
+        let mut key = 0;
+        let mut groups = 0u16;
+        for offset in OFFSETS {
+            let group = REDUCED[window[offset] as usize];
+            key = (key << 4) | u32::from(group);
+            groups |= 1 << group;
+        }
+        (groups.count_ones() >= 4).then_some((position, key))
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Anchor {
+    query: usize,
+    donor: usize,
+    key: u32,
+}
+
+struct Nomination {
+    donor: usize,
+    pairs: Vec<(Anchor, Anchor)>,
+    anchor_span_permyriad: usize,
+}
+
+#[derive(Default)]
+struct Budget {
+    postings: usize,
+    pairs: usize,
+    cells: usize,
+}
+
+struct Orf<'a> {
+    residues: &'a [u8],
+    start: usize,
+    frame: usize,
+    reverse: bool,
+    read_len: usize,
+}
+
+impl Orf<'_> {
+    fn interval(&self, begin: usize, end: usize) -> [usize; 2] {
+        let start = self.start + 3 * begin;
+        let end = self.start + 3 * end;
+        if self.reverse { [self.read_len - end, self.read_len - start] } else { [start, end] }
+    }
+}
+
+#[derive(Serialize)]
+struct Hit {
+    family: String,
+    target: String,
+    representative: String,
+    strand: char,
+    frame: usize,
+    read_interval: [usize; 2],
+    family_interval_aa: [usize; 2],
+    family_length: usize,
+    paired_residues: usize,
+    identical_residues: usize,
+    family_coverage: f64,
+    /// Span and number of non-overlapping anchor windows on the same aligned representative.
+    anchor_span_aa: usize,
+    anchor_blocks: usize,
+    score: i32,
+    qualifies: bool,
+}
+
+impl Hit {
+    fn rank(&self) -> (bool, i32, usize, usize, usize) {
+        (self.qualifies, self.score, 10_000 * self.paired_residues / self.family_length,
+         self.anchor_blocks, self.anchor_span_aa)
+    }
+}
+
+#[derive(Serialize)]
+struct Detection {
+    best_family: Option<String>,
+    best_target: Option<String>,
+    truncated: bool,
+    hits: Vec<Hit>,
+}
+
+impl Detector {
+    fn new(pack: Pack) -> Result<Self> {
+        let code = genetic_code(pack.genetic_code)?;
+        ensure!(!pack.families.is_empty(), "the protein section needs at least one family");
+        let mut family_ids = BTreeSet::new();
+        let mut families = Vec::new();
+        let mut donors = Vec::new();
+        let mut residues = 0;
+        for family in pack.families {
+            ensure!(!family.id.trim().is_empty(), "empty protein family ID");
+            ensure!(matches!(family.target.as_str(), "mitochondrion" | "plastid" | "nucleus"),
+                "invalid protein target {:?}", family.target);
+            ensure!(family_ids.insert((family.target.clone(), family.id.clone())),
+                "duplicate protein family {:?} for {:?}", family.id, family.target);
+            ensure!(!family.representatives.is_empty(), "protein family {:?} needs a representative", family.id);
+            let mut donor_ids = BTreeSet::new();
+            for representative in family.representatives {
+                ensure!(!representative.id.trim().is_empty() && donor_ids.insert(representative.id.clone()),
+                    "missing or duplicate representative ID {:?} in {:?}", representative.id, family.id);
+                ensure!((MIN_GAP + PATTERN_WIDTH..=MAX_REPRESENTATIVE_LEN).contains(&representative.sequence.len()),
+                    "invalid length for representative {:?}", representative.id);
+                residues += representative.sequence.len();
+                ensure!(residues <= MAX_INDEX_RESIDUES, "protein pack exceeds the residue limit");
+                let sequence = representative.sequence.bytes().map(residue_code).collect::<Option<Vec<_>>>()
+                    .with_context(|| format!("nonstandard residue in representative {:?}", representative.id))?;
+                donors.push(Donor { family: families.len(), id: representative.id, sequence });
+            }
+            families.push((family.id, family.target));
+        }
+        let mut index = FxHashMap::<_, Vec<_>>::default();
+        for (i, donor) in donors.iter().enumerate() {
+            for (position, key) in motifs(&donor.sequence) {
+                index.entry(key).or_default().push((i, position));
+            }
+        }
+        index.retain(|_, postings| {
+            if postings.len() > MAX_KEY_POSTINGS { return false; }
+            let mut last = None;
+            let mut families = 0;
+            for &(i, _) in postings.iter() {
+                let family = Some(donors[i].family);
+                families += usize::from(last != family);
+                last = family;
+            }
+            families <= MAX_KEY_FAMILIES
+        });
+        Ok(Self { code, families, donors, index })
+    }
+
+    fn detect(&self, read: &[u8], min_orf: usize) -> Detection {
+        let reverse_read = revcomp(read);
+        let mut budget = Budget::default();
+        let mut hits = BTreeMap::new();
+        let mut truncated = false;
+        'strands: for (reverse, sequence) in [(false, read), (true, reverse_read.as_slice())] {
+            for frame in 0..3.min(sequence.len()) {
+                let mut start = frame;
+                let mut residues = Vec::new();
+                // A sentinel stop flushes the final ORF even if the read ends inside a gene.
+                let codons = sequence[frame..].chunks_exact(3).map(|codon| translate_with(&self.code, codon));
+                for (position, aa) in codons.chain(std::iter::once(None)).enumerate() {
+                    if let Some(aa) = aa.filter(|&aa| aa != STOP) {
+                        residues.push(aa);
+                        continue;
+                    }
+                    if residues.len() >= min_orf {
+                        let orf = Orf { residues: &residues, start, frame, reverse, read_len: read.len() };
+                        if self.scan_orf(orf, &mut hits, &mut budget).is_none() {
+                            truncated = true;
+                            break 'strands;
+                        }
+                    }
+                    start = frame + 3 * (position + 1);
+                    residues.clear();
+                }
+            }
+        }
+        let mut hits: Vec<_> = hits.into_values().collect();
+        hits.sort_by_key(|hit| Reverse(hit.rank()));
+        let best = if truncated { None } else { unique_family(&hits) };
+        Detection { best_family: best.map(|h| h.family.clone()), best_target: best.map(|h| h.target.clone()), truncated, hits }
+    }
+
+    fn scan_orf(&self, orf: Orf<'_>, hits: &mut BTreeMap<usize, Hit>, budget: &mut Budget) -> Option<()> {
+        let mut by_donor: BTreeMap<usize, Vec<Anchor>> = BTreeMap::new();
+        for (query, key) in motifs(orf.residues) {
+            if let Some(postings) = self.index.get(&key) {
+                budget.postings += postings.len();
+                if budget.postings > MAX_READ_POSTINGS { return None; }
+                for &(i, donor) in postings {
+                    by_donor.entry(i).or_default().push(Anchor { query, donor, key });
+                }
+            }
+        }
+        let mut by_family = BTreeMap::<_, Vec<Nomination>>::new();
+        for (i, anchors) in by_donor {
+            let pairs = linked_pairs(&anchors, budget)?;
+            if pairs.is_empty() { continue; }
+            let donor = &self.donors[i];
+            let first = pairs.iter().map(|(left, _)| left.donor).min().unwrap();
+            let last = pairs.iter().map(|(_, right)| right.donor).max().unwrap();
+            let coverage = 10_000 * (last - first + PATTERN_WIDTH) / donor.sequence.len();
+            by_family.entry(donor.family).or_default().push(Nomination {
+                donor: i, pairs, anchor_span_permyriad: coverage,
+            });
+        }
+        for (family, mut nominations) in by_family {
+            nominations.sort_by_key(|item| Reverse((item.anchor_span_permyriad, item.pairs.len())));
+            for item in nominations.iter().take(VERIFY_DONORS_PER_FAMILY) {
+                let hit = self.verify(&orf, &self.donors[item.donor], &item.pairs, budget)?;
+                if hits.get(&family).map_or(true, |old| hit.rank() > old.rank()) {
+                    hits.insert(family, hit);
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn verify(&self, orf: &Orf<'_>, donor: &Donor, pairs: &[(Anchor, Anchor)], budget: &mut Budget) -> Option<Hit> {
+        let family_length = donor.sequence.len();
+        let flank = family_length + 64;
+        let lo = pairs.iter().map(|(left, _)| left.query).min().unwrap().saturating_sub(flank);
+        let hi = (pairs.iter().map(|(_, right)| right.query).max().unwrap() + PATTERN_WIDTH + flank)
+            .min(orf.residues.len());
+        budget.cells = budget.cells.saturating_add((hi - lo).saturating_mul(family_length));
+        if budget.cells > MAX_ALIGNMENT_CELLS { return None; }
+        let alignment = align::local(&orf.residues[lo..hi], &donor.sequence);
+        let query_start = lo + alignment.query_start;
+        let query_end = lo + alignment.query_end;
+        let supported = |a: Anchor| {
+            (query_start..query_end).contains(&(a.query + PATTERN_WIDTH / 2))
+                && (alignment.family_start..alignment.family_end).contains(&(a.donor + PATTERN_WIDTH / 2))
+        };
+        let mut positions = BTreeSet::new();
+        for &(left, right) in pairs.iter().filter(|&&(a, b)| supported(a) && supported(b)) {
+            positions.extend([left.donor, right.donor]);
+        }
+        let mut anchor_blocks = 0;
+        let mut next = 0;
+        for &position in &positions {
+            if position >= next {
+                anchor_blocks += 1;
+                next = position + PATTERN_WIDTH;
+            }
+        }
+        let anchor_span_aa = positions.first().zip(positions.last()).map_or(0,
+            |(first, last)| last - first + PATTERN_WIDTH);
+        let qualifies = anchor_blocks >= 2 && alignment.score >= MIN_SCORE
+            && 100 * alignment.paired >= MIN_COVERAGE * family_length
+            && 100 * alignment.identical >= MIN_IDENTITY * alignment.paired;
+        let (family, target) = &self.families[donor.family];
+        Some(Hit {
+            family: family.clone(), target: target.clone(), representative: donor.id.clone(),
+            strand: if orf.reverse { '-' } else { '+' }, frame: orf.frame,
+            read_interval: orf.interval(query_start, query_end),
+            family_interval_aa: [alignment.family_start, alignment.family_end], family_length,
+            paired_residues: alignment.paired, identical_residues: alignment.identical,
+            family_coverage: alignment.paired as f64 / family_length as f64,
+            anchor_blocks, anchor_span_aa, score: alignment.score, qualifies,
+        })
+    }
+}
+
+fn linked_pairs(anchors: &[Anchor], budget: &mut Budget) -> Option<Vec<(Anchor, Anchor)>> {
+    let mut pairs = Vec::new();
+    for (i, &right) in anchors.iter().enumerate() {
+        for &left in anchors[..i].iter().rev() {
+            let gap = right.query - left.query;
+            if gap > MAX_GAP { break; }
+            budget.pairs += 1;
+            if budget.pairs > MAX_READ_PAIR_CHECKS { return None; }
+            let family_gap = right.donor.saturating_sub(left.donor);
+            if gap >= MIN_GAP && family_gap >= PATTERN_WIDTH && left.key != right.key
+                && gap.abs_diff(family_gap) <= (gap / 10).max(3)
+            {
+                pairs.push((left, right));
+                break;
+            }
+        }
+    }
+    Some(pairs)
+}
+
+fn unique_family(hits: &[Hit]) -> Option<&Hit> {
+    let best = hits.first().filter(|hit| hit.qualifies)?;
+    if let Some(other) = hits.get(1).filter(|hit| hit.qualifies) {
+        if best.score - other.score < (best.score / 10).max(12) { return None; }
+    }
+    Some(best)
+}
+
+pub(super) fn run(args: DetectArgs, name: String, sha256: String, pack: Pack, started: Instant) -> Result<()> {
+    let min_orf = args.min_protein_orf.unwrap_or(MIN_ORF);
+    ensure!(min_orf >= MIN_GAP + PATTERN_WIDTH, "--min-protein-orf must allow two separate anchors");
+    let code = pack.genetic_code;
+    let detector = Detector::new(pack)?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(args.threads).build()?;
+    fs::create_dir(&args.out).with_context(|| format!("creating new directory {}", args.out.display()))?;
+    let part = args.out.join("candidates.jsonl.part");
+    let mut output = BufWriter::new(File::create(&part)?);
+    let mut reads = 0;
+    let mut candidates = 0;
+    let mut calls = 0;
+    let mut truncated = 0;
+    pool.install(|| scan_with(&args.reads, |bases| detector.detect(bases, min_orf), |record, hit| {
+        reads += 1;
+        truncated += u64::from(hit.truncated);
+        if hit.hits.is_empty() && !hit.truncated { return Ok(()); }
+        candidates += 1;
+        calls += u64::from(hit.best_family.is_some());
+        serde_json::to_writer(&mut output, &serde_json::json!({
+            "file_index": record.file_index, "ordinal": record.ordinal, "read_id": record.id,
+            "protein": hit,
+        }))?;
+        writeln!(output)?;
+        Ok(())
+    }))?;
+    output.flush()?;
+    drop(output);
+    fs::rename(part, args.out.join("candidates.jsonl"))?;
+    let report_path = args.out.join("report.json");
+    let report = serde_json::json!({
+        "format_version": 2, "tool": "ovasm seedlib detect", "detector": "protein",
+        "library": name, "library_path": args.library, "library_sha256": sha256,
+        "reads": args.reads, "profile": args.profile, "genetic_code": code, "threads": args.threads,
+        "families": detector.families.len(), "representatives": detector.donors.len(), "index_keys": detector.index.len(),
+        "anchor_offsets": OFFSETS, "substitution_groups": AA_GROUPS, "anchor_gap_aa": [MIN_GAP, MAX_GAP],
+        "min_orf_aa": min_orf, "min_family_coverage_percent": MIN_COVERAGE, "min_identity_percent": MIN_IDENTITY,
+        "min_alignment_score": MIN_SCORE, "verified_representatives_per_family_per_orf": VERIFY_DONORS_PER_FAMILY,
+        "counts": {"reads_scanned": reads, "candidate_reads": candidates, "assigned_reads": calls, "truncated_reads": truncated},
+        "elapsed_seconds": started.elapsed().as_secs_f64(), "peak_rss_mb": crate::recruit::peak_rss_mb(),
+    });
+    let mut output = BufWriter::new(File::create(&report_path)?);
+    serde_json::to_writer_pretty(&mut output, &report)?;
+    writeln!(output)?;
+    output.flush()?;
+    println!("{}", report_path.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DONOR: &str = concat!(
+        "MIKWFQTPGADNVHSLERYCWQFLPGDRSNHYVATIEKMCHVQREQPKALD",
+        "TNFGLMQVCAKEIRPLYNWDSHTVGRFQMGSKIAYRECHTDVNPASLMKQ",
+    );
+
+    fn family(id: &str) -> Family {
+        Family {
+            id: id.into(), target: "mitochondrion".into(),
+            representatives: vec![Representative { id: "donor".into(), sequence: DONOR.into() }],
+        }
+    }
+
+    fn dna(protein: impl IntoIterator<Item = u8>) -> Vec<u8> {
+        let code = genetic_code(1).unwrap();
+        let bases = b"ACGT";
+        protein.into_iter().flat_map(|aa| {
+            let codon = code.iter().position(|&residue| residue == aa).unwrap();
+            [bases[codon / 16], bases[codon / 4 % 4], bases[codon % 4]]
+        }).collect()
+    }
+
+    #[test]
+    fn conservative_substitutions_and_reverse_frame_keep_the_family() {
+        let detector = Detector::new(Pack { genetic_code: 1, families: vec![family("test")] }).unwrap();
+        let read = dna(DONOR.bytes().map(|aa| match aa {
+            b'I' => b'L', b'D' => b'E', b'K' => b'R', _ => aa,
+        }));
+        let reverse = revcomp(&read);
+        let detection = detector.detect(&reverse, MIN_ORF);
+        assert_eq!(detection.best_family.as_deref(), Some("test"));
+        let hit = &detection.hits[0];
+        assert_eq!(hit.read_interval, [0, read.len()]);
+        assert_eq!(hit.strand, '-');
+        assert_eq!(hit.family_coverage, 1.0);
+        assert!(hit.anchor_blocks >= 2 && hit.identical_residues < hit.paired_residues);
+    }
+
+    #[test]
+    fn a_short_shared_region_remains_a_candidate_only() {
+        let detector = Detector::new(Pack { genetic_code: 1, families: vec![family("test")] }).unwrap();
+        let read = dna(DONOR.bytes().take(27));
+        let detection = detector.detect(&read, MIN_GAP + PATTERN_WIDTH);
+        assert!(detection.best_family.is_none());
+        assert!(detection.hits[0].anchor_blocks >= 2);
+        assert_eq!(detection.hits[0].paired_residues, 27);
+        assert!(!detection.hits[0].qualifies);
+    }
+
+    #[test]
+    fn equal_competing_families_remain_unassigned() {
+        let detector = Detector::new(Pack { genetic_code: 1, families: vec![family("one"), family("two")] }).unwrap();
+        let detection = detector.detect(&dna(DONOR.bytes()), MIN_ORF);
+        assert!(detection.best_family.is_none());
+        assert_eq!(detection.hits.len(), 2);
+        assert!(detection.hits.iter().all(|hit| hit.qualifies));
+    }
+}

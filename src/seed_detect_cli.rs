@@ -7,16 +7,23 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::seed_detect::{is_unvetoed_seed, Detection, Detector, Hit, Marker, Method, Profile, Role};
 
+mod protein;
 
 const BATCH_BASES: usize = 4 * 1024 * 1024;
 const BATCH_RECORDS: usize = 4096;
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DetectorKind {
+    Dna,
+    Protein,
+}
 
 #[derive(Args)]
 pub(crate) struct DetectArgs {
@@ -29,6 +36,12 @@ pub(crate) struct DetectArgs {
     /// Read type for this scan. Scan each input library of a hybrid independently.
     #[arg(long, value_enum)]
     profile: Profile,
+    /// Marker kind to scan. Required if the pack has both DNA and protein entries.
+    #[arg(long, value_enum)]
+    detector: Option<DetectorKind>,
+    /// Minimum length of a stop-free translation for protein-family detection (default 80 aa).
+    #[arg(long)]
+    min_protein_orf: Option<usize>,
     /// Marker matching strategy.
     #[arg(long, value_enum, default_value_t = Method::Linked)]
     method: Method,
@@ -57,7 +70,10 @@ struct MarkerPack {
     #[serde(default)]
     #[serde(rename = "metadata")]
     _metadata: serde_json::Value,
+    #[serde(default)]
     markers: Vec<MarkerEntry>,
+    #[serde(default)]
+    protein: Option<protein::Pack>,
 }
 
 #[derive(Deserialize)]
@@ -160,14 +176,20 @@ struct LoadedLibrary {
     name: String,
     sha256: String,
     markers: Vec<Marker>,
+    protein: Option<protein::Pack>,
 }
 
 fn load_library(path: &Path) -> Result<LoadedLibrary> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let pack: MarkerPack =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
-    if pack.format_version != 1 || pack.name.trim().is_empty() || pack.markers.is_empty() {
-        bail!("expected marker pack format 1, a name, and at least one marker");
+    let usable = match pack.format_version {
+        1 => pack.protein.is_none() && !pack.markers.is_empty(),
+        2 => pack.protein.is_some() || !pack.markers.is_empty(),
+        _ => false,
+    };
+    if pack.name.trim().is_empty() || !usable {
+        bail!("expected a named format 1 DNA pack or format 2 pack with DNA or protein entries");
     }
     let mut ids = BTreeSet::new();
     let mut markers = Vec::with_capacity(pack.markers.len());
@@ -182,6 +204,7 @@ fn load_library(path: &Path) -> Result<LoadedLibrary> {
         name: pack.name,
         sha256: format!("{:x}", Sha256::digest(&bytes)),
         markers,
+        protein: pack.protein,
     })
 }
 
@@ -208,12 +231,20 @@ struct Record {
 fn scan_records(
     reads: &[PathBuf],
     detector: &Detector,
-    mut visit: impl FnMut(Record, Detection) -> Result<()>,
+    visit: impl FnMut(Record, Detection) -> Result<()>,
+) -> Result<()> {
+    scan_with(reads, |bases| detector.detect(bases), visit)
+}
+
+fn scan_with<T: Send>(
+    reads: &[PathBuf],
+    detect: impl Fn(&[u8]) -> T + Sync,
+    mut visit: impl FnMut(Record, T) -> Result<()>,
 ) -> Result<()> {
     let mut emit = |records: &mut Vec<Record>| -> Result<()> {
         let detections: Vec<_> = records
             .par_iter()
-            .map(|record| detector.detect(&record.bases))
+            .map(|record| detect(&record.bases))
             .collect();
         for (record, detection) in records.drain(..).zip(detections) {
             visit(record, detection)?;
@@ -388,7 +419,24 @@ pub(crate) fn run(args: DetectArgs) -> Result<()> {
     if args.threads == 0 {
         bail!("--threads must be positive");
     }
-    let LoadedLibrary { name, sha256, markers } = load_library(&args.library)?;
+    let LoadedLibrary { name, sha256, markers, protein } = load_library(&args.library)?;
+    let kind = match args.detector {
+        Some(kind) => kind,
+        None if markers.is_empty() => DetectorKind::Protein,
+        None if protein.is_none() => DetectorKind::Dna,
+        None => bail!("mixed marker packs require --detector dna or --detector protein"),
+    };
+    if matches!(kind, DetectorKind::Protein) {
+        if args.method != Method::Linked || args.k.is_some() || args.bait_flank != 0 || args.max_seeds != 0 {
+            bail!("DNA matching and bait export options require --detector dna");
+        }
+        let pack = protein.context("the library has no protein section")?;
+        return protein::run(args, name, sha256, pack, started);
+    }
+    if args.min_protein_orf.is_some() {
+        bail!("--min-protein-orf requires the protein detector");
+    }
+    if markers.is_empty() { bail!("the library has no DNA markers"); }
     let markers_loaded = markers.len();
     let k = args.k.unwrap_or(match args.profile {
         Profile::Hifi | Profile::Short => 17,
