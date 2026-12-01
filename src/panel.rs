@@ -40,9 +40,8 @@ const FUNGI_PANEL: &str = include_str!("../data/fungi_mito_proteins.faa");
 /// Standard genetic code, codon index = 16 * b1 + 4 * b2 + b3 with A, C, G, T = 0..3.
 const CODE: &[u8; 64] = b"KNKNTTTTRSRSIIMIQHQHPPPPRRRRLLLLEDEDAAAAGGGGVVVV*Y*YSSSS*CWCLFLF";
 
-/// An NCBI translation table as a codon table in `CODE`'s order: 1 (standard; land-plant
-/// organelles), 4 (mold mitochondrial: TGA is Trp; most fungi), 5 (invertebrate mitochondrial: TGA
-/// Trp, ATA Met, AGA/AGG Ser) or 2 (vertebrate mitochondrial: TGA Trp, ATA Met, AGA/AGG stop).
+/// An NCBI translation table in `CODE`'s order: 1 (standard), 2 (vertebrate mitochondrial),
+/// 3 (yeast mitochondrial), 4 (mold mitochondrial) or 5 (invertebrate mitochondrial).
 /// Mitochondrial genes of animals and fungi read TGA as Trp, so the standard table cuts them into
 /// pieces shorter than `min_orf`.
 pub fn genetic_code(table: u8) -> Result<[u8; 64]> {
@@ -53,16 +52,23 @@ pub fn genetic_code(table: u8) -> Result<[u8; 64]> {
     };
     match table {
         1 => {}
-        2 | 4 | 5 => {
+        2 | 3 | 4 | 5 => {
             c[at(b"TGA")] = b'W';
             if table != 4 {
                 c[at(b"ATA")] = b'M';
-                let aga = if table == 5 { b'S' } else { b'*' };
-                c[at(b"AGA")] = aga;
-                c[at(b"AGG")] = aga;
+            }
+            if table == 3 {
+                for codon in [b"CTA", b"CTC", b"CTG", b"CTT"] {
+                    c[at(codon)] = b'T';
+                }
+            }
+            if table == 2 || table == 5 {
+                let residue = if table == 5 { b'S' } else { b'*' };
+                c[at(b"AGA")] = residue;
+                c[at(b"AGG")] = residue;
             }
         }
-        other => bail!("genetic code {other} is not supported (1, 2, 4 or 5)"),
+        other => bail!("genetic code {other} is not supported (1, 2, 3, 4 or 5)"),
     }
     Ok(c)
 }
@@ -1046,7 +1052,13 @@ mod tests {
         assert_eq!(c(5, b"AGG"), residue_code(b'S'));
         assert_eq!(c(2, b"AGA"), Some(STOP));
         assert_eq!(c(1, b"AGA"), residue_code(b'R'));
-        assert!(genetic_code(3).is_err());
+        assert_eq!(c(3, b"TGA"), residue_code(b'W'));
+        assert_eq!(c(3, b"ATA"), residue_code(b'M'));
+        assert_eq!(c(3, b"AGA"), residue_code(b'R'));
+        for codon in [b"CTA", b"CTC", b"CTG", b"CTT"] {
+            assert_eq!(c(3, codon), residue_code(b'T'));
+        }
+        assert!(genetic_code(42).is_err());
     }
 
     #[test]

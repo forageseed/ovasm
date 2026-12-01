@@ -7,13 +7,29 @@ ovasm seedlib detect --library families.ovseed.json --reads candidates.fasta \
   --profile hifi --detector protein --threads 4 --out family-detection
 ```
 
-The `protein` section contains an NCBI `genetic_code` (1, 2, 4, or 5) and `families`. Each family has an `id`, a `target` (`mitochondrion`, `plastid`, or `nucleus`), and `representatives`. A representative has a donor `id` and an amino-acid `sequence` using the 20 standard residues. Family IDs are unique per target and donor IDs are unique per family. The input to detection is DNA FASTA or FASTQ, including gzip. Protein detection is an explicit diagnostic command.
+The `protein` section contains an NCBI `genetic_code` (1, 2, 3, 4 or 5) and `families`. Each family has an `id`, a `target` (`mitochondrion`, `plastid`, or `nucleus`), and `representatives`. A representative has a donor `id` and an amino-acid `sequence` using the 20 standard residues. Family IDs are unique per target and donor IDs are unique per family. The input to detection is DNA FASTA or FASTQ, including gzip. Protein detection is an explicit diagnostic command.
 
 The detector translates both strands and searches each stop-free translation. Its spaced anchors use positions 0, 1, 3, 4, 6, 7, and 9 in a ten-residue window. These positions match within the groups A, C, DENQ, FWY, G, H, ILMV, KR, P, and ST. Pairs link two distinct anchors in one frame and on one representative, with query gaps of 12–80 residues and donor gaps within three residues or ten percent of the query gap. Anchors shared across too many families are omitted from the index.
 
 The scan prioritizes representatives with distributed anchor support. It checks up to four representatives per family and translation using a local BLOSUM62 alignment with affine gaps. A qualifying alignment contains at least two separate anchor windows, pairs at least 35% of the representative's residues, and meets the score and identity thresholds in the report. `candidates.jsonl` includes unqualified candidates, the aligned intervals, family coverage, anchor span and count, and the strongest family when its score is sufficiently separated. Coordinates are zero-based half-open. A close competition or a search limit leaves the record unassigned. Multiple legitimate genes can occur on one record, so the strongest family is a diagnostic summary of the record's evidence.
 
 The default minimum translation is 80 amino acids. Use `--min-protein-orf` to inspect shorter translations down to 22 residues. Shorter reads and uncorrected reads with frameshifts can give partial evidence, which remains visible in the candidate output. The report records the library checksum, translation table, thresholds, and whether any records reached a search limit.
+
+## Format 3 uses one pack for plants, animals and fungi
+
+Format 3 replaces `protein` with `protein_profiles`. A profile is keyed by `landplants`, `metazoa` or `fungi` and holds its `families`, a `default_genetic_code`, the allowed `genetic_codes`, and optionally a set of `core_families` per organelle. A profile stores one set of peptide representatives. All allowed tables can use that set. Pick the organism's profile explicitly, and override the table when the mitochondrial annotation calls for it.
+
+```shell
+ovasm seedlib detect --library seeddb/cross-kingdom.v3.ovseed.json \
+  --reads vertebrate.fastq.gz --profile hifi --detector protein \
+  --lineage metazoa --genetic-code 2 --out family-detection
+```
+
+The shipped small pack lists table 1 for land plants, 2 and 5 for animals, and 3 and 4 for fungi. The caller supplies the lineage. The pack's default table covers a common case within that lineage, and a specimen may require an explicit table. The masks apply to internal codons during six-frame scanning. See [NCBI's translation tables](https://www.ncbi.nlm.nih.gov/Taxonomy/Utils/wprintgc.cgi#SG3).
+
+The shipped pack also carries an existing set of Poaceae DNA windows used in the Nipponbare CLR experiment. Plants have mitochondrial and plastid protein families. The animal and fungal profiles have mitochondrial families. DNA-marker validation applies to the marker panel's own taxonomic and chemistry scope.
+
+`scripts/build_cross_kingdom_ovseed.py` builds the small pack from the repository protein panels, with three representatives per family by default. Representatives cover spaced anchor keys weighted by how many training genera support them. For held-out testing, pass all held-out genera with repeated `--exclude-genus` arguments before representation selection. The output records its training panel hashes and exclusion list. The optional `--dna-library` argument incorporates a compatible existing marker array. Use the DNA detector with a validated platform marker array for CLR and mixed-technology experiments.
 
 ## DNA windows grouped by gene family
 

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::seed_detect::{is_unvetoed_seed, Detection, Detector, Hit, Marker, Method, Profile, Role};
+use crate::seeddb::Lineage;
 
 pub(crate) mod first_round;
 mod protein;
@@ -40,6 +41,12 @@ pub(crate) struct DetectArgs {
     /// Marker kind to scan. Required if the pack has both DNA and protein entries.
     #[arg(long, value_enum)]
     detector: Option<DetectorKind>,
+    /// Protein profile for a multi-lineage pack.
+    #[arg(long, value_enum)]
+    lineage: Option<Lineage>,
+    /// NCBI translation table from the selected protein profile's allowed tables.
+    #[arg(long)]
+    genetic_code: Option<u8>,
     /// Minimum length of a stop-free translation for protein-family detection (default 80 aa).
     #[arg(long)]
     min_protein_orf: Option<usize>,
@@ -75,6 +82,8 @@ struct MarkerPack {
     markers: Vec<MarkerEntry>,
     #[serde(default)]
     protein: Option<protein::Pack>,
+    #[serde(default)]
+    protein_profiles: Option<protein::Profiles>,
     #[serde(default)]
     recruit_support: RecruitSupport,
 }
@@ -190,8 +199,28 @@ struct LoadedLibrary {
     sha256: String,
     markers: Vec<Marker>,
     protein: Option<protein::Pack>,
+    protein_profiles: Option<protein::Profiles>,
     gene_families: BTreeMap<String, String>,
     recruit_support: RecruitSupport,
+}
+
+impl LoadedLibrary {
+    fn has_protein(&self) -> bool {
+        self.protein.is_some() || self.protein_profiles.is_some()
+    }
+
+    fn into_protein(
+        self,
+        lineage: Lineage,
+        genetic_code: Option<u8>,
+    ) -> Result<(protein::Pack, BTreeMap<String, BTreeSet<String>>)> {
+        if let Some(profiles) = self.protein_profiles {
+            return profiles.select(lineage, genetic_code);
+        }
+        let pack = self.protein.context("the library has no protein section")?;
+        pack.check_fixed_code(genetic_code)?;
+        Ok((pack, BTreeMap::new()))
+    }
 }
 
 fn load_library(path: &Path) -> Result<LoadedLibrary> {
@@ -201,15 +230,20 @@ fn load_library(path: &Path) -> Result<LoadedLibrary> {
     let usable = match pack.format_version {
         1 => {
             pack.protein.is_none()
+                && pack.protein_profiles.is_none()
                 && !pack.markers.is_empty()
                 && pack.markers.iter().all(|marker| marker.gene_family.is_none())
                 && pack.recruit_support == RecruitSupport::Window
         }
-        2 => pack.protein.is_some() || !pack.markers.is_empty(),
+        2 => pack.protein_profiles.is_none() && (pack.protein.is_some() || !pack.markers.is_empty()),
+        3 => pack.protein.is_none() && pack.protein_profiles.is_some(),
         _ => false,
     };
     if pack.name.trim().is_empty() || !usable {
-        bail!("expected a named format 1 DNA pack or format 2 pack with DNA or protein entries");
+        bail!("expected format 1 DNA, format 2 DNA or single protein profile, or format 3 lineage protein profiles");
+    }
+    if let Some(profiles) = &pack.protein_profiles {
+        profiles.validate()?;
     }
     let mut ids = BTreeSet::new();
     let mut markers = Vec::with_capacity(pack.markers.len());
@@ -257,6 +291,7 @@ fn load_library(path: &Path) -> Result<LoadedLibrary> {
         sha256: format!("{:x}", Sha256::digest(&bytes)),
         markers,
         protein: pack.protein,
+        protein_profiles: pack.protein_profiles,
         gene_families,
         recruit_support: pack.recruit_support,
     })
@@ -491,23 +526,29 @@ pub(crate) fn run(args: DetectArgs) -> Result<()> {
     if args.threads == 0 {
         bail!("--threads must be positive");
     }
-    let LoadedLibrary { name, sha256, markers, protein, gene_families, .. } = load_library(&args.library)?;
+    let library = load_library(&args.library)?;
     let kind = match args.detector {
         Some(kind) => kind,
-        None if markers.is_empty() => DetectorKind::Protein,
-        None if protein.is_none() => DetectorKind::Dna,
+        None if library.markers.is_empty() => DetectorKind::Protein,
+        None if !library.has_protein() => DetectorKind::Dna,
         None => bail!("mixed marker packs require --detector dna or --detector protein"),
     };
     if matches!(kind, DetectorKind::Protein) {
         if args.method != Method::Linked || args.k.is_some() || args.bait_flank != 0 || args.max_seeds != 0 {
             bail!("DNA matching and bait export options require --detector dna");
         }
-        let pack = protein.context("the library has no protein section")?;
+        if library.protein_profiles.is_some() && args.lineage.is_none() {
+            bail!("format 3 protein detection requires --lineage");
+        }
+        let name = library.name.clone();
+        let sha256 = library.sha256.clone();
+        let (pack, _) = library.into_protein(args.lineage.unwrap_or_default(), args.genetic_code)?;
         return protein::run(args, name, sha256, pack, started);
     }
-    if args.min_protein_orf.is_some() {
-        bail!("--min-protein-orf requires the protein detector");
+    if args.min_protein_orf.is_some() || args.lineage.is_some() || args.genetic_code.is_some() {
+        bail!("--min-protein-orf, --lineage and --genetic-code require the protein detector");
     }
+    let LoadedLibrary { name, sha256, markers, gene_families, .. } = library;
     if markers.is_empty() { bail!("the library has no DNA markers"); }
     let markers_loaded = markers.len();
     let k = args.k.unwrap_or(match args.profile {

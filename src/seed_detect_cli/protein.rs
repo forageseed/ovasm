@@ -14,6 +14,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::panel::{genetic_code, residue_code, STOP};
+use crate::seeddb::Lineage;
 
 use super::{scan_with, DetectArgs};
 
@@ -42,6 +43,88 @@ const VERIFY_DONORS_PER_FAMILY: usize = 4;
 pub(super) struct Pack {
     genetic_code: u8,
     families: Vec<Family>,
+}
+
+impl Pack {
+    pub(super) fn check_fixed_code(&self, requested: Option<u8>) -> Result<()> {
+        if let Some(code) = requested {
+            ensure!(
+                code == self.genetic_code,
+                "the format 2 protein section uses genetic code {}, not {}",
+                self.genetic_code,
+                code
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub(super) struct Profiles(BTreeMap<String, Profile>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    default_genetic_code: u8,
+    genetic_codes: Vec<u8>,
+    families: Vec<Family>,
+    #[serde(default)]
+    core_families: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Profiles {
+    pub(super) fn validate(&self) -> Result<()> {
+        ensure!(!self.0.is_empty(), "format 3 requires a protein profile");
+        for (name, profile) in &self.0 {
+            let lineage = [Lineage::Landplants, Lineage::Metazoa, Lineage::Fungi]
+                .into_iter()
+                .find(|lineage| lineage.name() == name.as_str())
+                .with_context(|| format!("unknown protein lineage {name:?}"))?;
+            let codes: BTreeSet<_> = profile.genetic_codes.iter().copied().collect();
+            ensure!(
+                codes.len() == profile.genetic_codes.len() && codes.contains(&profile.default_genetic_code),
+                "{name}: genetic_codes must be unique and include default_genetic_code"
+            );
+            for code in codes {
+                genetic_code(code).with_context(|| format!("{name}: validating genetic_codes"))?;
+            }
+            ensure!(!profile.families.is_empty(), "{name}: no protein families");
+            let mut present = BTreeSet::new();
+            for family in &profile.families {
+                ensure!(
+                    matches!(family.target.as_str(), "mitochondrion" | "plastid" | "nucleus")
+                        && (family.target != "plastid" || lineage.has_plastid()),
+                    "{name}: incompatible protein target {:?}", family.target
+                );
+                ensure!(
+                    !family.id.trim().is_empty() && present.insert((family.target.as_str(), family.id.as_str())),
+                    "{name}: empty or duplicate protein family {:?} for {:?}", family.id, family.target
+                );
+            }
+            for (target, ids) in &profile.core_families {
+                ensure!(matches!(target.as_str(), "mitochondrion" | "plastid") && !ids.is_empty(),
+                    "{name}: a core family group needs an organelle target and at least one family");
+                for id in ids {
+                    ensure!(present.contains(&(target.as_str(), id.as_str())),
+                        "{name}: unknown {target} core family {id:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn select(
+        mut self,
+        lineage: Lineage,
+        requested: Option<u8>,
+    ) -> Result<(Pack, BTreeMap<String, BTreeSet<String>>)> {
+        let name = lineage.name();
+        let profile = self.0.remove(name).with_context(|| format!("no protein profile for {name}"))?;
+        let code = requested.unwrap_or(profile.default_genetic_code);
+        ensure!(profile.genetic_codes.contains(&code), "{name}: genetic code {code} is not listed in the profile");
+        Ok((Pack { genetic_code: code, families: profile.families }, profile.core_families))
+    }
 }
 
 #[derive(Deserialize)]
@@ -377,7 +460,7 @@ pub(super) fn run(args: DetectArgs, name: String, sha256: String, pack: Pack, st
     drop(output);
     fs::rename(part, args.out.join("candidates.jsonl"))?;
     let report_path = args.out.join("report.json");
-    let report = serde_json::json!({
+    let mut report = serde_json::json!({
         "format_version": 2, "tool": "ovasm seedlib detect", "detector": "protein",
         "library": name, "library_path": args.library, "library_sha256": sha256,
         "reads": args.reads, "profile": args.profile, "genetic_code": code, "threads": args.threads,
@@ -388,6 +471,9 @@ pub(super) fn run(args: DetectArgs, name: String, sha256: String, pack: Pack, st
         "counts": {"reads_scanned": reads, "candidate_reads": candidates, "assigned_reads": calls, "truncated_reads": truncated},
         "elapsed_seconds": started.elapsed().as_secs_f64(), "peak_rss_mb": crate::recruit::peak_rss_mb(),
     });
+    if let Some(lineage) = args.lineage {
+        report["selected_lineage"] = serde_json::json!(lineage.name());
+    }
     let mut output = BufWriter::new(File::create(&report_path)?);
     serde_json::to_writer_pretty(&mut output, &report)?;
     writeln!(output)?;
@@ -411,6 +497,36 @@ mod tests {
             id: id.into(), target: "mitochondrion".into(),
             representatives: vec![Representative { id: "donor".into(), sequence: DONOR.into() }],
         }
+    }
+
+    #[test]
+    fn lineage_profiles_select_only_their_declared_translation_tables() {
+        let source = serde_json::json!({
+            "metazoa": {
+                "default_genetic_code": 5,
+                "genetic_codes": [2, 5],
+                "families": [{"id": "cox1", "target": "mitochondrion",
+                              "representatives": [{"id": "donor", "sequence": DONOR}]}],
+                "core_families": {"mitochondrion": ["cox1"]}
+            },
+            "fungi": {
+                "default_genetic_code": 4,
+                "genetic_codes": [3, 4],
+                "families": [{"id": "cox1", "target": "mitochondrion",
+                              "representatives": [{"id": "donor", "sequence": DONOR}]}]
+            }
+        });
+        let load = || serde_json::from_value::<Profiles>(source.clone()).unwrap();
+        load().validate().unwrap();
+        let (default, core) = load().select(Lineage::Metazoa, None).unwrap();
+        assert_eq!(default.genetic_code, 5);
+        assert!(core["mitochondrion"].contains("cox1"));
+        assert_eq!(load().select(Lineage::Fungi, Some(3)).unwrap().0.genetic_code, 3);
+        assert!(load().select(Lineage::Metazoa, Some(4)).is_err());
+        assert!(load().select(Lineage::Landplants, None).is_err());
+        let mut invalid = source.clone();
+        invalid["metazoa"]["core_families"]["mitochondrion"] = serde_json::json!(["other"]);
+        assert!(serde_json::from_value::<Profiles>(invalid).unwrap().validate().is_err());
     }
 
     fn dna(protein: impl IntoIterator<Item = u8>) -> Vec<u8> {
