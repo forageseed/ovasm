@@ -77,9 +77,22 @@ struct Profile {
     families: Vec<Family>,
     #[serde(default)]
     core_families: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    bootstrap_seeds: BTreeMap<String, Vec<BootstrapSeed>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BootstrapSeed {
+    pub(super) accession: String,
+    pub(super) sequence: String,
 }
 
 impl Profiles {
+    pub(super) fn bootstrap_seeds(&self, lineage: Lineage) -> Result<&BTreeMap<String, Vec<BootstrapSeed>>> {
+        Ok(&self.0.get(lineage.name()).with_context(|| format!("no protein profile for {}", lineage.name()))?.bootstrap_seeds)
+    }
+
     pub(super) fn translation_code(&self, lineage: Lineage, requested: Option<u8>) -> Result<u8> {
         let name = lineage.name();
         let profile = self.0.get(name).with_context(|| format!("no protein profile for {name}"))?;
@@ -91,9 +104,7 @@ impl Profiles {
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(!self.0.is_empty(), "format 3 requires a protein profile");
         for (name, profile) in &self.0 {
-            let lineage = [Lineage::Landplants, Lineage::Metazoa, Lineage::Fungi]
-                .into_iter()
-                .find(|lineage| lineage.name() == name.as_str())
+            let lineage = Lineage::from_name(name)
                 .with_context(|| format!("unknown protein lineage {name:?}"))?;
             let codes: BTreeSet<_> = profile.genetic_codes.iter().copied().collect();
             ensure!(
@@ -122,6 +133,24 @@ impl Profiles {
                 for id in ids {
                     ensure!(present.contains(&(target.as_str(), id.as_str())),
                         "{name}: unknown {target} core family {id:?}");
+                }
+            }
+            for (target, seeds) in &profile.bootstrap_seeds {
+                ensure!(
+                    !seeds.is_empty() && present.iter().any(|(value, _)| *value == target.as_str()),
+                    "{name}: bootstrap seeds need a matching organelle protein profile"
+                );
+                ensure!(matches!(target.as_str(), "mitochondrion" | "plastid"),
+                        "{name}: invalid bootstrap target {target:?}");
+                let mut accessions = BTreeSet::new();
+                for seed in seeds {
+                    ensure!(
+                        !seed.accession.is_empty()
+                            && seed.accession.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+                            && accessions.insert(seed.accession.as_str())
+                            && seed.sequence.len() >= 31 && seed.sequence.bytes().all(|byte| b"ACGT".contains(&byte)),
+                        "{name}: invalid or duplicate {target} bootstrap seed {:?}", seed.accession
+                    );
                 }
             }
         }
@@ -463,7 +492,7 @@ impl Detector {
     }
 
     fn with_lineage(mut self, lineage: Option<Lineage>) -> Self {
-        self.require_significance = matches!(lineage, Some(Lineage::Metazoa | Lineage::Fungi));
+        self.require_significance = lineage.is_some_and(|value| value != Lineage::Landplants);
         self
     }
 
@@ -836,6 +865,30 @@ mod tests {
         let mut invalid = source.clone();
         invalid["metazoa"]["core_families"]["mitochondrion"] = serde_json::json!(["other"]);
         assert!(serde_json::from_value::<Profiles>(invalid).unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn alveolate_v4_profile_accepts_three_core_families_and_organelle_seeds() {
+        let source = serde_json::json!({
+            "alveolata": {
+                "default_genetic_code": 4,
+                "genetic_codes": [1, 4, 11],
+                "families": ["cob", "cox1", "cox3"].map(|id| serde_json::json!({
+                    "id": id, "target": "mitochondrion",
+                    "representatives": [{"id": "donor", "sequence": DONOR}]
+                })),
+                "core_families": {"mitochondrion": ["cob", "cox1", "cox3"]},
+                "bootstrap_seeds": {"mitochondrion": [{
+                    "accession": "test.1:cob", "sequence": "ACGT".repeat(20)
+                }]}
+            }
+        });
+        let profiles: Profiles = serde_json::from_value(source).unwrap();
+        profiles.validate().unwrap();
+        assert!(profiles.bootstrap_seeds(Lineage::Alveolata).unwrap().contains_key("mitochondrion"));
+        let (pack, core) = profiles.select(Lineage::Alveolata, None).unwrap();
+        assert_eq!(pack.genetic_code, 4);
+        assert_eq!(core["mitochondrion"], BTreeSet::from(["cob".into(), "cox1".into(), "cox3".into()]));
     }
 
     fn dna(protein: impl IntoIterator<Item = u8>) -> Vec<u8> {

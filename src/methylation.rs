@@ -648,6 +648,7 @@ pub fn auto_ingest_max_cg_methylation(
                 None
             }
         }
+        _ => None,
     }
 }
 
@@ -1957,6 +1958,7 @@ enum EpigeneticRegime {
     InvertebrateMosaicCpg,
     InvertebrateUnmethylated,
     FungiVariable5mC,
+    Unclassified,
 }
 
 impl EpigeneticRegime {
@@ -1967,6 +1969,7 @@ impl EpigeneticRegime {
             Self::InvertebrateMosaicCpg => "invertebrate_mosaic_cpg",
             Self::InvertebrateUnmethylated => "invertebrate_unmethylated",
             Self::FungiVariable5mC => "fungi_variable_5mc",
+            Self::Unclassified => "unclassified",
         }
     }
 
@@ -1987,6 +1990,7 @@ impl EpigeneticRegime {
             Self::FungiVariable5mC => {
                 "Fungal regime: repeat-targeted 5mC varies across clades (present in Neurospora/Basidiomycota, absent in Saccharomycotina); CG-only filter applied."
             }
+            Self::Unclassified => "No lineage-specific automatic methylation threshold is available.",
         }
     }
 }
@@ -2027,6 +2031,7 @@ fn infer_epigenetic_regime(
                 EpigeneticRegime::InvertebrateUnmethylated
             }
         }
+        _ => EpigeneticRegime::Unclassified,
     }
 }
 
@@ -2066,6 +2071,7 @@ fn parse_cg_threshold_policy(
                 (0.55, "auto_unmethylated_clade_guard")
             }
             EpigeneticRegime::FungiVariable5mC => ((baseline + 0.28).clamp(0.35, 0.55), "auto_fungi"),
+            EpigeneticRegime::Unclassified => return Ok(None),
         };
         return Ok(Some((thr, tag)));
     }
@@ -2359,7 +2365,7 @@ pub fn run_methylation(args: &MethylationArgs) -> Result<Value> {
 
     let primary_contexts = match args.lineage {
         crate::seeddb::Lineage::Landplants => json!(["CG", "CHG", "CHH", "6mA"]),
-        crate::seeddb::Lineage::Metazoa | crate::seeddb::Lineage::Fungi => json!(["CG", "6mA"]),
+        _ => json!(["CG", "6mA"]),
     };
 
     let report = json!({

@@ -40,41 +40,36 @@ const FUNGI_PANEL: &str = include_str!("../data/fungi_mito_proteins.faa");
 /// Standard genetic code, codon index = 16 * b1 + 4 * b2 + b3 with A, C, G, T = 0..3.
 const CODE: &[u8; 64] = b"KNKNTTTTRSRSIIMIQHQHPPPPRRRRLLLLEDEDAAAAGGGGVVVV*Y*YSSSS*CWCLFLF";
 
-/// An NCBI translation table in `CODE`'s order: 1 (standard), 2 (vertebrate mitochondrial),
-/// 3 (yeast mitochondrial), 4 (mold/coelenterate mitochondrial), 5 (invertebrate mitochondrial),
-/// or 9 (echinoderm/flatworm mitochondrial).
-/// Mitochondrial genes of animals and fungi read TGA as Trp, so the standard table cuts them into
-/// pieces shorter than `min_orf`.
-pub fn genetic_code(table: u8) -> Result<[u8; 64]> {
-    let mut c = *CODE;
-    let at = |s: &[u8; 3]| {
-        let b = |x: u8| b"ACGT".iter().position(|&y| y == x).unwrap();
-        16 * b(s[0]) + 4 * b(s[1]) + b(s[2])
-    };
-    match table {
-        1 => {}
-        2 | 3 | 4 | 5 | 9 => {
-            c[at(b"TGA")] = b'W';
-            if matches!(table, 2 | 3 | 5) {
-                c[at(b"ATA")] = b'M';
-            }
-            if table == 3 {
-                for codon in [b"CTA", b"CTC", b"CTG", b"CTT"] {
-                    c[at(codon)] = b'T';
-                }
-            }
-            if matches!(table, 2 | 5 | 9) {
-                let residue = if table == 2 { b'*' } else { b'S' };
-                c[at(b"AGA")] = residue;
-                c[at(b"AGG")] = residue;
-            }
-            if table == 9 {
-                c[at(b"AAA")] = b'N';
-            }
+/// NCBI wprintgc tables in their published T,C,A,G order, including initiation
+/// and termination annotations. Reads are translated as fragments of a CDS,
+/// so a possible initiator has its ordinary residue until a CDS start is known.
+pub(crate) const NCBI_GENETIC_CODES: &str = include_str!("../data/ncbi-organelle-genetic-codes.tsv");
+
+pub(crate) fn genetic_code_annotations(table: u8) -> Result<([u8; 64], [u8; 64])> {
+    let mut amino = [0; 64];
+    let mut starts_and_stops = [0; 64];
+    let to_acgt = [3, 1, 0, 2];
+    for row in NCBI_GENETIC_CODES.lines().filter(|row| !row.starts_with('#')) {
+        let mut cols = row.split('\t');
+        if cols.next().and_then(|v| v.parse::<u8>().ok()) != Some(table) {
+            continue;
         }
-        other => bail!("genetic code {other} is not supported (1, 2, 3, 4, 5 or 9)"),
+        let aa = cols.next().expect("NCBI amino-acid row").as_bytes();
+        let starts = cols.next().expect("NCBI start/stop row").as_bytes();
+        assert_eq!((aa.len(), starts.len()), (64, 64));
+        for source in 0..64 {
+            let index = 16 * to_acgt[source / 16] + 4 * to_acgt[source / 4 % 4] + to_acgt[source % 4];
+            amino[index] = aa[source];
+            starts_and_stops[index] = starts[source];
+        }
+        return Ok((amino, starts_and_stops));
     }
-    Ok(c)
+    bail!("unsupported NCBI genetic code {table}")
+}
+
+/// Translate codons in A,C,G,T index order without assuming a CDS start site.
+pub fn genetic_code(table: u8) -> Result<[u8; 64]> {
+    Ok(genetic_code_annotations(table)?.0)
 }
 pub(crate) const STOP: u8 = 20;
 const RESIDUES: &[u8; 20] = b"ACDEFGHIKLMNPQRSTVWY";

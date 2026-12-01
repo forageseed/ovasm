@@ -49,7 +49,7 @@ pub const MIN_RECRUITED_BASES: u64 = 100_000;
 pub fn min_recruited_bases(lineage: crate::seeddb::Lineage) -> u64 {
     match lineage {
         crate::seeddb::Lineage::Landplants => MIN_RECRUITED_BASES,
-        crate::seeddb::Lineage::Metazoa | crate::seeddb::Lineage::Fungi => 30_000,
+        _ => 30_000,
     }
 }
 
@@ -4712,8 +4712,10 @@ fn assemble_organelle(
         Some(ComponentFilter::other_organelle(organelle)?)
     } else if cfg.prune_gene_free && organelle == "mitochondrion" {
         Some(ComponentFilter::gene_free(organelle, cfg.seed_lineage.name(), !cfg.shallow_seeds)?)
-    } else {
+    } else if cfg.seed_lineage.has_builtin() {
         Some(ComponentFilter::safety_net(organelle, cfg.seed_lineage.name(), !cfg.shallow_seeds)?)
+    } else {
+        None
     };
     let start = match cfg.read_type {
         ReadType::Hifi => cfg.assemble_k.or_else(|| start_k(&recruited.recruitment)),
@@ -5828,7 +5830,7 @@ fn validate(cfg: &RunConfig) -> Result<()> {
     }
     // Only lineages with a plastid need the competing seed: an animal or fungal mitochondrion
     // has no plastid genome to run into.
-    if wanted.len() == 1 && !cfg.single_seed && cfg.seed_lineage.has_plastid() {
+    if wanted.len() == 1 && !cfg.single_seed && cfg.seed_lineage == crate::seeddb::Lineage::Landplants {
         let other = other_organelle(wanted[0]);
         if !cfg.seeds.contains_key(other) {
             bail!(

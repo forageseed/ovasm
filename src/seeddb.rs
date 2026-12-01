@@ -25,7 +25,7 @@ const METAZOA_MANIFEST: &[u8] = include_bytes!("../seeddb/metazoa.manifest.json"
 const FUNGI_MITOCHONDRION: &[u8] = include_bytes!("../seeddb/fungi.mitochondrion.fasta");
 const FUNGI_MANIFEST: &[u8] = include_bytes!("../seeddb/fungi.manifest.json");
 
-/// Which built-in seed library seeds the organelles without `--seeds`.
+/// Taxonomic group used to select the seed library or an explicit .ovseed profile.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Lineage {
     /// Land plants: 16 mitochondria and 44 plastids.
@@ -38,14 +38,39 @@ pub enum Lineage {
     /// Fungi: 19 RefSeq mitochondria, Blastocladiomycota to Basidiomycota.
     #[value(alias = "fungus", alias = "2")]
     Fungi,
+    /// Green algae.
+    Chlorophyta,
+    /// Red algae.
+    Rhodophyta,
+    /// Diatoms, brown algae and other stramenopiles.
+    Stramenopiles,
+    /// Ciliates, dinoflagellates and other alveolates.
+    Alveolata,
+    /// Amoebozoa and other eukaryotes without a dedicated profile.
+    #[value(name = "amoebozoa_other", alias = "amoebozoa-other")]
+    AmoebozoaOther,
 }
 
 impl Lineage {
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Landplants, Self::Metazoa, Self::Fungi, Self::Chlorophyta, Self::Rhodophyta,
+        Self::Stramenopiles, Self::Alveolata, Self::AmoebozoaOther,
+    ];
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|lineage| lineage.name() == name)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Lineage::Landplants => "landplants",
             Lineage::Metazoa => "metazoa",
             Lineage::Fungi => "fungi",
+            Lineage::Chlorophyta => "chlorophyta",
+            Lineage::Rhodophyta => "rhodophyta",
+            Lineage::Stramenopiles => "stramenopiles",
+            Lineage::Alveolata => "alveolata",
+            Lineage::AmoebozoaOther => "amoebozoa_other",
         }
     }
 
@@ -53,20 +78,27 @@ impl Lineage {
         match self {
             Lineage::Landplants => VERSION,
             Lineage::Metazoa | Lineage::Fungi => LINEAGE_VERSION,
+            _ => "explicit-ovseed",
         }
     }
 
-    /// Whether the library holds plastid seeds (animals and fungi have no plastid).
-    pub fn has_plastid(self) -> bool {
-        self.fasta("plastid").is_some()
+    pub(crate) fn has_builtin(self) -> bool {
+        matches!(self, Self::Landplants | Self::Metazoa | Self::Fungi)
     }
 
-    fn manifest(self) -> &'static [u8] {
-        match self {
+    /// Whether this profile may contain plastid seeds. Some groups mix lineages
+    /// with and without plastids, so the selected library still has the final say.
+    pub fn has_plastid(self) -> bool {
+        !matches!(self, Self::Metazoa | Self::Fungi)
+    }
+
+    fn manifest(self) -> Option<&'static [u8]> {
+        Some(match self {
             Lineage::Landplants => MANIFEST,
             Lineage::Metazoa => METAZOA_MANIFEST,
             Lineage::Fungi => FUNGI_MANIFEST,
-        }
+            _ => return None,
+        })
     }
 
     pub(crate) fn fasta(self, organelle: &str) -> Option<(&'static str, &'static [u8])> {
@@ -116,6 +148,10 @@ pub fn fill_missing(
         if lineage.fasta(organelle).is_some() {
             missing.push(organelle);
         } else if asked.contains(&organelle) {
+            if !lineage.has_builtin() {
+                bail!("{} needs an explicit --ovseed package with {organelle} seeds or --seeds {organelle}=PATH",
+                      lineage.name());
+            }
             bail!(
                 "the built-in {} seed library has no {organelle} seeds: give --seeds \
                  {organelle}=PATH, or --organelle mitochondrion",
@@ -138,8 +174,9 @@ pub fn write(
     organelles: &[&str],
     lineage: Lineage,
 ) -> Result<BTreeMap<String, Vec<PathBuf>>> {
+    let manifest = lineage.manifest().with_context(|| format!("{} has no embedded seed library", lineage.name()))?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    fs::write(dir.join("manifest.json"), lineage.manifest())
+    fs::write(dir.join("manifest.json"), manifest)
         .with_context(|| format!("writing {}", dir.join("manifest.json").display()))?;
     let mut written: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for organelle in organelles {
@@ -201,7 +238,7 @@ mod tests {
     #[test]
     fn every_manifest_matches_its_compiled_in_files_and_version() {
         for lineage in [Lineage::Landplants, Lineage::Metazoa, Lineage::Fungi] {
-            let manifest: serde_json::Value = serde_json::from_slice(lineage.manifest()).unwrap();
+            let manifest: serde_json::Value = serde_json::from_slice(lineage.manifest().unwrap()).unwrap();
             assert_eq!(manifest["version"], lineage.version());
             for organelle in ["mitochondrion", "plastid"] {
                 let Some((name, bytes)) = lineage.fasta(organelle) else {

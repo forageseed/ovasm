@@ -1961,6 +1961,11 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
     // (`pipeline::run` passes the first, as `choose_assemble_k` does). Without one the node depth
     // of corrected noisy reads is their error nodes' (Nipponbare ONT plastid: 8x where the
     // sequence stood at 430x, min count 1, 833 unitigs, 46% explained)
+    if let Some(pack) = &o.ovseed {
+        crate::seed_detect_cli::fill_ovseed_bootstraps(
+            pack, &mut seeds, &o.out.join("seeds"), single, o.single_seed, o.lineage,
+        )?;
+    }
     let builtin = crate::seeddb::fill_missing(
         &mut seeds,
         &o.out.join("seeds"),

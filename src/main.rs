@@ -1109,8 +1109,8 @@ const PROTEIN_SEED_PASSES_SMALL_MITO: usize = 3;
 /// (0.9996) after 60.
 fn protein_seed_passes(lineage: seeddb::Lineage) -> Option<usize> {
     match lineage {
-        seeddb::Lineage::Landplants => None,
         seeddb::Lineage::Metazoa | seeddb::Lineage::Fungi => Some(PROTEIN_SEED_PASSES_SMALL_MITO),
+        _ => None,
     }
 }
 
@@ -1122,7 +1122,7 @@ fn protein_seed_passes(lineage: seeddb::Lineage) -> Option<usize> {
 /// mitochondrial, assembled into the 16,785 bp circle beside 24 gene-free nuclear pieces of 143 kb,
 /// all kept while the filter followed the pass count (more than one).
 fn prune_gene_free(lineage: seeddb::Lineage, protein_seeds_used: bool) -> bool {
-    protein_seeds_used && !matches!(lineage, seeddb::Lineage::Landplants)
+    protein_seeds_used && matches!(lineage, seeddb::Lineage::Metazoa | seeddb::Lineage::Fungi)
 }
 
 fn seed_organelle(name: &str) -> &str {
@@ -1451,6 +1451,9 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
             }
         }
         let dir = args.out.join("seeds");
+        if let Some(pack) = &args.ovseed {
+            seed_detect_cli::fill_ovseed_bootstraps(pack, &mut seeds, &dir, single, args.single_seed, args.lineage)?;
+        }
         builtin_seeds =
             seeddb::fill_missing(&mut seeds, &dir, single, args.single_seed, args.lineage)?;
         if !builtin_seeds.is_empty() {
@@ -2717,21 +2720,20 @@ fn load_panel(
     k: usize,
     exclude: &[String],
 ) -> Result<panel::Panel> {
-    let builtin = panel::Panel::for_lineage(lineage.name(), k, exclude)?;
     let panel = match file {
         Some(f) => {
             let text =
                 std::fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))?;
             let default = match lineage {
-                seeddb::Lineage::Landplants => 1,
                 seeddb::Lineage::Metazoa => 5,
-                seeddb::Lineage::Fungi => 4,
+                seeddb::Lineage::Fungi | seeddb::Lineage::Alveolata => 4,
+                _ => 1,
             };
             panel::Panel::parse(&text, k, exclude)?
                 .with_code(default)?
                 .with_max_evalue(panel::Panel::lineage_max_evalue(lineage.name()))
         }
-        None => builtin,
+        None => panel::Panel::for_lineage(lineage.name(), k, exclude)?,
     };
     match code {
         Some(t) => panel.with_code(t),

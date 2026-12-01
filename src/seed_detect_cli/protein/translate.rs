@@ -72,6 +72,44 @@ impl Codons {
     }
 }
 
+#[cfg(test)]
+mod ncbi_tests {
+    use super::*;
+    use crate::evidence::revcomp;
+    use crate::panel::{genetic_code, genetic_code_annotations, NCBI_GENETIC_CODES};
+
+    #[test]
+    fn every_ncbi_codon_matches_both_strands_and_start_stop_annotations() {
+        let mut tables = Vec::new();
+        for row in NCBI_GENETIC_CODES.lines().filter(|row| !row.starts_with('#')) {
+            let parts: Vec<_> = row.split('\t').collect();
+            let [id, aas, starts, b1, b2, b3] = parts.as_slice() else {
+                panic!("invalid NCBI genetic code fixture: {row}");
+            };
+            let id: u8 = id.parse().unwrap();
+            tables.push(id);
+            let codons = Codons::new(genetic_code(id).unwrap());
+            let (amino, annotations) = genetic_code_annotations(id).unwrap();
+            let mut seen = std::collections::BTreeSet::new();
+            let index = |base| b"ACGT".iter().position(|&b| b == base).unwrap();
+            for position in 0..64 {
+                let triplet = [b1.as_bytes()[position], b2.as_bytes()[position], b3.as_bytes()[position]];
+                assert!(seen.insert(triplet));
+                let at = 16 * index(triplet[0]) + 4 * index(triplet[1]) + index(triplet[2]);
+                let aa = aas.as_bytes()[position];
+                let annotation = starts.as_bytes()[position];
+                let expected = residue_code(aa).unwrap_or(STOP);
+                assert_eq!(amino[at], aa, "table {id}, codon {triplet:?}");
+                assert_eq!(annotations[at], annotation, "table {id}, start/stop {triplet:?}");
+                assert_eq!(expected == STOP, annotation == b'*');
+                assert_eq!(codons.frame(&triplet, 0, false).collect::<Vec<_>>(), [expected]);
+                assert_eq!(codons.frame(&revcomp(&triplet), 0, true).collect::<Vec<_>>(), [expected]);
+            }
+        }
+        assert_eq!(tables, [1, 2, 3, 4, 5, 6, 9, 11, 13, 14, 16, 21, 22, 23, 24, 32, 33]);
+    }
+}
+
 /// The same six oriented frames for both plant long-read detectors.
 pub(super) struct Frames {
     residues: Vec<u8>,

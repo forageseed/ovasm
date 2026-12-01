@@ -316,6 +316,39 @@ fn load_library(path: &Path) -> Result<LoadedLibrary> {
     })
 }
 
+/// Materialize compact nucleotide seeds only for missing targets of an
+/// explicitly selected profile that has no built-in FASTA library.
+pub(crate) fn fill_ovseed_bootstraps(
+    pack: &Path,
+    seeds: &mut BTreeMap<String, Vec<PathBuf>>,
+    dir: &Path,
+    single: Option<&str>,
+    single_seed: bool,
+    lineage: Lineage,
+) -> Result<()> {
+    if lineage.has_builtin() {
+        return Ok(());
+    }
+    let library = load_library(pack)?;
+    let profiles = library.protein_profiles.as_ref().context("expanded lineages need lineage profiles")?;
+    let bootstrap = profiles.bootstrap_seeds(lineage)?;
+    for (target, records) in bootstrap {
+        if seeds.contains_key(target) || (single_seed && single.is_some_and(|wanted| wanted != target.as_str())) {
+            continue;
+        }
+        fs::create_dir_all(dir)?;
+        let path = dir.join(format!("ovseed.{target}.fasta"));
+        let mut out = BufWriter::new(fs::File::create(&path)?);
+        for record in records {
+            writeln!(out, ">{}", record.accession)?;
+            writeln!(out, "{}", record.sequence)?;
+        }
+        out.flush()?;
+        seeds.insert(target.clone(), vec![path]);
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 struct Candidate<'a> {
     file_index: usize,

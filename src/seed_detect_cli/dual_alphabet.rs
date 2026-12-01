@@ -38,15 +38,16 @@ pub(super) fn validate_membership(motifs: &[ProfileMotif]) -> Result<()> {
         );
         let mut lineages = BTreeSet::new();
         ensure!(!motif.lineages.is_empty(), "motif pair {id:?} has no lineage");
-        for lineage in &motif.lineages {
+        for name in &motif.lineages {
+            let lineage = Lineage::from_name(name)
+                .with_context(|| format!("invalid lineage {name:?} in motif pair {id:?}"))?;
             ensure!(
-                matches!(lineage.as_str(), "landplants" | "metazoa" | "fungi")
-                    && lineages.insert(lineage),
-                "invalid or duplicate lineage {lineage:?} in motif pair {id:?}"
+                lineages.insert(name),
+                "duplicate lineage {name:?} in motif pair {id:?}"
             );
             ensure!(
-                motif.pair.target != "plastid" || lineage == "landplants",
-                "plastid motif pair {id:?} is incompatible with {lineage}"
+                motif.pair.target != "plastid" || lineage.has_plastid(),
+                "plastid motif pair {id:?} is incompatible with {name}"
             );
         }
     }
