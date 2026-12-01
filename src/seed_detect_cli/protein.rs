@@ -869,14 +869,15 @@ mod tests {
 
     #[test]
     fn alveolate_v4_profile_accepts_three_core_families_and_organelle_seeds() {
+        let families = ["cob", "cox1", "cox3"].map(|id| serde_json::json!({
+            "id": id, "target": "mitochondrion",
+            "representatives": [{"id": "donor", "sequence": DONOR}]
+        }));
         let source = serde_json::json!({
             "alveolata": {
                 "default_genetic_code": 4,
                 "genetic_codes": [1, 4, 11],
-                "families": ["cob", "cox1", "cox3"].map(|id| serde_json::json!({
-                    "id": id, "target": "mitochondrion",
-                    "representatives": [{"id": "donor", "sequence": DONOR}]
-                })),
+                "families": families,
                 "core_families": {"mitochondrion": ["cob", "cox1", "cox3"]},
                 "bootstrap_seeds": {"mitochondrion": [{
                     "accession": "test.1:cob", "sequence": "ACGT".repeat(20)
