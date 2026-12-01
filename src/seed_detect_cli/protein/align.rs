@@ -75,6 +75,18 @@ pub(super) struct Workspace {
 
 impl Workspace {
     pub(super) fn local(&mut self, query: &[u8], family: &[u8]) -> Alignment {
+        self.align(query.iter().copied(), family)
+    }
+
+    pub(super) fn reversed_local(&mut self, query: &[u8], family: &[u8]) -> Alignment {
+        self.align(query.iter().rev().copied(), family)
+    }
+
+    fn align(
+        &mut self,
+        query: impl ExactSizeIterator<Item = u8>,
+        family: &[u8],
+    ) -> Alignment {
         // The verifier's cell budget bounds the query length. A pair consumes
         // one family residue and the representative length limit bounds both counts.
         debug_assert!(query.len() <= u32::MAX as usize && family.len() <= u16::MAX as usize);
@@ -85,7 +97,7 @@ impl Workspace {
         self.vertical.fill(zero);
         let mut best = zero;
         let mut end = (0, 0);
-        for (query_pos, &query_aa) in query.iter().enumerate() {
+        for (query_pos, query_aa) in query.enumerate() {
             let substitutions = &BLOSUM62[query_aa as usize];
             let mut diagonal = zero;
             let mut left = zero;

@@ -231,13 +231,47 @@ struct Hit {
     anchor_span_aa: usize,
     anchor_blocks: usize,
     score: i32,
+    composition_control: Option<CompositionControl>,
     qualifies: bool,
+}
+
+#[derive(Serialize)]
+struct CompositionControl {
+    reversed_score: i32,
+    reversed_paired_residues: usize,
+    reversed_identical_residues: usize,
+    rejects: bool,
+}
+
+fn score_lead(score: i32) -> i32 {
+    (score / 10).max(12)
 }
 
 impl Hit {
     fn rank(&self) -> (bool, i32, usize, usize, usize) {
         (self.qualifies, self.score, 10_000 * self.paired_residues / self.family_length,
          self.anchor_blocks, self.anchor_span_aa)
+    }
+
+    fn at_same_locus(&self, other: &Hit) -> bool {
+        let [a, b] = self.read_interval;
+        let [c, d] = other.read_interval;
+        let overlap = b.min(d).saturating_sub(a.max(c));
+        overlap > 0 && 2 * overlap >= (b - a).min(d - c)
+    }
+
+    fn wins_locally(&self, hits: &[Hit]) -> bool {
+        self.qualifies && !hits.iter().any(|other| {
+            let different_source = self.target != other.target;
+            let partial_source_rival = different_source && other.anchor_blocks >= 2
+                && other.paired_residues > 0
+                && 100 * other.identical_residues >= MIN_IDENTITY * other.paired_residues
+                && !other.composition_control.as_ref().is_some_and(|control| control.rejects);
+            (different_source || self.family != other.family)
+                && (other.qualifies || partial_source_rival)
+                && self.at_same_locus(other)
+                && self.score - other.score < score_lead(self.score)
+        })
     }
 }
 
@@ -299,10 +333,6 @@ impl Detector {
     }
 
     fn detect(&self, read: &[u8], min_orf: usize) -> Detection {
-        self.detect_loci(read, min_orf, false)
-    }
-
-    fn detect_loci(&self, read: &[u8], min_orf: usize, retain_loci: bool) -> Detection {
         let mut budget = Budget::default();
         let mut hits = BTreeMap::new();
         let mut truncated = false;
@@ -319,7 +349,7 @@ impl Detector {
                     }
                     if residues.len() >= min_orf {
                         let orf = Orf { residues: &residues, start, frame, reverse, read_len: read.len() };
-                        if self.scan_orf(orf, &mut hits, &mut budget, retain_loci).is_none() {
+                        if self.scan_orf(orf, &mut hits, &mut budget).is_none() {
                             truncated = true;
                             break 'strands;
                         }
@@ -338,9 +368,8 @@ impl Detector {
     fn scan_orf(
         &self,
         orf: Orf<'_>,
-        hits: &mut BTreeMap<(usize, Option<(bool, usize)>), Hit>,
+        hits: &mut BTreeMap<(usize, bool, usize), Hit>,
         budget: &mut Budget,
-        retain_loci: bool,
     ) -> Option<()> {
         let mut by_donor: BTreeMap<usize, Vec<Anchor>> = BTreeMap::new();
         for (query, key) in motifs(orf.residues) {
@@ -368,7 +397,7 @@ impl Detector {
             nominations.sort_by_key(|item| Reverse((item.anchor_span_permyriad, item.pairs.len())));
             for item in nominations.iter().take(VERIFY_DONORS_PER_FAMILY) {
                 let hit = self.verify(&orf, &self.donors[item.donor], &item.pairs, budget)?;
-                let key = (family, retain_loci.then_some((orf.reverse, orf.start)));
+                let key = (family, orf.reverse, orf.start);
                 if hits.get(&key).map_or(true, |old| hit.rank() > old.rank()) {
                     hits.insert(key, hit);
                 }
@@ -406,9 +435,28 @@ impl Detector {
         }
         let anchor_span_aa = positions.first().zip(positions.last()).map_or(0,
             |(first, last)| last - first + PATTERN_WIDTH);
-        let qualifies = anchor_blocks >= 2 && alignment.score >= MIN_SCORE
-            && 100 * alignment.paired >= MIN_COVERAGE * family_length
+        let credible = anchor_blocks >= 2 && alignment.score >= MIN_SCORE
             && 100 * alignment.identical >= MIN_IDENTITY * alignment.paired;
+        let required_pairs = (MIN_COVERAGE * family_length).div_ceil(100);
+        // Reverse only the translated interval that supplied the forward score.
+        // Its residue composition remains intact, including low-complexity runs,
+        // and the control cannot borrow a different gene elsewhere on the read.
+        let composition_control = credible.then(|| {
+            let reversed = budget.alignment.reversed_local(
+                &orf.residues[query_start..query_end], &donor.sequence,
+            );
+            let plausible = reversed.score >= MIN_SCORE
+                && reversed.paired >= required_pairs.min(alignment.paired)
+                && 100 * reversed.identical >= MIN_IDENTITY * reversed.paired;
+            CompositionControl {
+                reversed_score: reversed.score,
+                reversed_paired_residues: reversed.paired,
+                reversed_identical_residues: reversed.identical,
+                rejects: plausible && alignment.score - reversed.score < score_lead(alignment.score),
+            }
+        });
+        let qualifies = alignment.paired >= required_pairs
+            && composition_control.as_ref().is_some_and(|control| !control.rejects);
         let (family, target) = &self.families[donor.family];
         Some(Hit {
             family: family.clone(), target: target.clone(), representative: donor.id.clone(),
@@ -417,7 +465,7 @@ impl Detector {
             family_interval_aa: [alignment.family_start, alignment.family_end], family_length,
             paired_residues: alignment.paired, identical_residues: alignment.identical,
             family_coverage: alignment.paired as f64 / family_length as f64,
-            anchor_blocks, anchor_span_aa, score: alignment.score, qualifies,
+            anchor_blocks, anchor_span_aa, score: alignment.score, composition_control, qualifies,
         })
     }
 }
@@ -443,11 +491,9 @@ fn linked_pairs(anchors: &[Anchor], budget: &mut Budget) -> Option<Vec<(Anchor, 
 }
 
 fn unique_family(hits: &[Hit]) -> Option<&Hit> {
-    let best = hits.first().filter(|hit| hit.qualifies)?;
-    if let Some(other) = hits.get(1).filter(|hit| hit.qualifies) {
-        if best.score - other.score < (best.score / 10).max(12) { return None; }
-    }
-    Some(best)
+    let mut winners = hits.iter().filter(|hit| hit.wins_locally(hits));
+    let best = winners.next()?;
+    winners.all(|other| other.target == best.target).then_some(best)
 }
 
 pub(super) fn run(args: DetectArgs, name: String, sha256: String, pack: Pack, started: Instant) -> Result<()> {
@@ -488,6 +534,7 @@ pub(super) fn run(args: DetectArgs, name: String, sha256: String, pack: Pack, st
         "anchor_offsets": OFFSETS, "substitution_groups": AA_GROUPS, "anchor_gap_aa": [MIN_GAP, MAX_GAP],
         "min_orf_aa": min_orf, "min_family_coverage_percent": MIN_COVERAGE, "min_identity_percent": MIN_IDENTITY,
         "min_alignment_score": MIN_SCORE, "verified_representatives_per_family_per_orf": VERIFY_DONORS_PER_FAMILY,
+        "composition_control": "local_alignment_of_reversed_residues_at_the_same_locus",
         "counts": {"reads_scanned": reads, "candidate_reads": candidates, "assigned_reads": calls, "truncated_reads": truncated},
         "elapsed_seconds": started.elapsed().as_secs_f64(), "peak_rss_mb": crate::recruit::peak_rss_mb(),
     });
@@ -592,5 +639,44 @@ mod tests {
         assert!(detection.best_family.is_none());
         assert_eq!(detection.hits.len(), 2);
         assert!(detection.hits.iter().all(|hit| hit.qualifies));
+    }
+
+    #[test]
+    fn reversed_composition_tie_is_visible_but_not_assigned() {
+        // A residue palindrome supplies genuine forward anchors but the same
+        // alignment is available after undoing sequence order in the control.
+        let half = b"LVFIATSNCGPVWQILFPTVARGSLPMIYNFLFFLTGVPSLAKC";
+        let sequence: Vec<_> = half.iter().chain(half.iter().rev()).copied().collect();
+        let mut biased = family("biased");
+        biased.representatives[0].sequence = String::from_utf8(sequence.clone()).unwrap();
+        let detector = Detector::new(Pack { genetic_code: 1, families: vec![biased] }).unwrap();
+        let detection = detector.detect(&dna(sequence), MIN_ORF);
+        assert!(detection.best_family.is_none());
+        assert!(detection.hits.iter().any(|hit| {
+            !hit.qualifies && hit.composition_control.as_ref().is_some_and(|control| {
+                control.rejects && control.reversed_score == hit.score
+            })
+        }));
+    }
+
+    #[test]
+    fn independent_equal_scoring_genes_on_both_real_strands_keep_the_target() {
+        let second: Vec<_> = DONOR.bytes().step_by(2).chain(DONOR.bytes().skip(1).step_by(2)).collect();
+        let mut second_family = family("second");
+        second_family.representatives[0].sequence = String::from_utf8(second.clone()).unwrap();
+        let detector = Detector::new(Pack {
+            genetic_code: 1,
+            families: vec![family("first"), second_family],
+        }).unwrap();
+        let mut read = dna(DONOR.bytes());
+        read.extend(b"NNNNNN");
+        read.extend(revcomp(&dna(second)));
+        let detection = detector.detect(&read, MIN_ORF);
+        let first = detection.hits.iter().find(|hit| hit.family == "first" && hit.qualifies).unwrap();
+        let second = detection.hits.iter().find(|hit| hit.family == "second" && hit.qualifies).unwrap();
+        assert_eq!((first.strand, second.strand), ('+', '-'));
+        assert_eq!(first.score, second.score);
+        assert!(!first.at_same_locus(second));
+        assert_eq!(detection.best_target.as_deref(), Some("mitochondrion"));
     }
 }

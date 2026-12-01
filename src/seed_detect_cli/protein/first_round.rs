@@ -80,28 +80,6 @@ pub(crate) fn run(args: PrepareArgs) -> Result<()> {
     Ok(())
 }
 
-fn at_same_locus(anchor: &Hit, rival: &Hit) -> bool {
-    let [a, b] = anchor.read_interval;
-    let [c, d] = rival.read_interval;
-    let overlap = b.min(d).saturating_sub(a.max(c));
-    anchor.strand == rival.strand
-        && anchor.frame == rival.frame
-        && 2 * overlap >= (b - a).min(d - c)
-        && overlap > 0
-}
-
-fn wins_locally(hit: &Hit, hits: &[Hit]) -> bool {
-    hit.qualifies
-        && !hits.iter().any(|other| {
-            other.target != hit.target
-                && other.anchor_blocks >= 2
-                && other.paired_residues > 0
-                && 4 * other.identical_residues >= other.paired_residues
-                && at_same_locus(hit, other)
-                && hit.score - other.score < (hit.score / 10).max(12)
-        })
-}
-
 struct Seed {
     source: Record,
     anchors: Vec<Hit>,
@@ -178,7 +156,7 @@ impl Selection {
         }
 
         let winners: Vec<_> = detection.hits.iter().enumerate()
-            .filter(|(_, hit)| wins_locally(hit, &detection.hits))
+            .filter(|(_, hit)| hit.wins_locally(&detection.hits))
             .map(|(index, _)| index)
             .collect();
         let Some(&index) = winners.first() else {
@@ -254,7 +232,7 @@ pub(crate) fn prepare(
     let can_stop = !options.ovseed_no_early_stop
         && !selection.targets.is_empty()
         && selection.targets.values().all(|target| !target.core.is_empty());
-    let early = scan_until(reads, |bases| detector.detect_loci(bases, MIN_ORF, true), |records, detections| {
+    let early = scan_until(reads, |bases| detector.detect(bases, MIN_ORF), |records, detections| {
         for (source, detection) in records.drain(..).zip(detections) {
             selection.observe(source, detection);
         }
@@ -335,6 +313,7 @@ mod tests {
             anchor_span_aa: 85,
             anchor_blocks: 4,
             score,
+            composition_control: None,
             qualifies: true,
         }
     }
@@ -344,11 +323,13 @@ mod tests {
         let mt = anchor("mitochondrion", 300, [300, 600]);
         for source in ["nucleus", "plastid"] {
             let stronger_away = anchor(source, 350, [800, 1100]);
-            let near_tie = anchor(source, 290, [330, 630]);
+            let mut near_tie = anchor(source, 290, [330, 630]);
+            near_tie.strand = '-';
+            near_tie.frame = 1;
             let weaker = anchor(source, 250, [330, 630]);
-            assert!(wins_locally(&mt, &[stronger_away]));
-            assert!(!wins_locally(&mt, &[near_tie]));
-            assert!(wins_locally(&mt, &[weaker]));
+            assert!(mt.wins_locally(&[stronger_away]));
+            assert!(!mt.wins_locally(&[near_tie]));
+            assert!(mt.wins_locally(&[weaker]));
         }
     }
 
