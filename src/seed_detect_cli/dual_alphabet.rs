@@ -131,10 +131,12 @@ pub(super) fn run(
     kind: DetectorKind,
     started: Instant,
 ) -> Result<()> {
-    ensure!(matches!(args.profile, Profile::Clr), "the cross-frame detector currently requires --profile clr");
+    let combined = matches!(kind, DetectorKind::Combined);
+    ensure!(!matches!(args.profile, Profile::Short), "motif pair detection requires long reads");
+    ensure!(!combined || matches!(args.profile, Profile::Clr), "combined detection is experimental on CLR only");
     ensure!(
         args.min_protein_orf.is_none() && args.bait_flank == 0 && args.max_seeds == 0,
-        "cross-frame detection reports motif pairs on CLR reads without ORF filtering or bait export"
+        "cross-frame detection reports motif pairs without ORF filtering or bait export"
     );
     let lineage = args.lineage.context("cross-frame detection requires --lineage")?;
     let profiles = library.protein_profiles.context("cross-frame detection requires format 3 lineage profiles")?;
@@ -147,7 +149,6 @@ pub(super) fn run(
     let motif_count = motifs.len();
     let protein = Scanner::from_pairs(code, motifs)?;
 
-    let combined = matches!(kind, DetectorKind::Combined);
     let dna_count = if combined { library.markers.len() } else { 0 };
     let k = args.k.unwrap_or(13);
     let dna = if combined {
