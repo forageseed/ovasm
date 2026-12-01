@@ -1,6 +1,6 @@
 # Protein-family detection with `.ovseed`
 
-`ovasm seedlib detect` accepts the original DNA marker format and format 2 packs. A format 2 pack may contain the `markers` array, a `protein` section, or both. A single marker kind selects its detector automatically. Use `--detector dna` or `--detector protein` for a mixed pack.
+`ovasm seedlib detect` accepts formats 1, 2 and 3. A format 2 pack may contain the `markers` array, a `protein` section, or both. A single marker kind selects its detector automatically. Use `--detector dna` or `--detector protein` for a mixed pack.
 
 ```shell
 ovasm seedlib detect --library families.ovseed.json --reads candidates.fasta \
@@ -35,4 +35,20 @@ The shipped pack also carries an existing set of Poaceae DNA windows used in the
 
 A format 2 DNA marker can also specify `gene_family`, for example `"gene_family": "psba"`. Use lowercase ASCII letters, digits, periods, underscores, or hyphens. The marker keeps its `id`, `target`, and window `family`. Gene identity is scoped to the target. Omit the annotation for windows with unresolved gene identity or intergenic sequence. The DNA detection report maps marker IDs to gene families and counts assigned records once per supported target and gene.
 
-The experimental `--ovseed` recruitment input uses support per window family by default. A format 2 pack can opt into gene support with the top-level setting `"recruit_support": "gene_family"`. Each independent observation supports one selected window. Windows annotated to the same gene and target can combine those observations to meet the three-observation gate. Unannotated windows use their own evidence. The collector keeps at most 96 records per window family. A word still needs the original minimum sample support before it can be used as bait. Reports record the selected policy, observed windows, and their support counts. The CLI continues to use DNA markers for the experimental recruitment option.
+The CLR and hybrid `--ovseed` paths use DNA windows with support per window family by default. A pack can opt into gene support with the top-level setting `"recruit_support": "gene_family"`. Each independent observation supports one selected window. Windows annotated to the same gene and target can combine those observations to meet the three-observation gate. Unannotated windows use their own evidence. The collector keeps at most 96 records per window family. A word still needs the original minimum sample support before it can be used as bait. Reports record the selected policy, observed windows, and their support counts.
+
+## Whole-read bait for HiFi and ONT
+
+On `run hifi`, `--ovseed` with whole-genome reads and seed-based recruitment selects the package's protein prescan. It bypasses the normally selected built-in protein prescan. Pure ONT uses the same protein path. Use `--ovseed-profile clr` when a CLR archive lacks its original subread names and qualities. The hybrid and CLR commands keep the DNA window path. The ordinary short-read command uses its existing recruitment.
+
+An anchor needs a clear score lead over any overlapping hit from a competing source in the same strand and frame. Available competing sources are listed in the report. If two source targets have independent winning loci on a read, it is not assigned as a whole-read bait. An accepted record contributes its entire original sequence to the initial bait. The usual solid k-mer rule still applies. Recruitment beyond the first round uses the ordinary pipeline.
+
+A profile with a declared core can stop the prescan at a batch boundary after every requested target has three distinct records per core family and usable solid k-mers. A scan continues to end of input while a core family lacks support. Add `--ovseed-no-early-stop` for a full-scan comparison, or `--ovseed-genetic-code` to choose another permitted table.
+
+```shell
+ovasm seedlib prepare --ovseed seeddb/cross-kingdom.v3.ovseed.json \
+  --reads reads.fastq.gz --profile hifi --lineage landplants \
+  --organelle plastid --out inspect-ovseed-bait
+```
+
+`seedlib prepare` uses the same prescan and writes the original bait FASTAs, `bait-sources.jsonl` and `report.json` with the core counts and stopping result.
