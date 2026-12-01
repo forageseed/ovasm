@@ -41,8 +41,10 @@ The CLR matcher translates both strands. A pair requires two non-overlapping mot
 
 Three detectors can be compared on one CLR input. `dna` with `--method gapped` uses the DNA windows. `cross-frame-protein` uses the motif pairs. `combined` scans both on the same input pass and gives extra weight when both support the same organelle on one read. Competing protein targets at overlapping loci do not vote independently. Across distinct loci, a tied top score or a search limit leaves the read unassigned.
 
+The experimental `seeddb/cross-kingdom-motifs.v4.ovseed.json` pack includes the three protein lineages, short motif pairs, and the Poaceae DNA windows. The DNA windows in this file have the same taxonomic sampling as the format 3 pack.
+
 ```shell
-ovasm seedlib detect --library held-out-motifs.ovseed.json --reads clr.fastq.gz \
+ovasm seedlib detect --library seeddb/cross-kingdom-motifs.v4.ovseed.json --reads clr.fastq.gz \
   --profile clr --detector combined --lineage landplants --out clr-detection
 ```
 
