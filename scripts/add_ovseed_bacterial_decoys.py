@@ -24,7 +24,7 @@ GENES = {
     "nuok": "nad4l",
     "nuol": "nad5",
     "nuoj": "nad6",
-    "nuoi": "nad9",
+    "nuoi": "nuoi",
 }
 MAX_INCREMENT = 48_000
 MAX_PER_GENUS_AND_FAMILY = 2
