@@ -78,7 +78,7 @@ mod tests {
     #[test]
     fn cached_codons_match_panel_codes_and_reverse_frame_boundaries() {
         let dna = b"aCaGTTGANatatagAAGGtcTNCYR-UGT";
-        for table in [1, 2, 3, 4, 5] {
+        for table in [1, 2, 3, 4, 5, 9] {
             let code = genetic_code(table).unwrap();
             let codons = Codons::new(code);
             for &first in b"ACGTacgtN" {

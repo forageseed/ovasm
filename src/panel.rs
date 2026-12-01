@@ -41,7 +41,8 @@ const FUNGI_PANEL: &str = include_str!("../data/fungi_mito_proteins.faa");
 const CODE: &[u8; 64] = b"KNKNTTTTRSRSIIMIQHQHPPPPRRRRLLLLEDEDAAAAGGGGVVVV*Y*YSSSS*CWCLFLF";
 
 /// An NCBI translation table in `CODE`'s order: 1 (standard), 2 (vertebrate mitochondrial),
-/// 3 (yeast mitochondrial), 4 (mold mitochondrial) or 5 (invertebrate mitochondrial).
+/// 3 (yeast mitochondrial), 4 (mold/coelenterate mitochondrial), 5 (invertebrate mitochondrial),
+/// or 9 (echinoderm/flatworm mitochondrial).
 /// Mitochondrial genes of animals and fungi read TGA as Trp, so the standard table cuts them into
 /// pieces shorter than `min_orf`.
 pub fn genetic_code(table: u8) -> Result<[u8; 64]> {
@@ -52,9 +53,9 @@ pub fn genetic_code(table: u8) -> Result<[u8; 64]> {
     };
     match table {
         1 => {}
-        2 | 3 | 4 | 5 => {
+        2 | 3 | 4 | 5 | 9 => {
             c[at(b"TGA")] = b'W';
-            if table != 4 {
+            if matches!(table, 2 | 3 | 5) {
                 c[at(b"ATA")] = b'M';
             }
             if table == 3 {
@@ -62,13 +63,16 @@ pub fn genetic_code(table: u8) -> Result<[u8; 64]> {
                     c[at(codon)] = b'T';
                 }
             }
-            if table == 2 || table == 5 {
-                let residue = if table == 5 { b'S' } else { b'*' };
+            if matches!(table, 2 | 5 | 9) {
+                let residue = if table == 2 { b'*' } else { b'S' };
                 c[at(b"AGA")] = residue;
                 c[at(b"AGG")] = residue;
             }
+            if table == 9 {
+                c[at(b"AAA")] = b'N';
+            }
         }
-        other => bail!("genetic code {other} is not supported (1, 2, 3, 4 or 5)"),
+        other => bail!("genetic code {other} is not supported (1, 2, 3, 4, 5 or 9)"),
     }
     Ok(c)
 }
@@ -1044,12 +1048,20 @@ mod tests {
     fn mitochondrial_codes_read_tga_as_tryptophan() {
         let c = |t: u8, codon: &[u8; 3]| translate_with(&genetic_code(t).unwrap(), codon);
         assert_eq!(c(1, b"TGA"), Some(STOP));
-        for t in [2, 4, 5] {
+        for t in [2, 4, 5, 9] {
             assert_eq!(c(t, b"TGA"), residue_code(b'W'), "table {t}");
         }
         assert_eq!(c(4, b"ATA"), residue_code(b'I'));
+        assert_eq!(c(4, b"AGA"), residue_code(b'R'));
         assert_eq!(c(5, b"ATA"), residue_code(b'M'));
         assert_eq!(c(5, b"AGG"), residue_code(b'S'));
+        assert_eq!(c(9, b"AAA"), residue_code(b'N'));
+        assert_eq!(c(9, b"AAG"), residue_code(b'K'));
+        assert_eq!(c(9, b"ATA"), residue_code(b'I'));
+        assert_eq!(c(9, b"AGA"), residue_code(b'S'));
+        assert_eq!(c(9, b"AGG"), residue_code(b'S'));
+        assert_eq!(c(9, b"TAA"), Some(STOP));
+        assert_eq!(c(9, b"TAG"), Some(STOP));
         assert_eq!(c(2, b"AGA"), Some(STOP));
         assert_eq!(c(1, b"AGA"), residue_code(b'R'));
         assert_eq!(c(3, b"TGA"), residue_code(b'W'));
