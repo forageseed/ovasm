@@ -4,6 +4,8 @@ use std::ops::Range;
 
 use crate::panel::BLOSUM62;
 
+mod simd;
+
 const GAP_OPEN: i32 = 11;
 const GAP_EXTEND: i32 = 1;
 const SCORE_SHIFT: u32 = 32;
@@ -187,10 +189,26 @@ pub(super) struct Workspace {
     vertical: Vec<Score>,
     rank_row: Vec<i64>,
     rank_vertical: Vec<i64>,
+    backend: simd::Backend,
+    pub(super) simd_forward_cells: u64,
+    pub(super) simd_reverse_cells: u64,
 }
 
 impl Workspace {
+    pub(super) fn enable_simd(&mut self) {
+        self.backend = simd::Backend::detect();
+    }
+
+    pub(super) fn backend_name(&self) -> &'static str {
+        self.backend.name()
+    }
+
     pub(super) fn local(&mut self, query: &[u8], family: &[u8]) -> Alignment {
+        let cells = query.len() * family.len();
+        if let Some(result) = self.backend.align::<true>(query, family, false, None, cells) {
+            self.simd_forward_cells += cells as u64;
+            return result;
+        }
         self.align(query.iter().copied(), family)
     }
 
@@ -201,6 +219,10 @@ impl Workspace {
         if lower_bound > 0 {
             if let Some((rows, cells)) = envelope(query, family, lower_bound) {
                 if cells <= full - full / 4 {
+                    if let Some(result) = self.backend.align::<true>(query, family, false, Some(&rows), cells) {
+                        self.simd_forward_cells += cells as u64;
+                        return (result, cells);
+                    }
                     return (self.align_in_rows(query, family, &rows), cells);
                 }
             }
@@ -261,6 +283,11 @@ impl Workspace {
     }
 
     pub(super) fn reversed_counts(&mut self, query: &[u8], family: &[u8]) -> Counts {
+        let cells = query.len() * family.len();
+        if let Some(result) = self.backend.align::<false>(query, family, true, None, cells) {
+            self.simd_reverse_cells += cells as u64;
+            return result.into();
+        }
         debug_assert!(family.len() <= u16::MAX as usize);
         self.rank_row.resize(family.len(), 0);
         self.rank_row.fill(0);

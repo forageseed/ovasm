@@ -3,6 +3,7 @@
 mod align;
 pub(super) mod cross_frame;
 mod sparse;
+mod seed_extend;
 mod staged;
 mod translate;
 pub(crate) mod first_round;
@@ -11,6 +12,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::time::Instant;
 
 use anyhow::{ensure, Context, Result};
@@ -203,11 +205,31 @@ struct Budget {
     pairs: usize,
     cells: usize,
     bounded_cells_saved: usize,
+    forward_computed_cells: usize,
     verified_donors: usize,
     reversed_cells: usize,
     rank_only_reverse: bool,
     reverse_dedup: Option<ReverseDedupWork>,
+    seed_lookup_ns: u64,
+    window_dp: WindowDpWork,
     alignment: align::Workspace,
+}
+
+#[derive(Default, Serialize)]
+struct WindowDpWork {
+    local_attempts: u64,
+    local_accepted: u64,
+    local_windows_aligned: u64,
+    fallback_extra_forward_cells: u64,
+}
+
+impl WindowDpWork {
+    fn add(&mut self, other: Self) {
+        self.local_attempts += other.local_attempts;
+        self.local_accepted += other.local_accepted;
+        self.local_windows_aligned += other.local_windows_aligned;
+        self.fallback_extra_forward_cells += other.fallback_extra_forward_cells;
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -542,7 +564,7 @@ impl Detector {
                     incumbent: hit.rank(),
                     candidate_wins_tie: false,
                 });
-                let Verification::Scored(hit) = self.verify(&orf, donor, &item.pairs, window, 0, cutoff, budget)? else {
+                let Verification::Scored(hit) = self.verify(&orf, donor, &item.pairs, window, 0, &[], cutoff, budget)? else {
                     continue;
                 };
                 if hits.get(&key).map_or(true, |old| hit.rank() > old.rank()) {
@@ -560,6 +582,7 @@ impl Detector {
         pairs: &[(Anchor, Anchor)],
         [lo, hi]: [usize; 2],
         lower_bound: i32,
+        local_windows: &[Range<usize>],
         cutoff: Option<RankCutoff>,
         budget: &mut Budget,
     ) -> Option<Verification> {
@@ -570,15 +593,34 @@ impl Detector {
         budget.verified_donors += 1;
         let interval = &orf.residues[lo..hi];
         let forward_started = budget.reverse_dedup.is_some().then(Instant::now);
-        let alignment = if lower_bound > 0 {
+        let seed_lookup_before = budget.seed_lookup_ns;
+        let local = if local_windows.is_empty() {
+            None
+        } else {
+            let trial = seed_extend::align_clusters(
+                &mut budget.alignment, orf.residues, &donor.sequence, pairs, lo..hi, local_windows,
+            );
+            budget.window_dp.local_attempts += 1;
+            budget.window_dp.local_windows_aligned += trial.windows_aligned;
+            budget.bounded_cells_saved += trial.bounded_cells_avoided;
+            budget.forward_computed_cells += trial.cells;
+            budget.seed_lookup_ns += trial.seed_lookup_ns;
+            if trial.hit.is_some() {
+                budget.window_dp.local_accepted += 1;
+            } else {
+                budget.window_dp.fallback_extra_forward_cells += trial.cells as u64;
+            }
+            trial.hit
+        };
+        let alignment = local.unwrap_or_else(|| {
             let (alignment, actual) = budget.alignment.local_bounded(interval, &donor.sequence, lower_bound);
+            budget.forward_computed_cells += actual;
             budget.bounded_cells_saved += interval.len() * family_length - actual;
             alignment
-        } else {
-            budget.alignment.local(interval, &donor.sequence)
-        };
+        });
+        let local_seed_ns = budget.seed_lookup_ns - seed_lookup_before;
         if let Some((work, start)) = budget.reverse_dedup.as_mut().zip(forward_started) {
-            work.forward_dp_ns += start.elapsed().as_nanos() as u64;
+            work.forward_dp_ns += (start.elapsed().as_nanos() as u64).saturating_sub(local_seed_ns);
         }
         let query_start = lo + alignment.query_start;
         let query_end = lo + alignment.query_end;

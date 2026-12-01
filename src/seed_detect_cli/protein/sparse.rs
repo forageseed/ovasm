@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use rustc_hash::FxHashMap;
 use serde::Serialize;
@@ -296,11 +297,13 @@ impl Planner {
                             continue;
                         }
                         if !touches_rival && qualified_possible {
+                            let seed_started = Instant::now();
                             let queries = queries.get_or_insert_with(|| (
                                 words::<SHORT_WORD>(orf.residues).collect(),
                                 words::<LONG_WORD>(orf.residues).collect(),
                             ));
                             donor.support = self.sketches[donor.nomination.donor].support(queries, &donor.nomination.pairs);
+                            budget.seed_lookup_ns += seed_started.elapsed().as_nanos() as u64;
                         }
                         donors.push(donor);
                     }
@@ -341,18 +344,25 @@ impl Planner {
                         counts.secondary_calibrations += usize::from(position > 0);
                         let sequence = &full.donors[donor.nomination.donor].sequence;
                         let [lo, hi] = donor.window;
+                        let seed_started = Instant::now();
                         let lower_bound = if donor.cells >= 20_000 {
                             best_ungapped_score(&orf.residues[lo..hi], sequence, &donor.nomination.pairs, lo)
                         } else {
                             0
                         };
+                        let local_windows = if touches_rival {
+                            Vec::new()
+                        } else {
+                            super::seed_extend::windows(&donor.nomination.pairs, sequence.len(), lo..hi)
+                        };
+                        budget.seed_lookup_ns += seed_started.elapsed().as_nanos() as u64;
                         let cutoff = best.as_ref().map(|(hit, earlier)| RankCutoff {
                             incumbent: hit.rank(),
                             candidate_wins_tie: donor.order < earlier.order,
                         });
                         let Verification::Scored(hit) = full.verify(
                             &orf, &full.donors[donor.nomination.donor], &donor.nomination.pairs,
-                            donor.window, lower_bound, cutoff, budget,
+                            donor.window, lower_bound, &local_windows, cutoff, budget,
                         )? else {
                             continue;
                         };
@@ -478,7 +488,7 @@ fn score_ceiling(query: &[u8], donor: &[usize; 20]) -> i32 {
     q.min(d)
 }
 
-fn best_ungapped_score(query: &[u8], donor: &[u8], pairs: &[(Anchor, Anchor)], origin: usize) -> i32 {
+pub(super) fn best_ungapped_score(query: &[u8], donor: &[u8], pairs: &[(Anchor, Anchor)], origin: usize) -> i32 {
     let mut offsets = [diagonal(pairs[0].0), diagonal(pairs[pairs.len() / 2].1),
         diagonal(pairs[pairs.len() - 1].1)];
     offsets.sort_unstable();
@@ -488,8 +498,11 @@ fn best_ungapped_score(query: &[u8], donor: &[u8], pairs: &[(Anchor, Anchor)], o
         let offset = offset - origin as isize;
         let q_start = offset.max(0) as usize;
         let d_start = (-offset).max(0) as usize;
+        let (Some(query), Some(donor)) = (query.get(q_start..), donor.get(d_start..)) else {
+            continue;
+        };
         let mut running = 0;
-        for (&a, &b) in query[q_start..].iter().zip(&donor[d_start..]) {
+        for (&a, &b) in query.iter().zip(donor) {
             running = (running + i32::from(BLOSUM62[a as usize][b as usize])).max(0);
             best = best.max(running);
         }

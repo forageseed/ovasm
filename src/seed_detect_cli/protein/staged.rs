@@ -1,9 +1,14 @@
 //! Candidate nomination and verification for the v4 plant long-read prescan.
 
+use std::time::Instant;
+
 use serde::Serialize;
 
 use super::translate::Frames;
-use super::{cross_frame, sparse, Budget, Detection, Detector, Hits, Orf, ReverseDedupWork, MIN_ORF, PATTERN_WIDTH, REDUCED};
+use super::{
+    cross_frame, sparse, Budget, Detection, Detector, Hits, Orf, ReverseDedupWork, WindowDpWork,
+    MIN_ORF, PATTERN_WIDTH, REDUCED,
+};
 
 pub(super) struct Index {
     full: FullKeyFilter,
@@ -31,13 +36,22 @@ impl Index {
         full: &Detector,
         motifs: &cross_frame::Scanner,
     ) -> (Option<Detection>, cross_frame::Evidence, Work) {
+        let scan_started = self.sparse.is_some().then(Instant::now);
         let frames = Frames::new(&full.codons, read);
+        let lookup_started = scan_started.map(|_| Instant::now());
         let motifs = motifs.detect_translated(&frames, &self.motifs);
         let mut work = Work {
             motif_candidate: !motifs.hits.is_empty(),
             incomplete: motifs.truncated,
             ..Work::default()
         };
+        if let Some((start, translated)) = scan_started.zip(lookup_started) {
+            work.profile = Some(Profile {
+                translation_ns: translated.duration_since(start).as_nanos() as u64,
+                short_word_index_ns: translated.elapsed().as_nanos() as u64,
+                ..Profile::default()
+            });
+        }
 
         let full = (read.len() >= 3 * MIN_ORF).then(|| {
             let mut budget = Budget {
@@ -63,6 +77,11 @@ impl Index {
             }
             work.nominated_orfs = nominated.len();
 
+            if let Some((profile, started)) = work.profile.as_mut().zip(lookup_started) {
+                profile.short_word_index_ns = started.elapsed().as_nanos() as u64;
+                budget.alignment.enable_simd();
+            }
+
             let mut hits = Hits::new();
             if let Some(plan) = self.sparse.as_ref().filter(|_| !work.incomplete) {
                 let mut counts = sparse::Counts::default();
@@ -79,9 +98,16 @@ impl Index {
                 }
             }
             work.verified_donors = budget.verified_donors;
-            work.forward_cells = budget.cells - budget.bounded_cells_saved;
+            work.forward_cells = budget.forward_computed_cells;
             work.bounded_cells_saved = budget.bounded_cells_saved;
             work.reverse_cells = budget.reversed_cells;
+            if let Some(profile) = &mut work.profile {
+                profile.short_word_index_ns += budget.seed_lookup_ns;
+                profile.simd_backend = budget.alignment.backend_name();
+                profile.simd_forward_cells = budget.alignment.simd_forward_cells;
+                profile.simd_reverse_cells = budget.alignment.simd_reverse_cells;
+                profile.windows = budget.window_dp;
+            }
             work.reverse_dedup = budget.reverse_dedup.map(|mut dedup| {
                 // Exact control output for each retained family/ORF hit costs
                 // this many cells with one full call per hit and no memoization.
@@ -94,6 +120,9 @@ impl Index {
             Detector::summarize_hits(hits, truncated)
         });
 
+        if let Some((profile, start)) = work.profile.as_mut().zip(scan_started) {
+            profile.read_scan_ns = start.elapsed().as_nanos() as u64;
+        }
         (full, motifs, work)
     }
 }
@@ -144,6 +173,32 @@ fn spaced_key(word: u64) -> u32 {
         | (word & 0xf)) as u32
 }
 
+/// Summed per-read time, with parallel reads overlapping in wall-clock time.
+#[derive(Default, Serialize)]
+struct Profile {
+    read_scan_ns: u64,
+    translation_ns: u64,
+    short_word_index_ns: u64,
+    simd_backend: &'static str,
+    simd_forward_cells: u64,
+    simd_reverse_cells: u64,
+    windows: WindowDpWork,
+}
+
+impl Profile {
+    fn add(&mut self, other: Self) {
+        self.read_scan_ns += other.read_scan_ns;
+        self.translation_ns += other.translation_ns;
+        self.short_word_index_ns += other.short_word_index_ns;
+        if !other.simd_backend.is_empty() {
+            self.simd_backend = other.simd_backend;
+        }
+        self.simd_forward_cells += other.simd_forward_cells;
+        self.simd_reverse_cells += other.simd_reverse_cells;
+        self.windows.add(other.windows);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Work {
     motif_candidate: bool,
@@ -156,6 +211,7 @@ pub(super) struct Work {
     reverse_cells: usize,
     reverse_dedup: Option<ReverseDedupWork>,
     family_refinement: Option<sparse::Counts>,
+    profile: Option<Profile>,
 }
 
 #[derive(Default, Serialize)]
@@ -176,6 +232,8 @@ pub(super) struct Counts {
     reverse_dedup: Option<ReverseDedupWork>,
     #[serde(skip_serializing_if = "Option::is_none")]
     family_refinement: Option<sparse::Counts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<Profile>,
 }
 
 impl Counts {
@@ -199,6 +257,9 @@ impl Counts {
         }
         if let Some(counts) = work.family_refinement {
             self.family_refinement.get_or_insert_with(sparse::Counts::default).add(counts);
+        }
+        if let Some(profile) = work.profile {
+            self.profile.get_or_insert_with(Profile::default).add(profile);
         }
     }
 }
