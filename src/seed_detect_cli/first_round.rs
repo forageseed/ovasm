@@ -1,5 +1,9 @@
 //! Experimental sample-read bait for the first long-read recruitment round.
 
+pub(crate) use super::protein::first_round::{
+    prepare as prepare_protein, run as inspect_protein, Options as ProteinOptions, PrepareArgs,
+};
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};

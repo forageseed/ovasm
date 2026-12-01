@@ -128,6 +128,7 @@ pub struct RunConfig {
     pub seeds: BTreeMap<String, Vec<PathBuf>>,
     /// Optional marker pack supplying additional sample words to the initial seed bait.
     pub ovseed: Option<PathBuf>,
+    pub(crate) ovseed_protein: crate::seed_detect_cli::first_round::ProteinOptions,
     /// The organelles whose `seeds` are the built-in library (`summary.json` says `builtin`).
     pub builtin_seeds: BTreeSet<String>,
     /// Provenance of each explicitly audited retained seed FASTA.
@@ -1576,25 +1577,22 @@ fn recruit_all(
             }
         }
         let initial_baits = if let Some(pack) = &cfg.ovseed {
-            use crate::seed_detect::Profile;
-            let (profile, preset) = match cfg.read_type {
-                ReadType::Hifi => (Profile::Hifi, crate::Preset::Hifi),
-                ReadType::Sr => (Profile::Short, crate::Preset::Sr),
-            };
             let directory = cfg.out.join("ovseed-first-round");
             let targets: Vec<_> = organelles
                 .iter()
                 .copied()
                 .filter(|target| cfg.seeds.contains_key(*target))
                 .collect();
-            log("preparing .ovseed sample bait for the first recruitment pass");
-            let baits = crate::seed_detect_cli::first_round::prepare(
+            log("preparing .ovseed whole-read protein bait for the first HiFi recruitment pass");
+            let baits = crate::seed_detect_cli::first_round::prepare_protein(
                 pack,
                 &cfg.reads,
                 &targets,
                 &directory,
-                preset.defaults().0,
-                profile,
+                crate::Preset::Hifi.defaults().0,
+                crate::seed_detect::Profile::Hifi,
+                cfg.seed_lineage,
+                cfg.ovseed_protein,
             )?;
             files.insert(
                 "ovseed_first_round".into(),
@@ -7339,6 +7337,7 @@ mod tests {
             read_set: ReadSet::Target,
             seeds: BTreeMap::new(),
             ovseed: None,
+            ovseed_protein: Default::default(),
             builtin_seeds: BTreeSet::new(),
             seed_source_audits: BTreeMap::new(),
             read_admission_manifest: None,

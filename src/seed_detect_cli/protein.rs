@@ -2,6 +2,7 @@
 
 mod align;
 mod translate;
+pub(crate) mod first_round;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -290,6 +291,10 @@ impl Detector {
     }
 
     fn detect(&self, read: &[u8], min_orf: usize) -> Detection {
+        self.detect_loci(read, min_orf, false)
+    }
+
+    fn detect_loci(&self, read: &[u8], min_orf: usize, retain_loci: bool) -> Detection {
         let mut budget = Budget::default();
         let mut hits = BTreeMap::new();
         let mut truncated = false;
@@ -306,7 +311,7 @@ impl Detector {
                     }
                     if residues.len() >= min_orf {
                         let orf = Orf { residues: &residues, start, frame, reverse, read_len: read.len() };
-                        if self.scan_orf(orf, &mut hits, &mut budget).is_none() {
+                        if self.scan_orf(orf, &mut hits, &mut budget, retain_loci).is_none() {
                             truncated = true;
                             break 'strands;
                         }
@@ -322,7 +327,13 @@ impl Detector {
         Detection { best_family: best.map(|h| h.family.clone()), best_target: best.map(|h| h.target.clone()), truncated, hits }
     }
 
-    fn scan_orf(&self, orf: Orf<'_>, hits: &mut BTreeMap<usize, Hit>, budget: &mut Budget) -> Option<()> {
+    fn scan_orf(
+        &self,
+        orf: Orf<'_>,
+        hits: &mut BTreeMap<(usize, Option<(bool, usize)>), Hit>,
+        budget: &mut Budget,
+        retain_loci: bool,
+    ) -> Option<()> {
         let mut by_donor: BTreeMap<usize, Vec<Anchor>> = BTreeMap::new();
         for (query, key) in motifs(orf.residues) {
             if let Some(postings) = self.index.get(&key) {
@@ -349,8 +360,9 @@ impl Detector {
             nominations.sort_by_key(|item| Reverse((item.anchor_span_permyriad, item.pairs.len())));
             for item in nominations.iter().take(VERIFY_DONORS_PER_FAMILY) {
                 let hit = self.verify(&orf, &self.donors[item.donor], &item.pairs, budget)?;
-                if hits.get(&family).map_or(true, |old| hit.rank() > old.rank()) {
-                    hits.insert(family, hit);
+                let key = (family, retain_loci.then_some((orf.reverse, orf.start)));
+                if hits.get(&key).map_or(true, |old| hit.rank() > old.rank()) {
+                    hits.insert(key, hit);
                 }
             }
         }

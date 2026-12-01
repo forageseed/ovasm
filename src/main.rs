@@ -157,6 +157,8 @@ enum RunCommand {
 enum SeedlibCommand {
     /// Detect markers in FASTA or FASTQ.
     Detect(seed_detect_cli::DetectArgs),
+    /// Inspect the exact first-round protein bait without running recruitment or assembly.
+    Prepare(seed_detect_cli::first_round::PrepareArgs),
 }
 
 #[derive(Subcommand)]
@@ -873,6 +875,8 @@ struct RunArgs {
     /// Experimental .ovseed marker pack for additional initial bait from whole-genome FASTQ or FASTA.
     #[arg(long)]
     ovseed: Option<PathBuf>,
+    #[command(flatten)]
+    ovseed_protein: seed_detect_cli::first_round::ProteinOptions,
     /// Audit JSON as ORGANELLE=PATH for one retained FASTA supplied with --seeds.
     #[arg(long = "seed-source-audit")]
     seed_source_audits: Vec<String>,
@@ -1150,6 +1154,9 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
         bail!("--recruit-iterations must be at least 1");
     }
     if args.ovseed.is_some() {
+        if args.read_type != pipeline::ReadType::Hifi {
+            bail!("--ovseed in this entry is for HiFi reads; use the existing two-round short-read recruitment");
+        }
         if args.read_set != pipeline::ReadSet::WholeGenome
             || args.recruit != pipeline::RecruitBy::Seeds
         {
@@ -1464,6 +1471,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
         read_set: args.read_set,
         seeds,
         ovseed: args.ovseed,
+        ovseed_protein: args.ovseed_protein,
         builtin_seeds,
         seed_source_audits,
         read_admission_manifest: args.read_admission_manifest,
@@ -3298,6 +3306,7 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Find(FindCommand::Classify(args)) => panel(args),
         Command::Find(FindCommand::ProteinSeeds(args)) => protein_seeds(args),
         Command::Seedlib(SeedlibCommand::Detect(args)) => seed_detect_cli::run(args),
+        Command::Seedlib(SeedlibCommand::Prepare(args)) => seed_detect_cli::first_round::inspect_protein(args),
         Command::Find(FindCommand::ExactPlacements(args)) => find_exact_placements(args),
         Command::Find(FindCommand::Label(args)) => label(args),
         Command::Assemble(AssembleCommand::Correct(args)) => correct(args),

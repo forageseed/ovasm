@@ -330,15 +330,29 @@ fn scan_with<T: Send>(
     detect: impl Fn(&[u8]) -> T + Sync,
     mut visit: impl FnMut(Record, T) -> Result<()>,
 ) -> Result<()> {
-    let mut emit = |records: &mut Vec<Record>| -> Result<()> {
+    scan_until(reads, detect, |records, detections| {
+        for (record, detection) in records.drain(..).zip(detections) {
+            visit(record, detection)?;
+        }
+        Ok(false)
+    })?;
+    Ok(())
+}
+
+/// Commit completed batches in input order. A stop request leaves later FASTX records unread.
+fn scan_until<T: Send>(
+    reads: &[PathBuf],
+    detect: impl Fn(&[u8]) -> T + Sync,
+    mut visit: impl FnMut(&mut Vec<Record>, Vec<T>) -> Result<bool>,
+) -> Result<bool> {
+    let mut emit = |records: &mut Vec<Record>| -> Result<bool> {
         let detections: Vec<_> = records
             .par_iter()
             .map(|record| detect(&record.bases))
             .collect();
-        for (record, detection) in records.drain(..).zip(detections) {
-            visit(record, detection)?;
-        }
-        Ok(())
+        let stop = visit(records, detections)?;
+        records.clear();
+        Ok(stop)
     };
     let mut batch = Vec::with_capacity(BATCH_RECORDS);
     let mut bases_in_batch = 0;
@@ -359,12 +373,15 @@ fn scan_with<T: Send>(
             batch.push(Record { file_index, ordinal, id: id.to_string(), bases });
             ordinal += 1;
             if bases_in_batch >= BATCH_BASES || batch.len() == BATCH_RECORDS {
-                emit(&mut batch)?;
+                if emit(&mut batch)? {
+                    return Ok(true);
+                }
                 bases_in_batch = 0;
             }
         }
     }
-    emit(&mut batch)
+    emit(&mut batch)?;
+    Ok(false)
 }
 
 struct SampleSeed {

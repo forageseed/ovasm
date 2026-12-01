@@ -241,8 +241,9 @@ pub struct LongOptions {
     /// Experimental .ovseed marker pack for first-round bait from whole-genome FASTQ or FASTA.
     #[arg(long)]
     ovseed: Option<PathBuf>,
-    /// Profile for .ovseed long-read matching: ont or clr. Explicit R10 correction defaults
-    /// to ont. For auto or legacy correction, use ont for known ONT libraries; otherwise clr.
+    #[command(flatten)]
+    ovseed_protein: crate::seed_detect_cli::first_round::ProteinOptions,
+    /// .ovseed long-read chemistry. Explicit CLR uses DNA symbols. Hybrid keeps DNA symbols.
     #[arg(long, value_enum, requires = "ovseed")]
     ovseed_profile: Option<OvseedProfile>,
     /// Built-in seed library: landplants (mitochondrion and plastid), metazoa or fungi
@@ -2012,13 +2013,26 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                 let profile = match o.ovseed_profile {
                     Some(OvseedProfile::Ont) => Profile::Ont,
                     Some(OvseedProfile::Clr) => Profile::Clr,
-                    None if self_chemistry == crate::r10_correct::OntChemistry::R10 => Profile::Ont,
-                    None => Profile::Clr,
+                    None if short.is_some() => Profile::Clr,
+                    None if high_error.as_deref().is_some_and(|reason| {
+                        reason.contains("named as PacBio subreads") || reason.contains("Phred 0")
+                    }) => Profile::Clr,
+                    None => Profile::Ont,
                 };
-                log("preparing .ovseed sample bait for the first long-read round");
-                let baits = crate::seed_detect_cli::first_round::prepare(
-                    pack, long, &targets, &directory, o.recruit_k, profile,
-                )?;
+                let baits = if matches!(profile, Profile::Ont) && short.is_none() {
+                    log("preparing .ovseed whole-read protein bait for the first ONT round");
+                    crate::seed_detect_cli::first_round::prepare_protein(
+                        pack, long, &targets, &directory, o.recruit_k, profile, o.lineage, o.ovseed_protein,
+                    )?
+                } else {
+                    if o.ovseed_protein.ovseed_genetic_code.is_some() || o.ovseed_protein.ovseed_no_early_stop {
+                        bail!(".ovseed protein options apply only to the HiFi and pure ONT paths");
+                    }
+                    log("preparing .ovseed DNA symbol bait for the first CLR or hybrid round");
+                    crate::seed_detect_cli::first_round::prepare(
+                        pack, long, &targets, &directory, o.recruit_k, profile,
+                    )?
+                };
                 files.insert("ovseed_first_round".into(), path_str(&directory.join("report.json")));
                 baits
             } else {
@@ -2587,6 +2601,7 @@ fn assemble(
         read_set: ReadSet::Target,
         seeds: own_seeds,
         ovseed: None,
+        ovseed_protein: Default::default(),
         builtin_seeds: builtin.clone(),
         seed_source_audits: Default::default(),
         read_admission_manifest: None,
