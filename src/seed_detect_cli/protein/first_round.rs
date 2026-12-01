@@ -365,10 +365,13 @@ fn prepare_inputs(
         require_corroboration: v4,
         short,
     };
-    // Core genes can be concentrated on a small part of a plant mitochondrial genome.
-    let scan_plant_mitochondria = v4 && !short && lineage == Lineage::Landplants
-        && allowed.contains(&"mitochondrion");
-    let can_stop = !options.ovseed_no_early_stop && !scan_plant_mitochondria
+    // Core genes can be concentrated on a small part of a plant or fungal
+    // mitochondrial genome. Scan all long reads for those v4 targets.
+    let mitochondrial_long_reads = v4 && !short && allowed.contains(&"mitochondrion");
+    let scan_plant_mitochondria = mitochondrial_long_reads && lineage == Lineage::Landplants;
+    let scan_fungal_mitochondria = mitochondrial_long_reads && lineage == Lineage::Fungi;
+    let can_stop = !options.ovseed_no_early_stop
+        && !(scan_plant_mitochondria || scan_fungal_mitochondria)
         && !selection.targets.is_empty()
         && selection.targets.values().all(|target| !target.core.is_empty());
     let early = scan_inputs_until(input, |bases| scanner.detect(bases), |records, detections| {
@@ -447,6 +450,7 @@ fn prepare_inputs(
         "max_retained_reads_per_family": MAX_RECORDS_PER_FAMILY,
         "early_stop_enabled": can_stop, "stopped_early": early,
         "plant_mitochondrial_full_scan": scan_plant_mitochondria,
+        "fungal_mitochondrial_full_scan": scan_fungal_mitochondria,
         "stop_reason": if early { "core_threshold_reached" } else { "input_exhausted" },
         "counts": selection.counts, "targets": targets, "elapsed_seconds": started.elapsed().as_secs_f64(),
     }))?;
