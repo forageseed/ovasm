@@ -3,3 +3,6 @@
 *.cpp linguist-documentation=true
 *.ps1 linguist-documentation=true
 *.cmd linguist-documentation=true
+
+# Preserve the canonical OVSEED package checksum on checkout.
+seeddb/full-eukaryota.v5.ovseed.json text eol=lf
