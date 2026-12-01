@@ -260,13 +260,17 @@ impl Hit {
         overlap > 0 && 2 * overlap >= (b - a).min(d - c)
     }
 
+    fn rejected_by_composition(&self) -> bool {
+        self.composition_control.as_ref().is_some_and(|control| control.rejects)
+    }
+
     fn wins_locally(&self, hits: &[Hit]) -> bool {
         self.qualifies && !hits.iter().any(|other| {
             let different_source = self.target != other.target;
             let partial_source_rival = different_source && other.anchor_blocks >= 2
                 && other.paired_residues > 0
                 && 100 * other.identical_residues >= MIN_IDENTITY * other.paired_residues
-                && !other.composition_control.as_ref().is_some_and(|control| control.rejects);
+                && !other.rejected_by_composition();
             (different_source || self.family != other.family)
                 && (other.qualifies || partial_source_rival)
                 && self.at_same_locus(other)

@@ -358,9 +358,40 @@ fn scan_with<T: Send>(
     Ok(())
 }
 
-/// Commit completed batches in input order. A stop request leaves later FASTX records unread.
 fn scan_until<T: Send>(
     reads: &[PathBuf],
+    detect: impl Fn(&[u8]) -> T + Sync,
+    visit: impl FnMut(&mut Vec<Record>, Vec<T>) -> Result<bool>,
+) -> Result<bool> {
+    scan_inputs_until(ScanInputs::Separate(reads), detect, visit)
+}
+
+#[derive(Clone, Copy)]
+enum ScanInputs<'a> {
+    Separate(&'a [PathBuf]),
+    Paired([&'a Path; 2]),
+}
+
+fn next_record(
+    reader: &mut dyn needletail::FastxReader,
+    path: &Path,
+    file_index: usize,
+    ordinal: usize,
+) -> Result<Option<Record>> {
+    let Some(record) = reader.next() else { return Ok(None) };
+    let record = record.with_context(|| format!("reading {} record {}", path.display(), ordinal + 1))?;
+    let id = record.id().split(|byte| byte.is_ascii_whitespace()).next().unwrap_or_default();
+    if id.is_empty() {
+        bail!("empty read ID at {} record {}", path.display(), ordinal + 1);
+    }
+    let id = std::str::from_utf8(id)
+        .with_context(|| format!("non-UTF-8 read ID in {} record {}", path.display(), ordinal + 1))?;
+    Ok(Some(Record { file_index, ordinal, id: id.to_owned(), bases: record.seq().into_owned() }))
+}
+
+/// Commit ordered batches. A paired batch never splits a pair at the stopping boundary.
+fn scan_inputs_until<T: Send>(
+    input: ScanInputs<'_>,
     detect: impl Fn(&[u8]) -> T + Sync,
     mut visit: impl FnMut(&mut Vec<Record>, Vec<T>) -> Result<bool>,
 ) -> Result<bool> {
@@ -375,27 +406,48 @@ fn scan_until<T: Send>(
     };
     let mut batch = Vec::with_capacity(BATCH_RECORDS);
     let mut bases_in_batch = 0;
-    for (file_index, path) in reads.iter().enumerate() {
-        let mut reader = needletail::parse_fastx_file(path)
-            .with_context(|| format!("opening FASTX {}", path.display()))?;
-        let mut ordinal = 0;
-        while let Some(record) = reader.next() {
-            let record = record.with_context(|| format!("reading {} record {}", path.display(), ordinal + 1))?;
-            let id = record.id().split(|byte| byte.is_ascii_whitespace()).next().unwrap_or_default();
-            if id.is_empty() {
-                bail!("empty read ID at {} record {}", path.display(), ordinal + 1);
-            }
-            let id = std::str::from_utf8(id)
-                .with_context(|| format!("non-UTF-8 read ID in {} record {}", path.display(), ordinal + 1))?;
-            let bases = record.seq().into_owned();
-            bases_in_batch += bases.len();
-            batch.push(Record { file_index, ordinal, id: id.to_string(), bases });
-            ordinal += 1;
-            if bases_in_batch >= BATCH_BASES || batch.len() == BATCH_RECORDS {
-                if emit(&mut batch)? {
-                    return Ok(true);
+    let mut push = |first: Record, mate: Option<Record>| -> Result<bool> {
+        bases_in_batch += first.bases.len() + mate.as_ref().map_or(0, |record| record.bases.len());
+        batch.push(first);
+        batch.extend(mate);
+        if bases_in_batch < BATCH_BASES && batch.len() < BATCH_RECORDS {
+            return Ok(false);
+        }
+        bases_in_batch = 0;
+        emit(&mut batch)
+    };
+    match input {
+        ScanInputs::Separate(reads) => {
+            for (file_index, path) in reads.iter().enumerate() {
+                let mut reader = needletail::parse_fastx_file(path)
+                    .with_context(|| format!("opening FASTX {}", path.display()))?;
+                let mut ordinal = 0;
+                while let Some(record) = next_record(reader.as_mut(), path, file_index, ordinal)? {
+                    if push(record, None)? { return Ok(true); }
+                    ordinal += 1;
                 }
-                bases_in_batch = 0;
+            }
+        }
+        ScanInputs::Paired([left, right]) => {
+            let mut r1 = needletail::parse_fastx_file(left)
+                .with_context(|| format!("opening FASTX {}", left.display()))?;
+            let mut r2 = needletail::parse_fastx_file(right)
+                .with_context(|| format!("opening FASTX {}", right.display()))?;
+            for ordinal in 0.. {
+                let left_record = next_record(r1.as_mut(), left, 0, ordinal)?;
+                let right_record = next_record(r2.as_mut(), right, 1, ordinal)?;
+                match (left_record, right_record) {
+                    (Some(a), Some(b)) => {
+                        if crate::recruit::sample_name(a.id.as_bytes(), true)
+                            != crate::recruit::sample_name(b.id.as_bytes(), true)
+                        {
+                            bail!("paired FASTX names differ at record {}: {:?} and {:?}", ordinal + 1, a.id, b.id);
+                        }
+                        if push(a, Some(b))? { return Ok(true); }
+                    }
+                    (None, None) => break,
+                    _ => bail!("paired FASTX lengths differ at record {}", ordinal + 1),
+                }
             }
         }
     }

@@ -1,7 +1,8 @@
 //! Experimental sample-read bait for the first long-read recruitment round.
 
 pub(crate) use super::protein::first_round::{
-    prepare as prepare_protein, run as inspect_protein, Options as ProteinOptions, PrepareArgs,
+    prepare as prepare_protein, prepare_paired as prepare_paired_protein,
+    run as inspect_protein, Options as ProteinOptions, PrepareArgs,
 };
 
 use std::cmp::Reverse;

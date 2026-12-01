@@ -1,5 +1,8 @@
-//! Streaming protein-anchor bait for precise long reads.
+//! Streaming whole-read or paired-fragment bait from sample protein evidence.
 
+mod evidence;
+
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -11,13 +14,14 @@ use clap::Args;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::bait::{solid_kmers, SEED_PEAK_FRACTION};
+use crate::bait::solid_kmers_for_initial_bait;
 use crate::pipeline::OrganelleChoice;
 use crate::seed_detect::Profile;
 use crate::seeddb::Lineage;
 
-use super::super::{load_library, scan_until, Record};
-use super::{Detection, Detector, Hit, MIN_ORF};
+use super::super::{dual_alphabet, load_library, scan_inputs_until, Record, ScanInputs};
+use super::{cross_frame, Detector};
+use evidence::{Call, Evidence, Scanner, SupportedRead};
 
 const MIN_READS: usize = 3;
 const MAX_RECORDS_PER_FAMILY: usize = 32;
@@ -30,6 +34,9 @@ pub(crate) struct Options {
     /// Inspect all reads even if the .ovseed protein core already has sufficient support.
     #[arg(long, requires = "ovseed")]
     pub(crate) ovseed_no_early_stop: bool,
+    /// Read two short FASTQ inputs as synchronized original mate files.
+    #[arg(long, requires = "ovseed")]
+    pub(crate) ovseed_paired: bool,
 }
 
 #[derive(Args)]
@@ -42,6 +49,9 @@ pub(crate) struct PrepareArgs {
     reads: Vec<PathBuf>,
     #[arg(long, value_enum)]
     profile: Profile,
+    /// Treat the two short-read inputs as matching mate files.
+    #[arg(long)]
+    paired: bool,
     #[arg(long, value_enum, default_value_t = Lineage::Landplants)]
     lineage: Lineage,
     #[arg(long, value_enum, default_value_t = OrganelleChoice::Mitochondrion)]
@@ -72,59 +82,115 @@ pub(crate) fn run(args: PrepareArgs) -> Result<()> {
     ensure!(args.threads > 0, "--threads must be at least one");
     let k = args.recruit_k.unwrap_or_else(|| match args.profile {
         Profile::Hifi => crate::Preset::Hifi.defaults().0,
+        Profile::Short => crate::Preset::Sr.defaults().0,
         _ => crate::Preset::Ont.defaults().0,
     });
+    let mut options = args.options;
+    options.ovseed_paired |= args.paired;
     rayon::ThreadPoolBuilder::new().num_threads(args.threads).build()?.install(|| {
-        prepare(&args.ovseed, &args.reads, targets, &args.out, k, args.profile, args.lineage, args.options)
+        prepare(&args.ovseed, &args.reads, targets, &args.out, k, args.profile, args.lineage, options)
     })?;
     Ok(())
 }
 
 struct Seed {
-    source: Record,
-    anchors: Vec<Hit>,
+    fragment: String,
+    reads: Vec<SupportedRead>,
+}
+
+struct Bait<'a> {
+    fragment: &'a str,
+    reads: Vec<&'a SupportedRead>,
+    sequence: Cow<'a, [u8]>,
+}
+
+impl Bait<'_> {
+    fn id(&self) -> &str {
+        if self.reads.len() == 1 { &self.reads[0].source.id } else { self.fragment }
+    }
 }
 
 #[derive(Default)]
 struct Target {
     core: BTreeSet<String>,
     families: BTreeMap<String, usize>,
+    reliable: BTreeMap<String, usize>,
     seeds: Vec<Seed>,
 }
 
 impl Target {
-    fn retain(&mut self, source: Record, anchors: Vec<Hit>) {
-        for family in anchors.iter().map(|hit| &hit.family).collect::<BTreeSet<_>>() {
-            let count = self.families.entry(family.clone()).or_default();
-            *count = (*count + 1).min(MAX_RECORDS_PER_FAMILY);
+    fn retain(&mut self, fragment: String, reads: Vec<SupportedRead>) {
+        for family in reads.iter().flat_map(|r| r.anchors.iter().map(|hit| hit.family())).collect::<BTreeSet<_>>() {
+            *self.families.entry(family.to_owned()).or_default() += 1;
         }
-        self.seeds.push(Seed { source, anchors });
+        for family in reads.iter().flat_map(|r| &r.reliable_families).collect::<BTreeSet<_>>() {
+            *self.reliable.entry(family.clone()).or_default() += 1;
+        }
+        self.seeds.push(Seed { fragment, reads });
     }
 
-    fn has_space(&self, hit: &Hit) -> bool {
-        self.families.get(&hit.family).copied().unwrap_or_default() < MAX_RECORDS_PER_FAMILY
+    fn has_space(&self, family: &str) -> bool {
+        self.families.get(family).copied().unwrap_or_default() < MAX_RECORDS_PER_FAMILY
     }
 
-    fn exportable(&self) -> impl Iterator<Item = &Seed> {
-        self.seeds.iter().filter(|seed| {
-            seed.anchors.iter().any(|hit| self.families[&hit.family] >= MIN_READS)
-        })
+    fn exportable(&self, families: &BTreeSet<&str>, reliable: bool) -> Vec<Bait<'_>> {
+        self.seeds.iter().filter_map(|seed| {
+            let reads: Vec<_> = seed.reads.iter().filter(|read| {
+                read.anchors.iter().any(|hit| families.contains(hit.family())
+                    && (!reliable || read.reliable_families.contains(hit.family())))
+            }).collect();
+            let sequence = match reads.as_slice() {
+                [] => return None,
+                [single] => Cow::Borrowed(single.source.bases.as_slice()),
+                [first, second] => {
+                    // Count two positive mates as one molecule, while preventing
+                    // the creation of k-mers across their artificial boundary.
+                    let mut bases = first.source.bases.clone();
+                    bases.push(b'N');
+                    bases.extend_from_slice(&second.source.bases);
+                    Cow::Owned(bases)
+                }
+                _ => unreachable!("a bait observation has at most two reads"),
+            };
+            Some(Bait { fragment: &seed.fragment, reads, sequence })
+        }).collect()
     }
 
     fn core_supported(&self) -> bool {
         !self.core.is_empty()
-            && self.core.iter().all(|family| self.families.get(family).copied().unwrap_or(0) >= MIN_READS)
+            && self.core.iter().all(|family| self.reliable.get(family).copied().unwrap_or(0) >= MIN_READS)
     }
 
-    fn solid_count(&self, k: usize) -> usize {
-        solid_kmers(
-            k,
-            self.exportable().map(|seed| seed.source.bases.as_slice()),
-            MIN_READS as u32,
-            SEED_PEAK_FRACTION,
-        )
-        .len()
+    fn families_with_support(&self, min: usize, reliable: bool) -> BTreeSet<&str> {
+        let counts = if reliable { &self.reliable } else { &self.families };
+        counts.iter().filter_map(|(name, &count)| (count >= min).then_some(name.as_str())).collect()
     }
+
+    fn ready_to_stop(&self, k: usize) -> bool {
+        self.core_supported() && solid_count(
+            &self.exportable(&self.families_with_support(MIN_READS, true), true),
+            k, MIN_READS,
+        ) > 0
+    }
+
+    fn bait(&self, k: usize, allow_two: bool, require_reliability: bool) -> (usize, usize, Vec<Bait<'_>>) {
+        let strict = self.exportable(&self.families_with_support(MIN_READS, require_reliability), require_reliability);
+        let count = solid_count(&strict, k, MIN_READS);
+        if count > 0 || !allow_two {
+            return (MIN_READS, count, strict);
+        }
+        let mut low_support = self.families_with_support(2, true);
+        low_support.retain(|family| solid_count(
+            &self.exportable(&BTreeSet::from([*family]), true), k, 2,
+        ) > 0);
+        let recovered = self.exportable(&low_support, true);
+        let count = solid_count(&recovered, k, 2);
+        if count > 0 { (2, count, recovered) } else { (MIN_READS, 0, strict) }
+    }
+}
+
+fn solid_count(baits: &[Bait<'_>], k: usize, min: usize) -> usize {
+    solid_kmers_for_initial_bait(k, baits.iter().map(|bait| bait.sequence.as_ref()), min as u32).len()
 }
 
 #[derive(Default, Serialize)]
@@ -132,40 +198,57 @@ struct ScanCounts {
     reads_scanned: usize,
     bases_scanned: u64,
     candidate_reads: usize,
+    full_protein_candidate_reads: usize,
+    cross_frame_candidate_reads: usize,
+    composition_rejected_reads: usize,
     truncated_reads: usize,
     no_winning_locus: usize,
     multiple_winning_targets: usize,
     other_target_reads: usize,
     duplicate_read_ids: usize,
+    fragments_scanned: usize,
 }
 
 struct Selection {
     targets: BTreeMap<String, Target>,
     retained_ids: BTreeSet<String>,
     counts: ScanCounts,
+    require_corroboration: bool,
+    short: bool,
 }
 
 impl Selection {
-    fn observe(&mut self, source: Record, detection: Detection) {
-        self.counts.reads_scanned += 1;
-        self.counts.bases_scanned += source.bases.len() as u64;
-        self.counts.candidate_reads += usize::from(!detection.hits.is_empty() || detection.truncated);
-        if detection.truncated {
-            self.counts.truncated_reads += 1;
-            return;
+    fn observe(&mut self, records: impl IntoIterator<Item = (Record, Evidence)>) {
+        self.counts.fragments_scanned += 1;
+        let mut supported = Vec::new();
+        let mut unusable = false;
+        for (source, detection) in records {
+            self.counts.reads_scanned += 1;
+            self.counts.bases_scanned += source.bases.len() as u64;
+            let full = detection.has_full_candidates();
+            let motif = detection.has_motif_candidates();
+            self.counts.full_protein_candidate_reads += usize::from(full);
+            self.counts.cross_frame_candidate_reads += usize::from(motif);
+            self.counts.candidate_reads += usize::from(full || motif);
+            self.counts.composition_rejected_reads += usize::from(detection.composition_rejected());
+            if detection.truncated() {
+                self.counts.truncated_reads += 1;
+                unusable = true;
+                continue;
+            }
+            match detection.into_call(source, self.require_corroboration) {
+                Call::Support(read) => supported.push(read),
+                Call::Ambiguous => {
+                    self.counts.multiple_winning_targets += 1;
+                    unusable = true;
+                }
+                Call::NoSupport => self.counts.no_winning_locus += usize::from(full || motif),
+            }
         }
-
-        let winners: Vec<_> = detection.hits.iter().enumerate()
-            .filter(|(_, hit)| hit.wins_locally(&detection.hits))
-            .map(|(index, _)| index)
-            .collect();
-        let Some(&index) = winners.first() else {
-            self.counts.no_winning_locus += usize::from(!detection.hits.is_empty());
-            return;
-        };
-        let name = &detection.hits[index].target;
-        // Independent competing-source loci cannot assign a full read to two baits.
-        if winners.iter().any(|&index| detection.hits[index].target != *name) {
+        let Some(first) = supported.first() else { return };
+        if unusable { return; }
+        let name = first.anchors[0].target();
+        if supported.iter().any(|r| r.anchors[0].target() != name) {
             self.counts.multiple_winning_targets += 1;
             return;
         }
@@ -173,20 +256,23 @@ impl Selection {
             self.counts.other_target_reads += 1;
             return;
         };
-        let winners: BTreeSet<_> = winners.into_iter()
-            .filter(|&index| target.has_space(&detection.hits[index]))
-            .collect();
-        if winners.is_empty() {
-            return;
+        let fragment = if self.short {
+            let key = crate::recruit::sample_name(first.source.id.as_bytes(), true);
+            std::str::from_utf8(key).expect("a mate name is a substring of a UTF-8 ID").to_owned()
+        } else {
+            first.source.id.clone()
+        };
+        for read in &mut supported {
+            read.anchors.retain(|hit| target.has_space(hit.family()));
+            read.reliable_families.retain(|name| target.has_space(name));
         }
-        if !self.retained_ids.insert(source.id.clone()) {
+        supported.retain(|read| !read.anchors.is_empty());
+        if supported.is_empty() { return; }
+        if !self.retained_ids.insert(fragment.clone()) {
             self.counts.duplicate_read_ids += 1;
             return;
         }
-        let anchors = detection.hits.into_iter().enumerate()
-            .filter_map(|(index, hit)| winners.contains(&index).then_some(hit))
-            .collect();
-        target.retain(source, anchors);
+        target.retain(fragment, supported);
     }
 }
 
@@ -200,12 +286,39 @@ pub(crate) fn prepare(
     lineage: Lineage,
     options: Options,
 ) -> Result<Vec<(String, PathBuf)>> {
+    if options.ovseed_paired {
+        ensure!(matches!(profile, Profile::Short) && reads.len() == 2,
+            "paired .ovseed protein preparation requires --profile short and two mate inputs");
+        return prepare_paired(library, [&reads[0], &reads[1]], allowed, out, recruit_k, lineage, options);
+    }
+    prepare_inputs(library, ScanInputs::Separate(reads), allowed, out, recruit_k, profile, lineage, options)
+}
+
+pub(crate) fn prepare_paired(
+    library: &Path,
+    mates: [&Path; 2],
+    allowed: &[&str],
+    out: &Path,
+    recruit_k: usize,
+    lineage: Lineage,
+    options: Options,
+) -> Result<Vec<(String, PathBuf)>> {
+    prepare_inputs(library, ScanInputs::Paired(mates), allowed, out, recruit_k, Profile::Short, lineage, options)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_inputs(
+    library: &Path,
+    input: ScanInputs<'_>,
+    allowed: &[&str],
+    out: &Path,
+    recruit_k: usize,
+    profile: Profile,
+    lineage: Lineage,
+    options: Options,
+) -> Result<Vec<(String, PathBuf)>> {
     let started = Instant::now();
     ensure!(!out.exists(), "output directory already exists: {}", out.display());
-    ensure!(
-        matches!(profile, Profile::Hifi | Profile::Ont),
-        ".ovseed protein bait expects HiFi or ONT"
-    );
     ensure!(
         allowed.iter().all(|name| matches!(*name, "mitochondrion" | "plastid")),
         "invalid organelle target for .ovseed protein bait"
@@ -214,10 +327,28 @@ pub(crate) fn prepare(
     let library_contents = load_library(library)?;
     let library_name = library_contents.name.clone();
     let library_sha = library_contents.sha256.clone();
+    let v4 = !library_contents.protein_motif_pairs.is_empty();
+    let pairs = dual_alphabet::motif_pairs_for_lineage(&library_contents.protein_motif_pairs, lineage);
+    let short = matches!(profile, Profile::Short);
+    ensure!(matches!(profile, Profile::Hifi | Profile::Ont) || v4,
+        ".ovseed protein bait for short or CLR reads needs a format 4 profile with motif pairs");
+    ensure!(!short || !pairs.is_empty(), "the selected .ovseed lineage has no short motif pairs");
+    let mut indexed_targets: BTreeSet<_> = pairs.iter().map(|pair| pair.target.clone()).collect();
     let (pack, mut core_by_target) = library_contents.into_protein(lineage, options.ovseed_genetic_code)?;
     let code = pack.genetic_code;
-    let detector = Detector::new(pack)?;
-    let indexed_targets: BTreeSet<_> = detector.families.iter().map(|(_, target)| target.clone()).collect();
+    let full = if short { None } else { Some(Detector::new(pack)?) };
+    if let Some(detector) = &full {
+        indexed_targets.extend(detector.families.iter().map(|(_, target)| target.clone()));
+    }
+    let motifs = if pairs.is_empty() { None } else { Some(cross_frame::Scanner::from_pairs(code, pairs)?) };
+    let mut methods = Vec::new();
+    if full.is_some() { methods.push("full_protein"); }
+    if motifs.is_some() { methods.push("cross_frame"); }
+    let scanner = Scanner { full, motifs };
+    let (reads, paired): (Vec<&Path>, _) = match input {
+        ScanInputs::Separate(reads) => (reads.iter().map(PathBuf::as_path).collect(), false),
+        ScanInputs::Paired(mates) => (mates.into_iter().collect(), true),
+    };
 
     let mut selection = Selection {
         targets: allowed.iter().map(|&target| {
@@ -228,17 +359,19 @@ pub(crate) fn prepare(
         }).collect(),
         retained_ids: BTreeSet::new(),
         counts: ScanCounts::default(),
+        require_corroboration: v4,
+        short,
     };
     let can_stop = !options.ovseed_no_early_stop
         && !selection.targets.is_empty()
         && selection.targets.values().all(|target| !target.core.is_empty());
-    let early = scan_until(reads, |bases| detector.detect(bases, MIN_ORF), |records, detections| {
-        for (source, detection) in records.drain(..).zip(detections) {
-            selection.observe(source, detection);
+    let early = scan_inputs_until(input, |bases| scanner.detect(bases), |records, detections| {
+        let mut observations = records.drain(..).zip(detections);
+        while let Some(first) = observations.next() {
+            let second = if paired { Some(observations.next().expect("paired batch")) } else { None };
+            selection.observe([Some(first), second].into_iter().flatten());
         }
-        Ok(can_stop
-            && selection.targets.values().all(Target::core_supported)
-            && selection.targets.values().all(|target| target.solid_count(recruit_k) > 0))
+        Ok(can_stop && selection.targets.values().all(|target| target.ready_to_stop(recruit_k)))
     })?;
 
     fs::create_dir(out).with_context(|| format!("creating {}", out.display()))?;
@@ -246,24 +379,37 @@ pub(crate) fn prepare(
     let mut baits = Vec::new();
     let mut targets = BTreeMap::new();
     for (target, selected) in &selection.targets {
-        let solid = selected.solid_count(recruit_k);
-        let mut exported = 0;
+        let allow_two = v4 && !early && matches!(profile, Profile::Hifi) && target == "mitochondrion";
+        let (min_support, solid, bait) = selected.bait(recruit_k, allow_two, early);
+        let mut exported_records = 0;
+        let mut exported_reads = 0;
+        let mut full_reads = 0;
+        let mut motif_reads = 0;
         let mut export_path = None;
         if solid > 0 {
             let path = out.join(format!("bait.{target}.fasta"));
             let mut fasta = BufWriter::new(File::create(&path)?);
-            for seed in selected.exportable() {
-                let record = &seed.source;
-                writeln!(fasta, ">{}", record.id)?;
-                fasta.write_all(&record.bases)?;
+            for seed in &bait {
+                writeln!(fasta, ">{}", seed.id())?;
+                fasta.write_all(&seed.sequence)?;
                 writeln!(fasta)?;
-                serde_json::to_writer(&mut sources, &json!({
-                    "target": target, "read_id": record.id,
-                    "file_index": record.file_index, "ordinal": record.ordinal,
-                    "bases": record.bases.len(), "whole_read": true, "anchors": seed.anchors,
-                }))?;
-                writeln!(sources)?;
-                exported += 1;
+                for read in &seed.reads {
+                    let record = &read.source;
+                    serde_json::to_writer(&mut sources, &json!({
+                        "target": target, "read_id": record.id, "seed_id": seed.id(),
+                        "fragment_id": seed.fragment, "mate": paired.then_some(record.file_index + 1),
+                        "file_index": record.file_index, "ordinal": record.ordinal,
+                        "bases": record.bases.len(), "whole_read": true, "anchors": read.anchors,
+                        "distributed_support": read.distributed_support,
+                        "high_confidence_families": read.reliable_families,
+                        "solid_min_support": min_support,
+                    }))?;
+                    writeln!(sources)?;
+                    exported_reads += 1;
+                    full_reads += usize::from(read.anchors.iter().any(|hit| !hit.is_motif()));
+                    motif_reads += usize::from(read.anchors.iter().any(|hit| hit.is_motif()));
+                }
+                exported_records += 1;
             }
             fasta.flush()?;
             export_path = Some(path.clone());
@@ -272,7 +418,10 @@ pub(crate) fn prepare(
         targets.insert(target, json!({
             "status": if solid > 0 { "sample_bait" } else { "stock_no_solid_kmers" },
             "core_families": selected.core, "distinct_retained_reads_by_family": selected.families,
-            "core_supported": selected.core_supported(), "exported_records": exported,
+            "distinct_reliable_observations_by_family": selected.reliable,
+            "core_supported": selected.core_supported(), "exported_records": exported_records,
+            "exported_original_reads": exported_reads, "exported_full_protein_reads": full_reads,
+            "exported_cross_frame_reads": motif_reads, "solid_min_support": min_support,
             "solid_kmers_before_union_with_stock": solid, "bait_path": export_path,
         }));
     }
@@ -281,7 +430,10 @@ pub(crate) fn prepare(
     serde_json::to_writer_pretty(&mut report, &json!({
         "library": library, "library_name": library_name, "library_sha256": library_sha,
         "inputs": reads, "profile": profile, "lineage": lineage.name(), "genetic_code": code,
-        "detector": "protein", "bait": "whole_original_read", "indexed_targets": indexed_targets,
+        "detector": "protein", "methods": methods, "indexed_targets": indexed_targets,
+        "bait": if paired { "paired_fragment" } else { "whole_original_read" },
+        "support_unit": if short { "fragment_name" } else { "read_id" },
+        "paired": paired, "requires_corroborated_core": v4,
         "recruit_k": recruit_k, "minimum_distinct_reads_per_core_family": MIN_READS,
         "max_retained_reads_per_family": MAX_RECORDS_PER_FAMILY,
         "early_stop_enabled": can_stop, "stopped_early": early,
@@ -296,6 +448,8 @@ pub(crate) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::Hit;
+    use super::evidence::Anchor;
 
     fn anchor(target: &str, score: i32, interval: [usize; 2]) -> Hit {
         Hit {
@@ -340,15 +494,53 @@ mod tests {
             ..Target::default()
         };
         for (index, family) in ["a", "a", "a", "b", "b", "b"].into_iter().enumerate() {
-            let mut hit = anchor("mitochondrion", 300, [10, 60]);
-            hit.family = family.into();
-            let sequence = vec![b'A'; 120];
-            selected.retain(Record {
-                file_index: 0, ordinal: index, id: format!("read{index}"), bases: sequence,
-            }, vec![hit]);
+            selected.retain(format!("read{index}"), vec![support(index, family, true)]);
             assert_eq!(selected.core_supported(), index == 5);
         }
-        assert_eq!(selected.exportable().count(), 6);
-        assert!(selected.exportable().all(|seed| seed.source.bases.len() == 120));
+        let export = selected.exportable(&selected.families_with_support(MIN_READS, true), true);
+        assert_eq!(export.len(), 6);
+        assert!(export.iter().all(|seed| seed.sequence.len() == 120));
+    }
+
+    fn support(index: usize, family: &str, reliable: bool) -> SupportedRead {
+        let mut hit = anchor("mitochondrion", 300, [10, 60]);
+        hit.family = family.into();
+        SupportedRead {
+            source: Record { file_index: 0, ordinal: index, id: format!("read{index}"), bases: vec![b'A'; 120] },
+            anchors: vec![Anchor::Full(hit)],
+            reliable_families: reliable.then(|| family.to_owned()).into_iter().collect(),
+            distributed_support: false,
+        }
+    }
+
+    #[test]
+    fn two_read_recovery_requires_the_same_reliable_family_and_cannot_stop_early() {
+        let mut selected = Target { core: BTreeSet::from(["a".to_owned()]), ..Target::default() };
+        selected.retain("one".into(), vec![support(0, "a", true)]);
+        selected.retain("uncorroborated".into(), vec![support(1, "a", false)]);
+        selected.retain("other-family".into(), vec![support(2, "b", true)]);
+        assert_eq!(selected.bait(21, true, false).1, 0);
+        selected.retain("two".into(), vec![support(3, "a", true)]);
+        assert!(!selected.ready_to_stop(21));
+        assert_eq!(selected.bait(21, false, false).1, 1); // three total observations in family a
+
+        let mut low = Target { core: BTreeSet::from(["a".to_owned()]), ..Target::default() };
+        low.retain("one".into(), vec![support(0, "a", true)]);
+        low.retain("two".into(), vec![support(1, "a", true)]);
+        let (minimum, words, bait) = low.bait(21, true, false);
+        assert_eq!((minimum, words, bait.len()), (2, 1, 2));
+        assert!(!low.ready_to_stop(21));
+    }
+
+    #[test]
+    fn two_positive_mates_are_one_word_and_family_observation() {
+        let mut selected = Target::default();
+        selected.retain("one".into(), vec![support(0, "a", true), support(1, "a", true)]);
+        assert_eq!(selected.families["a"], 1);
+        assert_eq!(selected.reliable["a"], 1);
+        assert_eq!(selected.bait(21, true, false).1, 0);
+        let export = selected.exportable(&BTreeSet::from(["a"]), true);
+        assert_eq!((export.len(), export[0].sequence.len()), (1, 241));
+        assert_eq!(export[0].sequence[120], b'N');
     }
 }
