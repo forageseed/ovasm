@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::panel::{genetic_code, residue_code, BLOSUM62, STOP};
 
+mod indel;
+
 use super::translate::Codons;
 use super::{MAX_GAP, MAX_INDEX_RESIDUES, MAX_KEY_POSTINGS, MAX_READ_PAIR_CHECKS, MAX_READ_POSTINGS, REDUCED};
 
@@ -17,7 +19,7 @@ const MAX_MOTIF_WIDTH: usize = 12;
 const MAX_NET_INDEL_BASES: usize = 24;
 const MAX_REPORTED_LOCI: usize = 512;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::seed_detect_cli) struct MotifPair {
     pub(in crate::seed_detect_cli) target: String,
@@ -42,6 +44,13 @@ pub(in crate::seed_detect_cli) struct AnchorEvidence {
     /// The offset in the oriented read, zero through two.
     pub(in crate::seed_detect_cli) frame: usize,
     pub(in crate::seed_detect_cli) representative_interval_aa: [usize; 2],
+    /// Bases present (+1) or missing (-1) inside a repaired anchor.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub(in crate::seed_detect_cli) indel_bases: i8,
+}
+
+fn is_zero(value: &i8) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -73,10 +82,22 @@ pub(in crate::seed_detect_cli) struct Hit {
 pub(in crate::seed_detect_cli) struct Evidence {
     pub(in crate::seed_detect_cli) truncated: bool,
     pub(in crate::seed_detect_cli) hits: Vec<Hit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::seed_detect_cli) clr_indel: Option<ClrIndelEvidence>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub(in crate::seed_detect_cli) struct ClrIndelEvidence {
+    pub(in crate::seed_detect_cli) fragment_postings: usize,
+    pub(in crate::seed_detect_cli) checked_anchors: usize,
+    pub(in crate::seed_detect_cli) repaired_anchors: usize,
+    pub(in crate::seed_detect_cli) pair_checks: usize,
+    /// The rescue budget was reached. No incomplete rescue votes are returned.
+    pub(in crate::seed_detect_cli) saturated: bool,
 }
 
 fn truncated() -> Evidence {
-    Evidence { truncated: true, hits: Vec::new() }
+    Evidence { truncated: true, ..Evidence::default() }
 }
 
 #[derive(Clone, Copy)]
@@ -104,11 +125,12 @@ struct Anchor {
     query: usize,
     width: usize,
     score: i32,
+    indel_bases: i8,
 }
 
 impl Anchor {
     fn end(self) -> usize {
-        self.query + 3 * self.width
+        self.query + (3 * self.width).saturating_add_signed(isize::from(self.indel_bases))
     }
 
     fn evidence(self, orientation: Orientation, donor: usize) -> AnchorEvidence {
@@ -116,6 +138,7 @@ impl Anchor {
             read_interval: orientation.interval(self.query, self.end()),
             frame: self.query % 3,
             representative_interval_aa: [donor, donor + self.width],
+            indel_bases: self.indel_bases,
         }
     }
 }
@@ -227,7 +250,7 @@ fn reduce(mut candidates: Vec<Locus<'_>>) -> Evidence {
             pair: x.pair,
         });
     }
-    Evidence { hits, truncated: false }
+    Evidence { hits, ..Evidence::default() }
 }
 
 fn window_score(query: &[u8], motif: &[u8]) -> i32 {
@@ -270,24 +293,46 @@ impl PreparedPair {
     }
 }
 
+type Anchors = BTreeMap<usize, [Vec<Anchor>; 2]>;
+
 pub(in crate::seed_detect_cli) struct Scanner {
     codons: Codons,
     pairs: Vec<PreparedPair>,
     postings: FxHashMap<(usize, u64), Vec<(usize, usize)>>,
     widths: Vec<usize>,
+    clr_indel: Option<indel::Index>,
 }
 
 impl Scanner {
     pub(in crate::seed_detect_cli) fn detect(&self, read: &[u8]) -> Evidence {
         let mut budget = Budget::default();
         let mut hits = Vec::new();
+        let mut anchors = [None, None];
         for reverse in [false, true] {
             let orientation = Orientation { reverse, read_len: read.len() };
-            if self.scan(read, orientation, &mut budget, &mut hits).is_none() {
+            let Some(mut found) = self.collect_exact(read, orientation, &mut budget) else {
                 return truncated();
+            };
+            if self.pair_anchors(&mut found, orientation, false, &mut budget, &mut hits).is_none() {
+                return truncated();
+            }
+            if self.clr_indel.is_some() {
+                anchors[usize::from(reverse)] = Some(found);
+            }
+        }
+        if let Some(index) = &self.clr_indel {
+            if hits.is_empty() {
+                return index.rescue(self, read, anchors.map(Option::unwrap_or_default));
             }
         }
         reduce(hits)
+    }
+
+    /// Enable the bounded internal-indel fallback for mitochondrial motifs.
+    pub(in crate::seed_detect_cli) fn from_pairs_clr(code: u8, input: Vec<MotifPair>) -> Result<Self> {
+        let mut scanner = Self::from_pairs(code, input)?;
+        scanner.clr_indel = Some(indel::Index::new(genetic_code(code)?, &scanner.pairs)?);
+        Ok(scanner)
     }
 
     pub(in crate::seed_detect_cli) fn from_pairs(code: u8, input: Vec<MotifPair>) -> Result<Self> {
@@ -327,17 +372,19 @@ impl Scanner {
             pairs.push(PreparedPair { marker, windows });
         }
         postings.retain(|_, items| items.len() <= MAX_KEY_POSTINGS);
-        Ok(Self { codons: Codons::new(genetic_code(code)?), pairs, postings, widths: widths.into_iter().collect() })
+        Ok(Self {
+            codons: Codons::new(genetic_code(code)?), pairs, postings,
+            widths: widths.into_iter().collect(), clr_indel: None,
+        })
     }
 
-    fn scan<'a>(
-        &'a self,
+    fn collect_exact(
+        &self,
         read: &[u8],
         orientation: Orientation,
         budget: &mut Budget,
-        hits: &mut Vec<Locus<'a>>,
-    ) -> Option<()> {
-        let mut found = BTreeMap::<usize, [Vec<Anchor>; 2]>::new();
+    ) -> Option<Anchors> {
+        let mut found = Anchors::new();
         each_orf(&self.codons, read, orientation.reverse, |start, orf| {
             for &width in &self.widths {
                 if orf.len() < width {
@@ -358,19 +405,30 @@ impl Scanner {
                         }
                         let score = window_score(observed, expected);
                         found.entry(index).or_default()[side].push(Anchor {
-                            query: start + 3 * j, width, score,
+                            query: start + 3 * j, width, score, indel_bases: 0,
                         });
                     }
                 }
             }
             Some(())
         })?;
-        for (id, [left, mut right]) in found {
+        Some(found)
+    }
+
+    fn pair_anchors<'a>(
+        &'a self,
+        found: &mut Anchors,
+        orientation: Orientation,
+        require_edit: bool,
+        budget: &mut Budget,
+        hits: &mut Vec<Locus<'a>>,
+    ) -> Option<()> {
+        for (&id, [left, right]) in found {
             let marker = &self.pairs[id].marker;
             let label = Label { target: &marker.target, family: &marker.family, representative: &marker.id,
                                 layer: Some(&marker.layer) };
             right.sort_unstable_by_key(|a| a.query);
-            for left in left {
+            for &left in left.iter() {
                 let first = right.partition_point(|a| a.query < left.end());
                 for &seen in &right[first..] {
                     let gap = seen.query - left.query;
@@ -378,6 +436,9 @@ impl Scanner {
                         break;
                     }
                     budget.pair()?;
+                    if require_edit && left.indel_bases == 0 && seen.indel_bases == 0 {
+                        continue;
+                    }
                     let donor_gap = ((gap + 1) / 3).clamp(marker.gap_min_aa, marker.gap_max_aa);
                     if !compatible(gap, donor_gap) {
                         continue;
@@ -459,6 +520,111 @@ mod tests {
                 assert_eq!(hit.cross_frame_links, usize::from(delta != 0));
             }
         }
+    }
+
+    fn internal_edit(mut bases: Vec<u8>, delta: i8) -> Vec<u8> {
+        match delta {
+            1 => bases.insert(10, b'A'),
+            -1 => { bases.remove(10); },
+            0 => {}
+            _ => panic!("invalid test edit"),
+        }
+        bases
+    }
+
+    #[test]
+    fn clr_recovers_one_internal_base_edit_in_either_or_both_anchors() {
+        let short_marker = || {
+            let mut marker = motif_marker();
+            marker.left.truncate(6);
+            marker.right.truncate(6);
+            marker
+        };
+        let strict = Scanner::from_pairs(1, vec![short_marker()]).unwrap();
+        let tolerant = Scanner::from_pairs_clr(1, vec![short_marker()]).unwrap();
+        for (left_delta, right_delta) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, -1)] {
+            let mut read = internal_edit(dna(&LEFT[..6]), left_delta);
+            let left_len = read.len();
+            let right_start = (3 * GAP_AA).saturating_add_signed(isize::from(left_delta));
+            read.resize(right_start, b'N');
+            read.extend(internal_edit(dna(&RIGHT[..6]), right_delta));
+            for reverse in [false, true] {
+                let bases = if reverse { revcomp(&read) } else { read.clone() };
+                assert!(strict.detect(&bases).hits.is_empty(), "strict unexpectedly matched");
+                let got = tolerant.detect(&bases);
+                assert!(!got.truncated);
+                let diagnostic = got.clr_indel.as_ref().unwrap();
+                assert!(!diagnostic.saturated && diagnostic.repaired_anchors >= 1);
+                assert!(diagnostic.fragment_postings > 0 && diagnostic.checked_anchors > 0);
+                let strand = if reverse { '-' } else { '+' };
+                let hit = got.hits.iter().find(|h| h.strand == strand).unwrap();
+                assert_eq!(hit.read_interval, [0, read.len()]);
+                assert_eq!((hit.pair.left.indel_bases, hit.pair.right.indel_bases), (left_delta, right_delta));
+                let left_interval = if reverse { [read.len() - left_len, read.len()] } else { [0, left_len] };
+                assert_eq!(hit.pair.left.read_interval, left_interval);
+                assert_eq!(hit.pair.net_indel_bases, i32::from(left_delta));
+            }
+        }
+    }
+
+    #[test]
+    fn clr_rescue_requires_both_flanks_fixed_sites_and_pair_spacing() {
+        let mut marker = motif_marker();
+        marker.left_fixed.push(0);
+        let scanner = Scanner::from_pairs_clr(1, vec![marker]).unwrap();
+        for left in ["YFQTPGAD", "WFQTPGAY"] {
+            let mut read = internal_edit(dna(left), 1);
+            read.resize(3 * GAP_AA + 1, b'N');
+            read.extend(dna(RIGHT));
+            assert!(scanner.detect(&read).hits.is_empty());
+        }
+        let mut distant = internal_edit(dna(LEFT), 1);
+        distant.resize(3 * GAP_AA + 25, b'N');
+        distant.extend(dna(RIGHT));
+        assert!(scanner.detect(&distant).hits.is_empty());
+        let mut ambiguous = internal_edit(dna(LEFT), 1);
+        ambiguous[10] = b'N';
+        ambiguous.resize(3 * GAP_AA + 1, b'N');
+        ambiguous.extend(dna(RIGHT));
+        assert!(scanner.detect(&ambiguous).hits.is_empty());
+    }
+
+    #[test]
+    fn clr_rescue_limits_keep_strict_hits_and_never_vote_from_partial_work() {
+        let markers = || {
+            let mut common_fragment = motif_marker();
+            common_fragment.id = "repetitive-fragment".into();
+            common_fragment.left = "AAAACGWF".into();
+            vec![motif_marker(), common_fragment]
+        };
+        let strict = Scanner::from_pairs(1, markers()).unwrap();
+        let tolerant = Scanner::from_pairs_clr(1, markers()).unwrap();
+        let mut repeats = b"GCA".repeat(MAX_READ_POSTINGS + 5);
+        let got = tolerant.detect(&repeats);
+        assert!(!got.truncated && got.hits.is_empty());
+        let stats = got.clr_indel.unwrap();
+        assert!(stats.saturated && stats.fragment_postings > MAX_READ_POSTINGS);
+        repeats.extend(b"NNN");
+        repeats.extend(motif_read(3 * GAP_AA, &dna(RIGHT)));
+        let legacy_json = serde_json::to_value(strict.detect(&repeats)).unwrap();
+        let opted_in_json = serde_json::to_value(tolerant.detect(&repeats)).unwrap();
+        assert_eq!(legacy_json, opted_in_json);
+        assert_eq!(legacy_json["hits"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn clr_rescue_does_not_relax_plastid_pairs() {
+        let mut plastid = motif_marker();
+        plastid.target = "plastid".into();
+        let mut mito = motif_marker();
+        mito.left = "KPDGFCAV".into();
+        let scanner = Scanner::from_pairs_clr(1, vec![plastid, mito]).unwrap();
+        let exact = motif_read(3 * GAP_AA, &dna(RIGHT));
+        assert_eq!(scanner.detect(&exact).hits[0].target, "plastid");
+        let mut edited = internal_edit(dna(LEFT), 1);
+        edited.resize(3 * GAP_AA + 1, b'N');
+        edited.extend(dna(RIGHT));
+        assert!(scanner.detect(&edited).hits.is_empty());
     }
 
     #[test]
