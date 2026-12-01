@@ -161,8 +161,12 @@ def profile(source, default, allowed, exclude, limit):
         target, gene, donor = TARGETS[fields[0]], fields[1].lower(), fields[2]
         if not re.fullmatch(r"[a-z0-9._-]+", gene):
             raise ValueError(f"{source}: invalid family {gene!r}")
-        genus = genus_of(donor)
         source_counts["records"] += 1
+        try:
+            genus = genus_of(donor)
+        except ValueError:
+            source_counts["unverified_donor_genus"] += 1
+            continue
         if genus in exclude:
             source_counts["excluded"] += 1
             continue
