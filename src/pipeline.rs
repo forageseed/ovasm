@@ -701,6 +701,9 @@ struct GraphAttempts<'a> {
     /// plastid-copy rule needs most of a component to be plastid (`components::run_with_other`).
     finished_plastid_words: Option<&'a crate::graph_end_addback::Words>,
     profiles: &'a std::cell::RefCell<Vec<AttemptProfile>>,
+    /// A graph of more unitigs than this is not evaluated: the attempt returns its counts with no
+    /// molecule (the caller judges them). None: every graph is evaluated.
+    unitig_cap: Option<usize>,
 }
 
 /// The plant mitochondrion output rule (`master` module, `linearize::promote_master_circle`):
@@ -891,6 +894,32 @@ impl Attempts for GraphAttempts<'_> {
         };
         let filter_seconds = t_flt.elapsed().as_secs_f64();
         let open_ends = crate::assemble::open_ends(&graph);
+        if over_unitig_cap(unitigs, self.unitig_cap) {
+            // Potentilla anserina at nuclear 1x: 45 reads at k=1001 gave 2,759 unitigs, and
+            // evaluating them (1,420 molecules, search truncated) took 15.5 GB of 0.6 GB's run.
+            let k = assembly["k"].as_u64().context("assembly.json has no k")? as usize;
+            let rec = attempt_guard.finish();
+            self.profiles.borrow_mut().push(AttemptProfile {
+                k,
+                elapsed_seconds: rec.elapsed_seconds,
+                assemble_seconds,
+                filter_seconds,
+                evidence_seconds: 0.0,
+                linearize_seconds: 0.0,
+                stage_peak_rss_mb: rec.stage_peak_rss_mb,
+            });
+            log(&format!("k={k} gave {unitigs} unitigs, over the {} the caller evaluates", self.unitig_cap.unwrap_or(0)));
+            return Ok(Outcome {
+                k,
+                molecules: 0,
+                molecule_bases: 0,
+                circular_bases: 0,
+                pieces: 0,
+                total_length,
+                unitigs,
+                open_ends,
+            });
+        }
         if total_length == 0 {
             // nothing over the node threshold at this k: no molecule, and the ladder goes on
             // (`solve linearize` refuses an empty graph)
@@ -1296,6 +1325,35 @@ fn recruitment_summary(report: &Value, index: usize, organelle: &str, gated: boo
         .collect();
     out.insert("warnings".into(), warnings.into());
     Value::Object(out)
+}
+
+/// Recruited bases under `min_recruited_bases` still assembled, as a partial result
+/// (`below_minimum`): two animal mitogenomes' worth, enough for contigs. ld1 depth ladder, nuclear
+/// tier 1x (2026-11-26): the Potentilla anserina mitochondrion (295 kb) recruited 11 reads, 78 kb,
+/// and the run stopped with nothing; under the 100 kb land-plant floor the reads are too few for
+/// the genome but not for its pieces, and contigs say where recruitment stopped.
+const PARTIAL_MIN_RECRUITED_BASES: u64 = 30_000;
+
+/// `require_enough`, failing soft: under `min` but at `PARTIAL_MIN_RECRUITED_BASES` or more the
+/// reads are assembled and the result can only be partial (`result::organelle`); the note says
+/// so in `summary.json` (`seed_database.below_minimum`). Under both floors, the error as before.
+fn below_minimum(organelle: &str, reads: u64, bases: u64, source: &str, min: u64) -> Result<Option<Value>> {
+    match require_enough(organelle, reads, bases, source, min) {
+        Ok(()) => Ok(None),
+        // the refusal is for runs under both floors; this one is assembled, and says so
+        Err(_) if bases >= PARTIAL_MIN_RECRUITED_BASES.min(min) => {
+            log(&format!(
+                "{organelle}: {reads} reads ({bases} bp) recruited, under the {min} bp a genome \
+                 needs: assembling them anyway, as a partial result"
+            ));
+            Ok(Some(json!({"recruited_bases": bases, "recruited_reads": reads, "min_bases": min,
+                "note": format!("assembled from {reads} reads ({bases} bp) for the {organelle} from \
+                    {source}, fewer than the {min} bp a whole genome needs: the result is partial \
+                    (its contigs show where recruitment stopped); closer seeds (--seeds), seed-free \
+                    discovery (--recruit discover) or deeper reads may recruit the rest")})))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Stop before assembly when recruitment left too little to assemble anything.
@@ -1802,13 +1860,15 @@ fn recruit_all(
                 }
                 (None, None) => unreachable!("recruitment uses seeds, discovery or both"),
             };
-            require_enough(
+            if let Some(note) = below_minimum(
                 organelle,
                 n_reads,
                 n_bases,
                 &source,
                 min_recruited_bases(cfg.seed_lineage),
-            )?;
+            )? {
+                seed_info.insert("below_minimum".into(), note);
+            }
             Ok(Recruited {
                 reads: vec![reads],
                 kept: Some((n_reads, n_bases)),
@@ -2936,6 +2996,16 @@ fn pre_vet_open_component(
     None
 }
 
+/// Whether a graph of `unitigs` is over the cap, which is none when `cap` is None; a graph of
+/// exactly `cap` is evaluated.
+fn over_unitig_cap(unitigs: usize, cap: Option<usize>) -> bool {
+    cap.is_some_and(|cap| unitigs > cap)
+}
+
+/// Most unitigs a local closure's graph may have (`try_local_k_stepdown_close`): a graph of more
+/// is given up at once, without the evaluation that would find the same.
+const LOCAL_CLOSE_MAX_UNITIGS: usize = 150;
+
 fn try_local_k_stepdown_close(
     comp_reads: &[PathBuf],
     work_dir: &Path,
@@ -2965,13 +3035,14 @@ fn try_local_k_stepdown_close(
             rescued_repeat_copies: false,
             finished_plastid_words: None,
             profiles: &ga_profiles,
+            unitig_cap: Some(LOCAL_CLOSE_MAX_UNITIGS),
         };
         let Ok(o) = ga.attempt(Some(k_try)) else {
             continue;
         };
-        if o.unitigs > 150 || o.total_length > max_graph_bases {
+        if o.unitigs > LOCAL_CLOSE_MAX_UNITIGS || o.total_length > max_graph_bases {
             log(&format!(
-                "tri-seed local close aborted at k={k_try}: {} unitigs, {} bp (cap 150 / {max_graph_bases})",
+                "tri-seed local close aborted at k={k_try}: {} unitigs, {} bp (cap {LOCAL_CLOSE_MAX_UNITIGS} / {max_graph_bases})",
                 o.unitigs, o.total_length
             ));
             break;
@@ -3226,6 +3297,7 @@ fn rescue_autonomous_closed_circles(
         rescued_repeat_copies: false,
         finished_plastid_words: None,
         profiles: &sub_profiles,
+        unitig_cap: None,
     };
     let sub_ladder = k_ladder(&mut sub_attempts, true, None)?;
     let mol_path = asm_dir.join("molecules.fasta");
@@ -4927,6 +4999,7 @@ fn assemble_organelle(
         rescued_repeat_copies: false,
         finished_plastid_words: finished_plastid.map(|pt| &pt.words).or(recruited_plastid_words.as_ref()),
         profiles: &attempt_profiles,
+        unitig_cap: None,
     };
     let k_ladder_guard = StageGuard::start("k_ladder");
     let mut ladder = match cfg.read_type {
@@ -6979,7 +7052,7 @@ mod tests {
         let test_profiles = std::cell::RefCell::new(Vec::new());
         let mut attempts = GraphAttempts {reads: &reads, read_context: None, dir: &dir,
             read_type: ReadType::Hifi, filter: None, nuclear_share: None, depth_reference: None,
-            experimental_deep_bubble_fraction: None, master_circle: true, rescued_repeat_copies: false, high_error: false, finished_plastid_words: None, profiles: &test_profiles};
+            experimental_deep_bubble_fraction: None, master_circle: true, rescued_repeat_copies: false, high_error: false, finished_plastid_words: None, profiles: &test_profiles, unitig_cap: None};
         let mol = dir.join("molecules.fasta");
         let iso = crate::linearize::isoform_fasta_path(&mol);
         assert!(ATTEMPT_FILES.contains(&iso.file_name().unwrap().to_str().unwrap()));
@@ -7010,7 +7083,7 @@ mod tests {
         let reads=Vec::new();
         let test_profiles=std::cell::RefCell::new(Vec::new());
         let mut attempts=GraphAttempts {reads:&reads,read_context:None,dir:&dir,
-            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,master_circle:false,rescued_repeat_copies:false,high_error:false,finished_plastid_words:None,profiles:&test_profiles};
+            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,master_circle:false,rescued_repeat_copies:false,high_error:false,finished_plastid_words:None,profiles:&test_profiles,unitig_cap:None};
         // Restoring a retry must restore its family, including the absence of one.
         let family=dir.join("molecules.configurations.fasta");
         fs::write(&family,"best family").unwrap();
@@ -7453,6 +7526,15 @@ mod tests {
         assert!(e.contains("recruited 4 reads (4000 bp) for the mitochondrion from seed.fa"));
         assert!(e.contains("too little to assemble anything"));
         assert!(e.contains("closer reference seed") && e.contains("seed-free discovery"));
+        // under the floor but with enough for contigs: assembled, noted as below the minimum
+        assert!(below_minimum("plastid", 900, min, "seed.fa", min).unwrap().is_none());
+        let note = below_minimum("mitochondrion", 11, 77_606, "seed.fa", min).unwrap().unwrap();
+        assert_eq!((note["recruited_bases"].as_u64(), note["min_bases"].as_u64()), (Some(77_606), Some(min)));
+        let text = note["note"].as_str().unwrap();
+        assert!(text.contains("assembled from 11 reads (77606 bp)") && text.contains("partial"), "{text}");
+        assert!(!text.contains("too little to assemble anything"), "{text}");
+        assert!(below_minimum("mitochondrion", 4, 4000, "seed.fa", min).is_err());
+        assert!(below_minimum("mitochondrion", 4, 29_999, "seed.fa", 30_000).is_err());
     }
 
     #[test]
@@ -8409,4 +8491,16 @@ mod tests {
         assert_eq!(lin["components"][0]["molecules"], json!(1));
         assert_eq!(lin["components"][1]["molecules"], json!(1));
     }
+
+    #[test]
+    fn a_local_closure_graph_is_evaluated_up_to_its_cap_and_given_up_over_it() {
+        assert_eq!(LOCAL_CLOSE_MAX_UNITIGS, 150);
+        assert!(!over_unitig_cap(150, Some(LOCAL_CLOSE_MAX_UNITIGS)));
+        assert!(over_unitig_cap(151, Some(LOCAL_CLOSE_MAX_UNITIGS)));
+        assert!(!over_unitig_cap(1_000_000, None), "no cap, every graph is evaluated");
+        // the closure judges a graph the attempt gave up on as it judged an evaluated one over 150
+        let (unitigs, total, max_bases) = (151usize, 10u64, 1_500_000u64);
+        assert!(unitigs > LOCAL_CLOSE_MAX_UNITIGS || total > max_bases);
+    }
+
 }

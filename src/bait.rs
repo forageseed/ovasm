@@ -19,6 +19,10 @@ pub struct Target {
     pub seed_files: Vec<String>,
     /// Seeded from reads of the sample (`add_seed_reads`): complete, so never extended.
     pub from_reads: bool,
+    /// The share of a read this target's bait must hold for the read to join it, where it is not
+    /// the run's `ClassifyParams::min_cover` (`recruit::SHALLOW_MIN_COVER`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_cover: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -279,8 +283,19 @@ impl BaitSet {
             seed_length: 0,
             seed_files: Vec::new(),
             from_reads: false,
+            min_cover: None,
         });
         Ok(self.targets.len() - 1)
+    }
+
+    /// The share of a read target `t`'s bait must hold for the read to join it.
+    pub fn cover_of(&self, t: usize, default: f64) -> f64 {
+        self.targets.get(t).and_then(|x| x.min_cover).unwrap_or(default)
+    }
+
+    /// The lowest `cover_of` of any target: what a read left out of every target can still reach.
+    pub fn lowest_cover(&self, default: f64) -> f64 {
+        self.targets.iter().map(|x| x.min_cover.unwrap_or(default)).fold(default, f64::min)
     }
 
     /// Add every canonical k-mer of every record in a FASTA/FASTQ(.gz) seed file.
