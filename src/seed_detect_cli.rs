@@ -204,8 +204,17 @@ impl MarkerEntry {
     }
 }
 
+#[derive(Clone, Copy, Default, Serialize)]
+struct LibraryTiming {
+    read_seconds: f64,
+    json_seconds: f64,
+    validation_seconds: f64,
+    sha256_seconds: f64,
+}
+
 struct LoadedLibrary {
     name: String,
+    timing: LibraryTiming,
     sha256: String,
     markers: Vec<Marker>,
     protein: Option<protein::Pack>,
@@ -235,9 +244,14 @@ impl LoadedLibrary {
 }
 
 fn load_library(path: &Path) -> Result<LoadedLibrary> {
+    let mut phase = Instant::now();
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let read_seconds = phase.elapsed().as_secs_f64();
+    phase = Instant::now();
     let pack: MarkerPack =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+    let json_seconds = phase.elapsed().as_secs_f64();
+    phase = Instant::now();
     let usable = match pack.format_version {
         1 => {
             pack.protein.is_none()
@@ -304,9 +318,15 @@ fn load_library(path: &Path) -> Result<LoadedLibrary> {
     if pack.recruit_support == RecruitSupport::GeneFamily && annotated_seeds == 0 {
         bail!("gene_family recruitment support requires annotated DNA seed markers");
     }
+    let validation_seconds = phase.elapsed().as_secs_f64();
+    phase = Instant::now();
+    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let timing = LibraryTiming { read_seconds, json_seconds, validation_seconds,
+                                 sha256_seconds: phase.elapsed().as_secs_f64() };
     Ok(LoadedLibrary {
         name: pack.name,
-        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        timing,
+        sha256,
         markers,
         protein: pack.protein,
         protein_profiles: pack.protein_profiles,

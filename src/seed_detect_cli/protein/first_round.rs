@@ -330,6 +330,8 @@ fn prepare_inputs(
     );
     ensure!((1..=crate::kmer::MAX_K).contains(&recruit_k), "invalid .ovseed recruitment k");
     let library_contents = load_library(library)?;
+    let library_timing = library_contents.timing;
+    let mut phase = Instant::now();
     let library_name = library_contents.name.clone();
     let library_sha = library_contents.sha256.clone();
     let v4 = !library_contents.protein_motif_pairs.is_empty();
@@ -341,10 +343,14 @@ fn prepare_inputs(
     let mut indexed_targets: BTreeSet<_> = pairs.iter().map(|pair| pair.target.clone()).collect();
     let (pack, mut core_by_target) = library_contents.into_protein(lineage, options.ovseed_genetic_code)?;
     let code = pack.genetic_code;
+    let lineage_seconds = phase.elapsed().as_secs_f64();
+    phase = Instant::now();
     let full = if short { None } else { Some(Detector::new(pack)?.with_lineage(Some(lineage))) };
     if let Some(detector) = &full {
         indexed_targets.extend(detector.families.iter().map(|(_, target)| target.clone()));
     }
+    let protein_index_seconds = phase.elapsed().as_secs_f64();
+    phase = Instant::now();
     let motifs = if pairs.is_empty() { None } else { Some(cross_frame::Scanner::from_pairs(code, pairs)?) };
     let mut methods = Vec::new();
     if full.is_some() { methods.push("full_protein"); }
@@ -354,6 +360,7 @@ fn prepare_inputs(
         .map(|_| crate::panel::LINEAGE_MAX_EVALUE);
     let staged = v4 && lineage == Lineage::Landplants && matches!(profile, Profile::Hifi | Profile::Ont);
     let scanner = Scanner::new(full, motifs, staged).with_targets(allowed);
+    let motif_index_seconds = phase.elapsed().as_secs_f64();
     let (reads, paired): (Vec<&Path>, _) = match input {
         ScanInputs::Separate(reads) => (reads.iter().map(PathBuf::as_path).collect(), false),
         ScanInputs::Paired(mates) => (mates.into_iter().collect(), true),
@@ -383,6 +390,7 @@ fn prepare_inputs(
         && !(scan_plant_mitochondria || scan_fungal_mitochondria)
         && !selection.targets.is_empty()
         && selection.targets.values().all(|target| !target.core.is_empty());
+    phase = Instant::now();
     let early = scan_inputs_until(input, |bases| scanner.detect(bases), |records, detections| {
         let mut observations = records.drain(..).zip(detections);
         while let Some(first) = observations.next() {
@@ -392,6 +400,8 @@ fn prepare_inputs(
         Ok(can_stop && selection.targets.values().all(|target| target.ready_to_stop(recruit_k)))
     })?;
 
+    let scan_seconds = phase.elapsed().as_secs_f64();
+    phase = Instant::now();
     fs::create_dir(out).with_context(|| format!("creating {}", out.display()))?;
     let mut sources = BufWriter::new(File::create(out.join("bait-sources.jsonl"))?);
     let mut baits = Vec::new();
@@ -463,6 +473,15 @@ fn prepare_inputs(
         "fungal_mitochondrial_full_scan": scan_fungal_mitochondria,
         "stop_reason": if early { "core_threshold_reached" } else { "input_exhausted" },
         "counts": selection.counts, "targets": targets, "elapsed_seconds": started.elapsed().as_secs_f64(),
+        "stage_seconds": {
+            "read_seconds": library_timing.read_seconds,
+            "json_seconds": library_timing.json_seconds,
+            "validation_seconds": library_timing.validation_seconds,
+            "sha256_seconds": library_timing.sha256_seconds,
+            "lineage_seconds": lineage_seconds, "protein_index_seconds": protein_index_seconds,
+            "motif_index_seconds": motif_index_seconds, "scan_seconds": scan_seconds,
+            "bait_export_seconds": phase.elapsed().as_secs_f64(),
+        },
     }))?;
     writeln!(report)?;
     report.flush()?;
