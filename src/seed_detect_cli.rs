@@ -52,6 +52,9 @@ pub(crate) struct DetectArgs {
     /// NCBI translation table from the selected protein profile's allowed tables.
     #[arg(long)]
     genetic_code: Option<u8>,
+    /// Rescue internal one-base indels in plant mitochondrial CLR motif anchors.
+    #[arg(long)]
+    clr_indel: bool,
     /// Minimum length of a stop-free translation for protein-family detection (default 80 aa).
     #[arg(long)]
     min_protein_orf: Option<usize>,
@@ -568,6 +571,9 @@ pub(crate) fn run(args: DetectArgs) -> Result<()> {
     };
     if matches!(kind, DetectorKind::CrossFrameProtein | DetectorKind::Combined) {
         return dual_alphabet::run(args, library, kind, started);
+    }
+    if args.clr_indel {
+        bail!("--clr-indel requires --detector cross-frame-protein or combined");
     }
     if matches!(kind, DetectorKind::Protein) {
         if args.method != Method::Linked || args.k.is_some() || args.bait_flank != 0 || args.max_seeds != 0 {

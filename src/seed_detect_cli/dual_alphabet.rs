@@ -1,5 +1,6 @@
-//! Explicit CLR motif and mixed-alphabet detection. The normal recruitment path is independent.
+//! Explicit motif and mixed-alphabet detection. The normal recruitment path is independent.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -8,15 +9,23 @@ use std::time::Instant;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::protein::cross_frame::{Evidence, Hit, MotifPair, Scanner};
+use super::protein::cross_frame::{ClrIndelEvidence, Evidence, Hit, MotifPair, Scanner};
 use super::{scan_with, DetectArgs, DetectorKind, LoadedLibrary};
-use crate::seed_detect::{Detection, Detector, Method, Profile};
+use crate::seed_detect::{is_unvetoed_seed, Detection, Detector, Method, Profile};
+use crate::seeddb::Lineage;
 
 #[derive(Deserialize)]
 pub(super) struct ProfileMotif {
     lineages: Vec<String>,
     #[serde(flatten)]
     pair: MotifPair,
+}
+
+pub(super) fn motif_pairs_for_lineage(motifs: &[ProfileMotif], lineage: Lineage) -> Vec<MotifPair> {
+    motifs.iter()
+        .filter(|motif| motif.lineages.iter().any(|name| name == lineage.name()))
+        .map(|motif| motif.pair.clone())
+        .collect()
 }
 
 pub(super) fn validate_membership(motifs: &[ProfileMotif]) -> Result<()> {
@@ -44,56 +53,129 @@ pub(super) fn validate_membership(motifs: &[ProfileMotif]) -> Result<()> {
     Ok(())
 }
 
+const CONFLICT_MARGIN: u8 = 2;
+const MAX_INDEPENDENT_SUPPORT: usize = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Channel {
+    Dna,
+    Protein,
+}
+
+#[derive(Clone, Copy)]
+struct Observation<'a> {
+    target: &'a str,
+    marker: &'a str,
+    interval: [usize; 2],
+    channel: Channel,
+    quality: u8,
+    cross_frame: bool,
+}
+
 #[derive(Default, Serialize)]
 struct Votes {
     dna: bool,
+    dna_windows: BTreeSet<String>,
     protein_families: BTreeSet<String>,
     cross_frame: bool,
+    dna_score: u8,
+    protein_score: u8,
     score: u8,
+    #[serde(skip)]
+    dna_intervals: Vec<[usize; 2]>,
+    #[serde(skip)]
+    protein_intervals: Vec<[usize; 2]>,
 }
 
-fn overlaps_at_locus(first: &Hit, second: &Hit) -> bool {
-    let [left, right] = first.read_interval;
-    let [other_left, other_right] = second.read_interval;
-    let overlap = right.min(other_right).saturating_sub(left.max(other_left));
-    let shorter = (right - left).min(other_right - other_left);
-    overlap > 0 && overlap >= shorter.div_ceil(2)
-}
-
-fn collect_votes(dna: Option<&str>, hits: &[Hit]) -> BTreeMap<String, Votes> {
-    let mut votes = BTreeMap::<String, Votes>::new();
-    if let Some(target) = dna {
-        votes.entry(target.to_owned()).or_default().dna = true;
+fn observations<'a>(dna: &'a Detection, proteins: &'a [Hit]) -> Vec<Observation<'a>> {
+    let mut evidence = Vec::with_capacity(dna.hits.len() + proteins.len());
+    for hit in dna.hits.iter().filter(|hit| is_unvetoed_seed(hit, &dna.hits)) {
+        let span = hit.end - hit.start;
+        let quality = if hit.edits == 0 { 5 } else if hit.edits * 20 <= span { 4 } else { 3 };
+        evidence.push(Observation {
+            target: &hit.target,
+            marker: &hit.marker_id,
+            interval: [hit.start, hit.end],
+            channel: Channel::Dna,
+            quality,
+            cross_frame: false,
+        });
     }
-    for hit in hits {
-        // Source labels that explain the same motif locus cannot independently support a read.
-        if hits.iter().any(|other| other.target != hit.target && overlaps_at_locus(hit, other)) {
+    for hit in proteins {
+        let edited = hit.pair.left.indel_bases != 0 || hit.pair.right.indel_bases != 0;
+        let quality = if edited { 3 } else if hit.confidence >= 90 { 5 }
+            else if hit.confidence >= 75 { 4 } else { 3 };
+        evidence.push(Observation {
+            target: &hit.target,
+            marker: &hit.family,
+            interval: hit.read_interval,
+            channel: Channel::Protein,
+            quality,
+            cross_frame: hit.cross_frame_links > 0,
+        });
+    }
+    evidence
+}
+
+fn overlap(first: [usize; 2], second: [usize; 2]) -> usize {
+    first[1].min(second[1]).saturating_sub(first[0].max(second[0]))
+}
+
+fn overlaps_at_locus(first: [usize; 2], second: [usize; 2]) -> bool {
+    let shorter = (first[1] - first[0]).min(second[1] - second[0]);
+    shorter > 0 && overlap(first, second) >= shorter.div_ceil(2)
+}
+
+fn collect_votes(evidence: &[Observation<'_>]) -> BTreeMap<String, Votes> {
+    let mut qualified: Vec<_> = evidence.iter().filter(|hit| {
+        !evidence.iter().any(|other| {
+            other.target != hit.target && other.quality + CONFLICT_MARGIN > hit.quality
+                && overlaps_at_locus(hit.interval, other.interval)
+        })
+    }).collect();
+    qualified.sort_unstable_by_key(|hit| (
+        Reverse(hit.quality), hit.target, hit.channel, hit.marker, hit.interval,
+    ));
+    let mut votes = BTreeMap::<String, Votes>::new();
+    for hit in qualified {
+        let vote = votes.entry(hit.target.to_owned()).or_default();
+        let (markers, intervals, score) = match hit.channel {
+            Channel::Dna => (&mut vote.dna_windows, &mut vote.dna_intervals, &mut vote.dna_score),
+            Channel::Protein => (&mut vote.protein_families, &mut vote.protein_intervals, &mut vote.protein_score),
+        };
+        if markers.len() >= MAX_INDEPENDENT_SUPPORT || markers.contains(hit.marker)
+            || intervals.iter().any(|&other| overlap(other, hit.interval) != 0)
+        {
             continue;
         }
-        let evidence = votes.entry(hit.target.clone()).or_default();
-        evidence.protein_families.insert(hit.family.clone());
-        evidence.cross_frame |= hit.cross_frame_links > 0;
+        *score = if markers.is_empty() { hit.quality } else { *score + CONFLICT_MARGIN };
+        markers.insert(hit.marker.to_owned());
+        intervals.push(hit.interval);
+        vote.cross_frame |= hit.cross_frame;
     }
-    for evidence in votes.values_mut() {
-        let has_protein = !evidence.protein_families.is_empty();
-        evidence.score = 2 * u8::from(evidence.dna)
-            + 2 * u8::from(has_protein)
-            + u8::from(evidence.protein_families.len() > 1)
-            + 2 * u8::from(evidence.dna && has_protein);
+    for vote in votes.values_mut() {
+        vote.dna = vote.dna_score > 0;
+        let corroborated = vote.dna && vote.protein_score > 0;
+        vote.score = vote.dna_score + vote.protein_score + u8::from(corroborated);
     }
     votes
 }
 
-fn choose_target(
-    votes: &BTreeMap<String, Votes>,
-    score: impl Fn(&Votes) -> u8,
-) -> Option<String> {
-    let best_score = votes.values().map(&score).max()?;
-    if best_score == 0 {
+fn choose_target(votes: &BTreeMap<String, Votes>, score: impl Fn(&Votes) -> u8) -> Option<String> {
+    let (best_target, best) = votes.iter().max_by_key(|(_, vote)| score(vote))?;
+    let high = score(best);
+    let runner_up = votes.iter().filter(|(target, _)| *target != best_target)
+        .map(|(_, vote)| score(vote)).max().unwrap_or(0);
+    (high > 0 && (runner_up == 0 || high >= runner_up + CONFLICT_MARGIN)).then(|| best_target.clone())
+}
+
+/// Use both validated evidence streams independently. The installed read-recruitment
+/// defaults are outside this explicit detector.
+pub(super) fn combined_target(dna: &Detection, protein: &Evidence) -> Option<String> {
+    if dna.truncated || protein.truncated {
         return None;
     }
-    let mut best = votes.iter().filter(|(_, evidence)| score(evidence) == best_score);
-    best.next().and_then(|(target, _)| best.next().is_none().then(|| target.clone()))
+    choose_target(&collect_votes(&observations(dna, &protein.hits)), |vote| vote.score)
 }
 
 #[derive(Default, Serialize)]
@@ -106,7 +188,32 @@ struct Counts {
     protein_assigned_reads: usize,
     same_target_both_reads: usize,
     cross_frame_assigned_reads: usize,
+    #[serde(skip_serializing_if = "is_empty")]
+    clr_indel: RescueCounts,
     assigned: BTreeMap<String, usize>,
+}
+
+#[derive(Default, Serialize)]
+struct RescueCounts {
+    attempted_reads: usize,
+    saturated_reads: usize,
+    recovered_reads: usize,
+    repaired_anchors: usize,
+}
+
+fn is_empty(counts: &RescueCounts) -> bool {
+    counts.attempted_reads == 0
+}
+
+#[derive(Serialize)]
+struct RescueReceipt<'a> {
+    file_index: usize,
+    ordinal: usize,
+    read_id: &'a str,
+    strict_hit: bool,
+    strict_truncated: bool,
+    repair: Option<&'a ClrIndelEvidence>,
+    repaired_motif_hits: usize,
 }
 
 #[derive(Serialize)]
@@ -131,25 +238,28 @@ pub(super) fn run(
     started: Instant,
 ) -> Result<()> {
     let combined = matches!(kind, DetectorKind::Combined);
-    ensure!(!matches!(args.profile, Profile::Short), "motif pair detection requires long reads");
-    ensure!(!combined || matches!(args.profile, Profile::Clr), "combined detection is experimental on CLR only");
+    ensure!(!combined || matches!(args.profile, Profile::Clr | Profile::Short),
+        "combined detection is experimental on CLR and short reads only");
     ensure!(
         args.min_protein_orf.is_none() && args.bait_flank == 0 && args.max_seeds == 0,
         "cross-frame detection reports motif pairs without ORF filtering or bait export"
     );
     let lineage = args.lineage.context("cross-frame detection requires --lineage")?;
+    ensure!(!args.clr_indel || (matches!(args.profile, Profile::Clr) && lineage == Lineage::Landplants),
+        "--clr-indel requires --profile clr --lineage landplants");
     let profiles = library.protein_profiles.context("cross-frame detection requires lineage profiles")?;
     let code = profiles.translation_code(lineage, args.genetic_code)?;
-    let motifs = library.protein_motif_pairs.into_iter()
-        .filter(|motif| motif.lineages.iter().any(|name| name == lineage.name()))
-        .map(|motif| motif.pair)
-        .collect::<Vec<_>>();
+    let motifs = motif_pairs_for_lineage(&library.protein_motif_pairs, lineage);
     ensure!(!motifs.is_empty(), "the library has no motif pairs for {}", lineage.name());
     let motif_count = motifs.len();
-    let protein = Scanner::from_pairs(code, motifs)?;
+    let protein = if args.clr_indel {
+        Scanner::from_pairs_clr(code, motifs)?
+    } else {
+        Scanner::from_pairs(code, motifs)?
+    };
 
     let dna_count = if combined { library.markers.len() } else { 0 };
-    let k = args.k.unwrap_or(13);
+    let k = args.k.unwrap_or(if matches!(args.profile, Profile::Short) { 17 } else { 13 });
     let dna = if combined {
         ensure!(dna_count > 0, "combined detection requires DNA windows");
         ensure!(matches!(args.method, Method::Linked | Method::Gapped), "combined detection uses gapped DNA matching");
@@ -165,6 +275,8 @@ pub(super) fn run(
     fs::create_dir(&args.out).with_context(|| format!("creating new directory {}", args.out.display()))?;
     let part = args.out.join("candidates.jsonl.part");
     let mut output = BufWriter::new(File::create(&part)?);
+    let repair_part = args.out.join("clr-indel.jsonl.part");
+    let mut repair_output = args.clr_indel.then(|| File::create(&repair_part).map(BufWriter::new)).transpose()?;
     let mut counts = Counts::default();
     let scan_started = Instant::now();
     pool.install(|| {
@@ -178,17 +290,42 @@ pub(super) fn run(
                 counts.reads_scanned += 1;
                 counts.bases_scanned += record.bases.len();
                 let truncated = dna.truncated || protein.truncated;
+                if let Some(out) = repair_output.as_mut() {
+                    let repair = protein.clr_indel.as_ref();
+                    let repaired_motif_hits = if repair.is_some() { protein.hits.len() } else { 0 };
+                    if let Some(repair) = repair {
+                        counts.clr_indel.attempted_reads += 1;
+                        counts.clr_indel.saturated_reads += usize::from(repair.saturated);
+                        counts.clr_indel.recovered_reads += usize::from(repaired_motif_hits != 0);
+                        counts.clr_indel.repaired_anchors += repair.repaired_anchors;
+                    }
+                    serde_json::to_writer(&mut *out, &RescueReceipt {
+                        file_index: record.file_index,
+                        ordinal: record.ordinal,
+                        read_id: &record.id,
+                        strict_hit: repair.is_none() && !protein.hits.is_empty(),
+                        strict_truncated: protein.truncated,
+                        repair,
+                        repaired_motif_hits,
+                    })?;
+                    writeln!(out)?;
+                }
                 if dna.hits.is_empty() && protein.hits.is_empty() && !truncated {
                     return Ok(());
                 }
                 counts.candidate_reads += 1;
                 counts.truncated_reads += usize::from(truncated);
-                let votes = collect_votes(dna.target.as_deref(), &protein.hits);
+                let observed = observations(&dna, &protein.hits);
+                let votes = collect_votes(&observed);
                 let target = if truncated { None } else { choose_target(&votes, |vote| vote.score) };
                 let protein_target = if protein.truncated {
                     None
+                } else if dna.hits.is_empty() {
+                    choose_target(&votes, |vote| vote.protein_score)
                 } else {
-                    choose_target(&votes, |vote| vote.protein_families.len().min(2) as u8)
+                    let protein_only: Vec<_> = observed.iter().filter(|obs| obs.channel == Channel::Protein)
+                        .copied().collect();
+                    choose_target(&collect_votes(&protein_only), |vote| vote.protein_score)
                 };
                 counts.dna_assigned_reads += usize::from(dna.target.is_some());
                 counts.protein_assigned_reads += usize::from(protein_target.is_some());
@@ -223,6 +360,11 @@ pub(super) fn run(
     output.flush()?;
     drop(output);
     fs::rename(part, args.out.join("candidates.jsonl"))?;
+    if let Some(mut out) = repair_output {
+        out.flush()?;
+        drop(out);
+        fs::rename(repair_part, args.out.join("clr-indel.jsonl"))?;
+    }
     let report = serde_json::json!({
         "format_version": 1,
         "tool": "ovasm seedlib detect",
@@ -238,6 +380,8 @@ pub(super) fn run(
         "dna_markers": dna_count,
         "dna_method": combined.then_some(Method::Gapped),
         "dna_k": combined.then_some(k),
+        "clr_indel": args.clr_indel,
+        "conflict_margin": CONFLICT_MARGIN,
         "threads": args.threads,
         "counts": counts,
         "scan_seconds": scan_started.elapsed().as_secs_f64(),
@@ -251,4 +395,68 @@ pub(super) fn run(
     out.flush()?;
     println!("{}", report_path.display());
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evidence(
+        target: &'static str,
+        marker: &'static str,
+        channel: Channel,
+        interval: [usize; 2],
+        quality: u8,
+    ) -> Observation<'static> {
+        Observation { target, marker, channel, interval, quality, cross_frame: false }
+    }
+
+    fn call(observed: &[Observation<'_>]) -> Option<String> {
+        choose_target(&collect_votes(observed), |vote| vote.score)
+    }
+
+    #[test]
+    fn each_alphabet_can_support_an_assignment_by_itself() {
+        for channel in [Channel::Dna, Channel::Protein] {
+            let hit = evidence("mitochondrion", "one", channel, [0, 100], 5);
+            assert_eq!(call(&[hit]).as_deref(), Some("mitochondrion"));
+        }
+    }
+
+    #[test]
+    fn local_conflicts_keep_only_a_clear_winner() {
+        let exact = evidence("plastid", "dna", Channel::Dna, [10, 110], 5);
+        let mut protein = evidence("mitochondrion", "cox1", Channel::Protein, [0, 100], 4);
+        assert!(call(&[exact, protein]).is_none());
+        protein.quality = 3;
+        assert_eq!(call(&[exact, protein]).as_deref(), Some("plastid"));
+    }
+
+    #[test]
+    fn only_independent_intervals_and_markers_raise_confidence() {
+        let first = evidence("mitochondrion", "cox1", Channel::Protein, [0, 100], 5);
+        let rival = evidence("plastid", "window", Channel::Dna, [500, 600], 5);
+        let overlapping = evidence("mitochondrion", "cob", Channel::Protein, [10, 120], 5);
+        let single_gene = evidence("mitochondrion", "cox1", Channel::Protein, [200, 300], 5);
+        assert!(call(&[rival, first, overlapping]).is_none());
+        assert!(call(&[rival, first, single_gene]).is_none());
+        let independent = evidence("mitochondrion", "cob", Channel::Protein, [200, 300], 5);
+        assert_eq!(call(&[rival, first, independent]).as_deref(), Some("mitochondrion"));
+
+        let first = evidence("mitochondrion", "window-1", Channel::Dna, [0, 100], 5);
+        let second = evidence("mitochondrion", "window-2", Channel::Dna, [200, 300], 5);
+        let rival = evidence("plastid", "ycf3", Channel::Protein, [500, 600], 5);
+        assert_eq!(call(&[rival, first, second]).as_deref(), Some("mitochondrion"));
+    }
+
+    #[test]
+    fn concordant_alphabets_combine_without_requiring_a_dna_hit_for_protein() {
+        let dna = evidence("mitochondrion", "window", Channel::Dna, [0, 100], 4);
+        let protein = evidence("mitochondrion", "cox1", Channel::Protein, [0, 100], 4);
+        let rival = evidence("plastid", "matk", Channel::Protein, [200, 300], 5);
+        let votes = collect_votes(&[dna, protein, rival]);
+        assert_eq!(votes["mitochondrion"].score, 9);
+        assert_eq!(choose_target(&votes, |vote| vote.score).as_deref(), Some("mitochondrion"));
+    }
 }

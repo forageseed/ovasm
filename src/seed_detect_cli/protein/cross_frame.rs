@@ -75,6 +75,9 @@ pub(in crate::seed_detect_cli) struct Hit {
     pub(in crate::seed_detect_cli) anchor_blocks: usize,
     pub(in crate::seed_detect_cli) cross_frame_links: usize,
     pub(in crate::seed_detect_cli) anchor_score: i32,
+    /// Motif alignment score relative to its self-score.
+    #[serde(skip)]
+    pub(in crate::seed_detect_cli) confidence: u8,
     pub(in crate::seed_detect_cli) pair: Pair,
 }
 
@@ -202,6 +205,7 @@ struct Locus<'a> {
     read_interval: [usize; 2],
     strand: char,
     anchor_score: i32,
+    confidence: u8,
     pair: Pair,
 }
 
@@ -247,6 +251,7 @@ fn reduce(mut candidates: Vec<Locus<'_>>) -> Evidence {
             anchor_blocks: 2,
             cross_frame_links: usize::from(x.pair.changes_frame()),
             anchor_score: x.anchor_score,
+            confidence: x.confidence,
             pair: x.pair,
         });
     }
@@ -285,6 +290,7 @@ fn reduced_key(residues: &[u8]) -> u64 {
 struct PreparedPair {
     marker: MotifPair,
     windows: [Vec<u8>; 2],
+    self_score: i32,
 }
 
 impl PreparedPair {
@@ -369,7 +375,8 @@ impl Scanner {
                 widths.insert(window.len());
                 postings.entry((window.len(), reduced_key(window))).or_default().push((pairs.len(), side));
             }
-            pairs.push(PreparedPair { marker, windows });
+            let self_score = windows.iter().map(|window| window_score(window, window)).sum();
+            pairs.push(PreparedPair { marker, windows, self_score });
         }
         postings.retain(|_, items| items.len() <= MAX_KEY_POSTINGS);
         Ok(Self {
@@ -424,7 +431,8 @@ impl Scanner {
         hits: &mut Vec<Locus<'a>>,
     ) -> Option<()> {
         for (&id, [left, right]) in found {
-            let marker = &self.pairs[id].marker;
+            let prepared = &self.pairs[id];
+            let marker = &prepared.marker;
             let label = Label { target: &marker.target, family: &marker.family, representative: &marker.id,
                                 layer: Some(&marker.layer) };
             right.sort_unstable_by_key(|a| a.query);
@@ -444,11 +452,14 @@ impl Scanner {
                         continue;
                     }
                     let edge = pair(left, seen, donor_gap, orientation);
+                    let anchor_score = left.score + seen.score - edge.net_indel_bases.abs();
+                    let confidence = (100 * anchor_score / prepared.self_score).clamp(0, 100) as u8;
                     propose(hits, Locus {
                         label,
                         read_interval: orientation.interval(left.query, seen.end()),
                         strand: orientation.strand(),
-                        anchor_score: left.score + seen.score - edge.net_indel_bases.abs(),
+                        anchor_score,
+                        confidence,
                         pair: edge,
                     })?;
                 }
