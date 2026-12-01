@@ -10,9 +10,10 @@ import re
 
 LINEAGES = {
     "landplants": ("organelle_proteins.faa", 1, [1]),
-    "metazoa": ("metazoa_mito_proteins.faa", 5, [2, 5]),
+    "metazoa": ("metazoa_mito_proteins.faa", 5, [2, 4, 5, 9]),
     "fungi": ("fungi_mito_proteins.faa", 4, [3, 4]),
 }
+EXCLUDED_GENERA = Path(__file__).resolve().parents[1] / "data/lineage_panels.excluded_genera.txt"
 TARGETS = {"mito": "mitochondrion", "plastid": "plastid", "pt": "plastid", "nuc": "nucleus"}
 CORE = {
     "mitochondrion": ("cob", "cox1", "cox2", "cox3", "nad1", "nad5"),
@@ -22,6 +23,79 @@ OFFSETS = (0, 1, 3, 4, 6, 7, 9)
 GROUPS = ("A", "C", "DENQ", "FWY", "G", "H", "ILMV", "KR", "P", "ST")
 GROUP = str.maketrans({aa: str(i) for i, block in enumerate(GROUPS) for aa in block})
 RESIDUES = set("ACDEFGHIKLMNPQRSTVWY")
+
+
+def genus_of(organism):
+    match = re.match(r"^([A-Za-z][A-Za-z-]*)(?:[_\s|]|$)", organism.strip())
+    if not match:
+        raise ValueError(f"No genus in {organism!r}")
+    return match.group(1).casefold()
+
+
+def read_exclusions(path, additional):
+    raw = path.read_bytes()
+    names = [line.partition("#")[0].strip() for line in raw.decode("utf-8-sig").splitlines()]
+    genera = {genus_of(name) for name in names if name}
+    if not genera:
+        raise ValueError(f"No genera in exclusion file {path}")
+    return genera | {genus_of(name) for name in additional}, hashlib.sha256(raw).hexdigest()
+
+
+def dna_with_audited_donors(markers, excluded):
+    """Remove windows with held-out donors or unverified shared-background accessions."""
+    taxa = {}
+    for marker in markers:
+        for accession, locus in marker.get("provenance", {}).get("training_loci", {}).items():
+            genus = genus_of(locus["organism"])
+            if taxa.setdefault(accession, genus) != genus:
+                raise ValueError(f"Conflicting genus annotations for DNA donor {accession}")
+    selected, retained_genera = {}, set()
+    rejected = Counter()
+    for marker in markers:
+        details = marker.get("provenance", {})
+        donors = set(details.get("training_loci", {}))
+        if not donors or any(a["id"] not in donors for a in marker.get("alleles", ())):
+            raise ValueError(f"Missing DNA template or allele provenance for {marker['id']}")
+        opposite = details.get("opposite_shared_accession")
+        if opposite and opposite not in taxa:
+            rejected["unverified_shared_background"] += 1
+            continue
+        if opposite:
+            donors.add(opposite)
+        genera = {taxa[accession] for accession in donors}
+        if genera & excluded:
+            rejected["held_out_genus"] += 1
+            continue
+        first = selected.setdefault(marker["id"], marker)
+        if first != marker:
+            raise ValueError(f"DNA libraries disagree on marker {marker['id']}")
+        retained_genera.update(genera)
+    return list(selected.values()), dict(training_genera=sorted(retained_genera), rejected=rejected)
+
+
+def include_dna_libraries(pack, paths, excluded):
+    markers, rules, sources = [], set(), []
+    for path in paths:
+        raw = path.read_bytes()
+        document = json.loads(raw)
+        if document.get("format_version") not in (1, 2) or not document.get("markers"):
+            raise ValueError(f"{path}: expected an existing format 1 or 2 DNA marker array")
+        markers.extend(document["markers"])
+        rules.add(document.get("recruit_support", "window"))
+        sources.append(dict(name=path.name, sha256=hashlib.sha256(raw).hexdigest()))
+    if len(rules) > 1:
+        raise ValueError("DNA libraries use different recruitment support rules")
+    keep, audit = dna_with_audited_donors(markers, excluded)
+    if not keep:
+        raise ValueError("No DNA markers passed the donor audit")
+    pack["markers"] = keep
+    pack.pop("recruit_support", None)
+    if rules != {"window"}:
+        pack["recruit_support"] = rules.pop()
+    pack["metadata"]["dna_libraries"] = sources
+    pack["metadata"]["dna_donor_audit"] = audit
+    if len(sources) == 1:
+        pack["metadata"]["dna_library_sha256"] = sources[0]["sha256"]
 
 
 def fasta(path):
@@ -87,9 +161,7 @@ def profile(source, default, allowed, exclude, limit):
         target, gene, donor = TARGETS[fields[0]], fields[1].lower(), fields[2]
         if not re.fullmatch(r"[a-z0-9._-]+", gene):
             raise ValueError(f"{source}: invalid family {gene!r}")
-        genus = re.split(r"[_ ]", donor.strip(), maxsplit=1)[0].casefold()
-        if not genus:
-            raise ValueError(f"{source}: no source genus in {name!r}")
+        genus = genus_of(donor)
         source_counts["records"] += 1
         if genus in exclude:
             source_counts["excluded"] += 1
@@ -125,28 +197,23 @@ def main():
     parser.add_argument("--panel-dir", type=Path, default=Path(__file__).resolve().parents[1] / "data")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--representatives", type=int, default=3)
+    parser.add_argument("--exclude-list", type=Path, default=EXCLUDED_GENERA,
+                        help="one held-out genus per line (default: repository exclusion list)")
     parser.add_argument("--exclude-genus", action="append", default=[])
-    parser.add_argument("--dna-library", type=Path)
+    parser.add_argument("--dna-library", type=Path, action="append", default=[])
     args = parser.parse_args()
     if not 1 <= args.representatives <= 8:
         parser.error("--representatives must be 1 to 8")
-    excluded = {genus.casefold() for genus in args.exclude_genus}
-    if args.dna_library and excluded:
-        parser.error("leave-genus-out builds require protein-only input unless DNA donors are audited separately")
-    metadata = dict(excluded_genera=sorted(excluded), per_family_limit=args.representatives, input_panels={})
+    excluded, exclude_sha = read_exclusions(args.exclude_list, args.exclude_genus)
+    metadata = dict(excluded_genera=sorted(excluded), exclude_list_sha256=exclude_sha,
+                    per_family_limit=args.representatives, input_panels={})
     pack = dict(format_version=3, name="cross-kingdom-protein-anchors", metadata=metadata, protein_profiles={})
     for name, (filename, default, allowed) in LINEAGES.items():
         p, stats = profile(args.panel_dir / filename, default, allowed, excluded, args.representatives)
         pack["protein_profiles"][name] = p
         metadata["input_panels"][filename] = stats
     if args.dna_library:
-        data = json.loads(args.dna_library.read_bytes())
-        if data.get("format_version") not in (1, 2) or not data.get("markers"):
-            parser.error("--dna-library must supply an existing format 1 or 2 DNA marker array")
-        pack["markers"] = data["markers"]
-        if "recruit_support" in data:
-            pack["recruit_support"] = data["recruit_support"]
-        metadata["dna_library_sha256"] = hashlib.sha256(args.dna_library.read_bytes()).hexdigest()
+        include_dna_libraries(pack, args.dna_library, excluded)
     with args.out.open("x", encoding="utf-8", newline="\n") as handle:
         json.dump(pack, handle, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
         handle.write("\n")

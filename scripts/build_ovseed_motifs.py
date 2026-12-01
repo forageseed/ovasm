@@ -13,6 +13,10 @@ from pathlib import Path
 import re
 import sys
 
+from build_cross_kingdom_ovseed import (
+    EXCLUDED_GENERA, dna_with_audited_donors, genus_of, include_dna_libraries, read_exclusions,
+)
+
 LINEAGES = ("landplants", "metazoa", "fungi")
 PANELS = dict(zip(LINEAGES, (
     "organelle_proteins.faa", "metazoa_mito_proteins.faa", "fungi_mito_proteins.faa",
@@ -254,7 +258,10 @@ def nominate(families, survey, widths, shortlist, minimum_core_species):
                     target, family, left, right, hit.position, hit.min_gap, hit.max_gap,
                     layer, groups, support, denoms, family_denoms,
                 ))
-            for group in grouped.values():
+            for (layer, _), group in grouped.items():
+                if layer == "cross_kingdom_core":
+                    candidates.extend(group)
+                    continue
                 diverse = []
                 for pair in sorted(group, key=rank):
                     if sum(abs(pair.start - prev.start) < width for prev in diverse) >= 3:
@@ -277,6 +284,14 @@ def matching_positions(sequence, left, right, low, high):
         start = sequence.find(left, start + 1)
 
 
+def negative_protein(pair, annotation):
+    if annotation is None or annotation[0] != pair.target:
+        return True
+    # The shared tier identifies a compartment. An overlapping ORF in that
+    # compartment can contain the same real conserved coding sequence.
+    return pair.layer != "cross_kingdom_core" and annotation[1] != pair.family
+
+
 def screen(candidates, families, backgrounds, minimum_core_species, exclude_exact):
     lookups = defaultdict(list)
     exact = defaultdict(list)
@@ -292,7 +307,7 @@ def screen(candidates, families, backgrounds, minimum_core_species, exclude_exac
         reduced = sequence.translate(REDUCE)
         for start in range(len(reduced) - 5):
             for pair in lookups.get(reduced[start:start + 6], ()):
-                if source in pair.rejected_backgrounds or positive == (pair.target, pair.family):
+                if source in pair.rejected_backgrounds or not negative_protein(pair, positive):
                     continue
                 if not reduced.startswith(pair.left, start):
                     continue
@@ -302,7 +317,7 @@ def screen(candidates, families, backgrounds, minimum_core_species, exclude_exac
         if exact:
             for start in range(len(sequence) - 5):
                 for pair, side, anchor in exact.get(sequence[start:start + 6], ()):
-                    if source in pair.exact_backgrounds[side] or positive == (pair.target, pair.family):
+                    if source in pair.exact_backgrounds[side] or not negative_protein(pair, positive):
                         continue
                     if sequence.startswith(anchor, start):
                         pair.exact_backgrounds[side].add(source)
@@ -407,13 +422,27 @@ def select_pairs(candidates, families, cap, minimum_core_species):
 
 
 def make_pack(args):
-    excluded = {g.casefold() for g in args.exclude_genus}
+    excluded, exclude_sha = read_exclusions(args.exclude_list, args.exclude_genus)
     base = json.loads(args.base_pack.read_bytes())
     if base.get("format_version") != 3 or not base.get("protein_profiles"):
         raise ValueError("Base pack must be a format 3 package with genetic-code profiles")
     base_excluded = {g.casefold() for g in base.get("metadata", {}).get("excluded_genera", [])}
     if not excluded <= base_excluded:
         raise ValueError(f"Base protein pack has not excluded {sorted(excluded - base_excluded)}")
+    represented = {
+        genus_of(rep["id"])
+        for profile in base["protein_profiles"].values()
+        for family in profile["families"]
+        for rep in family["representatives"]
+    }
+    if represented & excluded:
+        raise ValueError(f"Base protein pack contains held-out genera: {sorted(represented & excluded)}")
+    if args.dna_library:
+        include_dna_libraries(base, args.dna_library, excluded)
+    elif base.get("markers"):
+        keep, _ = dna_with_audited_donors(base["markers"], excluded)
+        if len(keep) != len(base["markers"]):
+            raise ValueError("Base DNA pack contains held-out or unaudited markers")
     backgrounds_to_screen = [(path.name, *nuclear_proteins(path, excluded)) for path in args.background]
     families, survey, panel_audit = donors_from_panels(args.panel_dir, args.survey, excluded)
     print(f"Validated {len(backgrounds_to_screen)} annotated nuclear backgrounds and {len(families)} organelle families",
@@ -431,26 +460,20 @@ def make_pack(args):
     base["metadata"]["motif_construction"] = dict(
         layer_counts=Counter(p["layer"] for p in selected), survey_sha256=file_digest(args.survey),
         excluded_genera=sorted(excluded), motif_lengths=args.motif_length, background_policy=args.background_policy,
+        exclude_list_sha256=exclude_sha, shared_core_background="nuclear_and_other_organelle",
     )
-    if args.dna_library:
-        dna = json.loads(args.dna_library.read_bytes())
-        if dna.get("format_version") not in (1, 2) or not dna.get("markers"):
-            raise ValueError("DNA overlay must be an audited format 1 or 2 marker package")
-        base["markers"] = dna["markers"]
-        base.pop("recruit_support", None)
-        if "recruit_support" in dna:
-            base["recruit_support"] = dna["recruit_support"]
-        base["metadata"]["dna_library_sha256"] = file_digest(args.dna_library)
     audit = dict(
         survey_by_lineage_and_target={f"{g}:{t}": sorted(species) for (g, t), species in sorted(survey.items())},
         panel_audit=panel_audit, background_audit=backgrounds,
-        excluded_genera=sorted(excluded), survey_sha256=file_digest(args.survey),
-        base_pack_sha256=file_digest(args.base_pack), dna_pack_sha256=file_digest(args.dna_library) if args.dna_library else None,
+        excluded_genera=sorted(excluded), exclude_list_sha256=exclude_sha, survey_sha256=file_digest(args.survey),
+        base_pack_sha256=file_digest(args.base_pack), dna_libraries=base["metadata"].get("dna_libraries", []),
+        dna_donor_audit=base["metadata"].get("dna_donor_audit", {}),
         parameters=dict(
             motif_lengths=args.motif_length, core_species_min=args.min_core_species, core_fraction=.8,
             family_specific_fraction=.2, min_family_species=2, max_gap_aa=80, max_observed_gap_spread_aa=20,
             screen_gap_slack_aa=4, background_policy=args.background_policy,
-            shortlist_per_family_group_length=args.shortlist,
+            shortlist_per_nonshared_family_group_length=args.shortlist,
+            shared_core_background="nuclear_and_other_organelle",
             retained_per_family_lineage_layer=args.pairs_per_family,
             fixed="a residue is fixed if invariant across all observations with sufficient independent species",
             denominator="all distinct curated organelle genomes with a verifiable annotation for the lineage and compartment",
@@ -472,12 +495,14 @@ def main():
     parser.add_argument("--panel-dir", type=Path, required=True)
     parser.add_argument("--survey", type=Path, required=True, help="TSV: lineage, target, species, accession")
     parser.add_argument("--base-pack", type=Path, required=True)
-    parser.add_argument("--dna-library", type=Path)
+    parser.add_argument("--dna-library", type=Path, action="append", default=[])
     parser.add_argument("--background", type=Path, action="append", required=True)
     parser.add_argument(
         "--background-policy", choices=("paired-and-exact", "paired"), default="paired-and-exact",
         help="Also reject any exact template-side motif in a background protein by default",
     )
+    parser.add_argument("--exclude-list", type=Path, default=EXCLUDED_GENERA,
+                        help="one held-out genus per line (default: repository exclusion list)")
     parser.add_argument("--exclude-genus", action="append", default=[])
     parser.add_argument("--motif-length", type=int, action="append", choices=range(6, 13))
     parser.add_argument("--min-core-species", type=int, default=5)
