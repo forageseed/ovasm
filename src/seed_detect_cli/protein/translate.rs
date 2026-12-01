@@ -23,6 +23,14 @@ fn codon_index(first: usize, second: usize, third: usize) -> usize {
     (first << 6) | (second << 3) | third
 }
 
+fn encoded_codon(codon: &[u8]) -> usize {
+    codon_index(
+        BASE_CODES[codon[0] as usize],
+        BASE_CODES[codon[1] as usize],
+        BASE_CODES[codon[2] as usize],
+    )
+}
+
 pub(super) struct Codons {
     forward: [u8; CODON_TABLE_SIZE],
     reverse: [u8; CODON_TABLE_SIZE],
@@ -59,19 +67,63 @@ impl Codons {
         let mut chunks = sequence.chunks_exact(3);
         std::iter::from_fn(move || {
             let codon = if reverse { chunks.next_back() } else { chunks.next() }?;
-            let index = codon_index(
-                BASE_CODES[codon[0] as usize],
-                BASE_CODES[codon[1] as usize],
-                BASE_CODES[codon[2] as usize],
-            );
-            Some(table[index])
+            Some(table[encoded_codon(codon)])
+        })
+    }
+}
+
+/// The same six oriented frames for both plant long-read detectors.
+pub(super) struct Frames {
+    residues: Vec<u8>,
+    ends: [usize; 4],
+    pub(super) read_len: usize,
+}
+
+impl Frames {
+    pub(super) fn new(codons: &Codons, read: &[u8]) -> Self {
+        let read_len = read.len();
+        let mut ends = [0; 4];
+        for frame in 0..3 {
+            ends[frame + 1] = ends[frame] + read_len.saturating_sub(frame) / 3;
+        }
+        let mut residues = vec![STOP; 2 * ends[3]];
+        let (forward, reverse) = residues.split_at_mut(ends[3]);
+        for frame in 0..3.min(read_len) {
+            // The trailing raw bases of this frame are the leading bases
+            // skipped in its reverse-complement frame.
+            let opposite = (read_len - frame) % 3;
+            let forward = &mut forward[ends[frame]..ends[frame + 1]];
+            let reverse = &mut reverse[ends[opposite]..ends[opposite + 1]];
+            for ((codon, forward), reverse) in read[frame..].chunks_exact(3)
+                .zip(forward)
+                .zip(reverse.iter_mut().rev())
+            {
+                let index = encoded_codon(codon);
+                *forward = codons.forward[index];
+                *reverse = codons.reverse[index];
+            }
+        }
+        Self { residues, ends, read_len }
+    }
+
+    pub(super) fn orfs(&self, reverse: bool, min_len: usize) -> impl Iterator<Item = (usize, usize, &[u8])> {
+        let offset = usize::from(reverse) * self.ends[3];
+        (0..3.min(self.read_len)).flat_map(move |frame| {
+            let mut start = frame;
+            self.residues[offset + self.ends[frame]..offset + self.ends[frame + 1]]
+                .split(|&aa| aa == STOP)
+                .filter_map(move |residues| {
+                    let begin = start;
+                    start += 3 * (residues.len() + 1);
+                    (residues.len() >= min_len).then_some((frame, begin, residues))
+                })
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Codons;
+    use super::{Codons, Frames};
     use crate::evidence::revcomp;
     use crate::panel::{genetic_code, translate_with, STOP};
 
@@ -105,6 +157,35 @@ mod tests {
                             .collect();
                         assert_eq!(codons.frame(read, frame, reverse).collect::<Vec<_>>(), expected);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_translation_preserves_stop_boundaries_and_reverse_coordinates() {
+        let dna = b"aCaGTTGANatatagAAGGtcTNCYR-UGTAAACTGCTGTAAAAGT";
+        for table in [1, 2, 3, 4, 5, 9] {
+            let codons = Codons::new(genetic_code(table).unwrap());
+            for len in 0..=dna.len() {
+                let read = &dna[..len];
+                let frames = Frames::new(&codons, read);
+                for reverse in [false, true] {
+                    let mut expected = Vec::new();
+                    for frame in 0..3.min(len) {
+                        let raw: Vec<_> = codons.frame(read, frame, reverse).collect();
+                        let mut start = frame;
+                        for orf in raw.split(|&aa| aa == STOP) {
+                            if !orf.is_empty() {
+                                expected.push((frame, start, orf.to_vec()));
+                            }
+                            start += 3 * (orf.len() + 1);
+                        }
+                    }
+                    let got: Vec<_> = frames.orfs(reverse, 1)
+                        .map(|(frame, start, residues)| (frame, start, residues.to_vec()))
+                        .collect();
+                    assert_eq!(got, expected);
                 }
             }
         }

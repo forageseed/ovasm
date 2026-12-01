@@ -20,7 +20,7 @@ use crate::seed_detect::Profile;
 use crate::seeddb::Lineage;
 
 use super::super::{dual_alphabet, load_library, scan_inputs_until, Record, ScanInputs};
-use super::{cross_frame, Detector};
+use super::{cross_frame, staged, Detector};
 use evidence::{Call, Evidence, Scanner, SupportedRead};
 
 const MIN_READS: usize = 3;
@@ -207,6 +207,8 @@ struct ScanCounts {
     other_target_reads: usize,
     duplicate_read_ids: usize,
     fragments_scanned: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    two_stage: Option<staged::Counts>,
 }
 
 struct Selection {
@@ -222,7 +224,7 @@ impl Selection {
         self.counts.fragments_scanned += 1;
         let mut supported = Vec::new();
         let mut unusable = false;
-        for (source, detection) in records {
+        for (source, mut detection) in records {
             self.counts.reads_scanned += 1;
             self.counts.bases_scanned += source.bases.len() as u64;
             let full = detection.has_full_candidates();
@@ -231,6 +233,9 @@ impl Selection {
             self.counts.cross_frame_candidate_reads += usize::from(motif);
             self.counts.candidate_reads += usize::from(full || motif);
             self.counts.composition_rejected_reads += usize::from(detection.composition_rejected());
+            if let (Some(counts), Some(work)) = (&mut self.counts.two_stage, detection.staged_work.take()) {
+                counts.observe(work);
+            }
             if detection.truncated() {
                 self.counts.truncated_reads += 1;
                 unusable = true;
@@ -347,7 +352,8 @@ fn prepare_inputs(
     let significance_evalue = full.as_ref()
         .filter(|detector| detector.require_significance)
         .map(|_| crate::panel::LINEAGE_MAX_EVALUE);
-    let scanner = Scanner { full, motifs };
+    let staged = v4 && lineage == Lineage::Landplants && matches!(profile, Profile::Hifi | Profile::Ont);
+    let scanner = Scanner::new(full, motifs, staged).with_targets(allowed);
     let (reads, paired): (Vec<&Path>, _) = match input {
         ScanInputs::Separate(reads) => (reads.iter().map(PathBuf::as_path).collect(), false),
         ScanInputs::Paired(mates) => (mates.into_iter().collect(), true),
@@ -361,7 +367,10 @@ fn prepare_inputs(
             })
         }).collect(),
         retained_ids: BTreeSet::new(),
-        counts: ScanCounts::default(),
+        counts: ScanCounts {
+            two_stage: scanner.staged().then(staged::Counts::default),
+            ..ScanCounts::default()
+        },
         require_corroboration: v4,
         short,
     };
@@ -442,6 +451,7 @@ fn prepare_inputs(
         "library": library, "library_name": library_name, "library_sha256": library_sha,
         "inputs": reads, "profile": profile, "lineage": lineage.name(), "genetic_code": code,
         "detector": "protein", "methods": methods, "indexed_targets": indexed_targets,
+        "scan_algorithm": scanner.algorithm(),
         "composition_significance_max_evalue": significance_evalue,
         "bait": if paired { "paired_fragment" } else { "whole_original_read" },
         "support_unit": if short { "fragment_name" } else { "read_id" },

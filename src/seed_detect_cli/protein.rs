@@ -2,6 +2,8 @@
 
 mod align;
 pub(super) mod cross_frame;
+mod sparse;
+mod staged;
 mod translate;
 pub(crate) mod first_round;
 
@@ -179,7 +181,7 @@ fn motifs(sequence: &[u8]) -> impl Iterator<Item = (usize, u32)> + '_ {
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Anchor {
     query: usize,
     donor: usize,
@@ -192,20 +194,39 @@ struct Nomination {
     anchor_span_permyriad: usize,
 }
 
+type Nominations = BTreeMap<usize, Vec<Nomination>>;
+type Hits = BTreeMap<(usize, bool, usize), Hit>;
+
 #[derive(Default)]
 struct Budget {
     postings: usize,
     pairs: usize,
     cells: usize,
+    bounded_cells_saved: usize,
+    verified_donors: usize,
+    reversed_cells: usize,
+    rank_only_reverse: bool,
     alignment: align::Workspace,
 }
 
+#[derive(Clone, Copy)]
 struct Orf<'a> {
     residues: &'a [u8],
     start: usize,
     frame: usize,
     reverse: bool,
     read_len: usize,
+}
+
+fn nomination_window(orf_len: usize, family_len: usize, pairs: &[(Anchor, Anchor)]) -> [usize; 2] {
+    let flank = family_len + 64;
+    let lo = pairs.iter().map(|(left, _)| left.query).min().unwrap().saturating_sub(flank);
+    let hi = (pairs.iter().map(|(_, right)| right.query).max().unwrap() + PATTERN_WIDTH + flank).min(orf_len);
+    [lo, hi]
+}
+
+fn required_pairs(family_len: usize) -> usize {
+    (MIN_COVERAGE * family_len).div_ceil(100)
 }
 
 impl Orf<'_> {
@@ -296,8 +317,8 @@ impl Hit {
         self.composition_control.as_ref().is_some_and(|control| control.rejects)
     }
 
-    fn wins_locally(&self, hits: &[Hit]) -> bool {
-        self.qualifies && !hits.iter().any(|other| {
+    fn wins_locally<'a>(&self, hits: impl IntoIterator<Item = &'a Hit>) -> bool {
+        self.qualifies && !hits.into_iter().any(|other| {
             let different_source = self.target != other.target;
             let partial_source_rival = different_source && other.anchor_blocks >= 2
                 && other.paired_residues > 0
@@ -404,6 +425,10 @@ impl Detector {
                 }
             }
         }
+        Self::summarize_hits(hits, truncated)
+    }
+
+    fn summarize_hits(hits: Hits, truncated: bool) -> Detection {
         let mut hits: Vec<_> = hits.into_values().collect();
         hits.sort_by_key(|hit| Reverse(hit.rank()));
         let best = if truncated { None } else { unique_family(&hits) };
@@ -413,11 +438,20 @@ impl Detector {
     fn scan_orf(
         &self,
         orf: Orf<'_>,
-        hits: &mut BTreeMap<(usize, bool, usize), Hit>,
+        hits: &mut Hits,
         budget: &mut Budget,
     ) -> Option<()> {
+        let nominations = self.nominate(motifs(orf.residues), budget)?;
+        self.verify_nominations(orf, nominations, hits, budget)
+    }
+
+    fn nominate(
+        &self,
+        keys: impl Iterator<Item = (usize, u32)>,
+        budget: &mut Budget,
+    ) -> Option<Nominations> {
         let mut by_donor: BTreeMap<usize, Vec<Anchor>> = BTreeMap::new();
-        for (query, key) in motifs(orf.residues) {
+        for (query, key) in keys {
             if let Some(postings) = self.index.get(&key) {
                 budget.postings += postings.len();
                 if budget.postings > MAX_READ_POSTINGS { return None; }
@@ -426,7 +460,7 @@ impl Detector {
                 }
             }
         }
-        let mut by_family = BTreeMap::<_, Vec<Nomination>>::new();
+        let mut by_family = Nominations::new();
         for (i, anchors) in by_donor {
             let pairs = linked_pairs(&anchors, budget)?;
             if pairs.is_empty() { continue; }
@@ -438,10 +472,25 @@ impl Detector {
                 donor: i, pairs, anchor_span_permyriad: coverage,
             });
         }
-        for (family, mut nominations) in by_family {
+        for nominations in by_family.values_mut() {
             nominations.sort_by_key(|item| Reverse((item.anchor_span_permyriad, item.pairs.len())));
-            for item in nominations.iter().take(VERIFY_DONORS_PER_FAMILY) {
-                let hit = self.verify(&orf, &self.donors[item.donor], &item.pairs, budget)?;
+            nominations.truncate(VERIFY_DONORS_PER_FAMILY);
+        }
+        Some(by_family)
+    }
+
+    fn verify_nominations(
+        &self,
+        orf: Orf<'_>,
+        by_family: Nominations,
+        hits: &mut Hits,
+        budget: &mut Budget,
+    ) -> Option<()> {
+        for (family, nominations) in by_family {
+            for item in nominations {
+                let donor = &self.donors[item.donor];
+                let window = nomination_window(orf.residues.len(), donor.sequence.len(), &item.pairs);
+                let hit = self.verify(&orf, donor, &item.pairs, window, 0, budget)?;
                 let key = (family, orf.reverse, orf.start);
                 if hits.get(&key).map_or(true, |old| hit.rank() > old.rank()) {
                     hits.insert(key, hit);
@@ -451,15 +500,28 @@ impl Detector {
         Some(())
     }
 
-    fn verify(&self, orf: &Orf<'_>, donor: &Donor, pairs: &[(Anchor, Anchor)], budget: &mut Budget) -> Option<Hit> {
+    fn verify(
+        &self,
+        orf: &Orf<'_>,
+        donor: &Donor,
+        pairs: &[(Anchor, Anchor)],
+        [lo, hi]: [usize; 2],
+        lower_bound: i32,
+        budget: &mut Budget,
+    ) -> Option<Hit> {
         let family_length = donor.sequence.len();
-        let flank = family_length + 64;
-        let lo = pairs.iter().map(|(left, _)| left.query).min().unwrap().saturating_sub(flank);
-        let hi = (pairs.iter().map(|(_, right)| right.query).max().unwrap() + PATTERN_WIDTH + flank)
-            .min(orf.residues.len());
-        budget.cells = budget.cells.saturating_add((hi - lo).saturating_mul(family_length));
-        if budget.cells > MAX_ALIGNMENT_CELLS { return None; }
-        let alignment = budget.alignment.local(&orf.residues[lo..hi], &donor.sequence);
+        let cells = budget.cells.saturating_add((hi - lo).saturating_mul(family_length));
+        if cells > MAX_ALIGNMENT_CELLS { return None; }
+        budget.cells = cells;
+        budget.verified_donors += 1;
+        let interval = &orf.residues[lo..hi];
+        let alignment = if lower_bound > 0 {
+            let (alignment, actual) = budget.alignment.local_bounded(interval, &donor.sequence, lower_bound);
+            budget.bounded_cells_saved += interval.len() * family_length - actual;
+            alignment
+        } else {
+            budget.alignment.local(interval, &donor.sequence)
+        };
         let query_start = lo + alignment.query_start;
         let query_end = lo + alignment.query_end;
         let supported = |a: Anchor| {
@@ -482,14 +544,18 @@ impl Detector {
             |(first, last)| last - first + PATTERN_WIDTH);
         let credible = anchor_blocks >= 2 && alignment.score >= MIN_SCORE
             && 100 * alignment.identical >= MIN_IDENTITY * alignment.paired;
-        let required_pairs = (MIN_COVERAGE * family_length).div_ceil(100);
+        let required_pairs = required_pairs(family_length);
         // Reverse only the translated interval that supplied the forward score.
         // Its residue composition remains intact, including low-complexity runs,
         // and the control cannot borrow a different gene elsewhere on the read.
         let composition_control = credible.then(|| {
-            let reversed = budget.alignment.reversed_local(
-                &orf.residues[query_start..query_end], &donor.sequence,
-            );
+            let interval = &orf.residues[query_start..query_end];
+            budget.reversed_cells += interval.len() * family_length;
+            let reversed = if budget.rank_only_reverse {
+                budget.alignment.reversed_counts(interval, &donor.sequence)
+            } else {
+                budget.alignment.reversed_local(interval, &donor.sequence).into()
+            };
             let plausible = reversed.score >= MIN_SCORE
                 && reversed.paired >= required_pairs.min(alignment.paired)
                 && 100 * reversed.identical >= MIN_IDENTITY * reversed.paired;

@@ -11,7 +11,7 @@ use crate::panel::{genetic_code, residue_code, BLOSUM62, STOP};
 
 mod indel;
 
-use super::translate::Codons;
+use super::translate::{Codons, Frames};
 use super::{MAX_GAP, MAX_INDEX_RESIDUES, MAX_KEY_POSTINGS, MAX_READ_PAIR_CHECKS, MAX_READ_POSTINGS, REDUCED};
 
 const MIN_MOTIF_WIDTH: usize = 6;
@@ -301,6 +301,24 @@ impl PreparedPair {
 
 type Anchors = BTreeMap<usize, [Vec<Anchor>; 2]>;
 
+/// One exact four-group suffix table per active width. A positive still needs
+/// the original full key and fixed-residue checks.
+pub(super) struct SuffixIndex(Vec<(usize, Vec<u64>)>);
+
+impl SuffixIndex {
+    const SUFFIX_BITS: usize = 16;
+    const WORDS: usize = (1 << Self::SUFFIX_BITS) / 64;
+
+    fn suffix(word: u64) -> usize {
+        (word as usize) & ((1 << Self::SUFFIX_BITS) - 1)
+    }
+
+    fn allows(table: &[u64], word: u64) -> bool {
+        let position = Self::suffix(word);
+        table[position / 64] & (1 << (position % 64)) != 0
+    }
+}
+
 pub(in crate::seed_detect_cli) struct Scanner {
     codons: Codons,
     pairs: Vec<PreparedPair>,
@@ -310,6 +328,40 @@ pub(in crate::seed_detect_cli) struct Scanner {
 }
 
 impl Scanner {
+    pub(super) fn suffix_index(&self) -> SuffixIndex {
+        let mut by_width: BTreeMap<_, _> = self.widths.iter().map(|&width| {
+            (width, vec![0u64; SuffixIndex::WORDS])
+        }).collect();
+        for &(width, word) in self.postings.keys() {
+            let position = SuffixIndex::suffix(word);
+            by_width.get_mut(&width).expect("indexed motif width")[position / 64] |= 1 << (position % 64);
+        }
+        SuffixIndex(by_width.into_iter().collect())
+    }
+
+    pub(super) fn detect_translated(&self, frames: &Frames, index: &SuffixIndex) -> Evidence {
+        debug_assert!(self.clr_indel.is_none());
+        let mut budget = Budget::default();
+        let mut hits = Vec::new();
+        for reverse in [false, true] {
+            let orientation = Orientation { reverse, read_len: frames.read_len };
+            let mut found = Anchors::new();
+            for (_, start, residues) in frames.orfs(reverse, MIN_MOTIF_WIDTH) {
+                for (width, suffixes) in &index.0 {
+                    if self.collect_width(start, residues, *width, |word| SuffixIndex::allows(suffixes, word),
+                        &mut found, &mut budget).is_none()
+                    {
+                        return truncated();
+                    }
+                }
+            }
+            if self.pair_anchors(&mut found, orientation, false, &mut budget, &mut hits).is_none() {
+                return truncated();
+            }
+        }
+        reduce(hits)
+    }
+
     pub(in crate::seed_detect_cli) fn detect(&self, read: &[u8]) -> Evidence {
         let mut budget = Budget::default();
         let mut hits = Vec::new();
@@ -394,32 +446,48 @@ impl Scanner {
         let mut found = Anchors::new();
         each_orf(&self.codons, read, orientation.reverse, |start, orf| {
             for &width in &self.widths {
-                if orf.len() < width {
-                    continue;
-                }
-                let mask = (1u64 << (4 * width)) - 1;
-                let mut word = reduced_key(&orf[..width - 1]);
-                for (j, &aa) in orf[width - 1..].iter().enumerate() {
-                    word = ((word << 4) | u64::from(REDUCED[aa as usize])) & mask;
-                    let Some(postings) = self.postings.get(&(width, word)) else { continue };
-                    budget.postings(postings.len())?;
-                    for &(index, side) in postings {
-                        let prepared = &self.pairs[index];
-                        let observed = &orf[j..j + width];
-                        let expected = &prepared.windows[side];
-                        if prepared.fixed(side).iter().any(|&site| observed[site] != expected[site]) {
-                            continue;
-                        }
-                        let score = window_score(observed, expected);
-                        found.entry(index).or_default()[side].push(Anchor {
-                            query: start + 3 * j, width, score, indel_bases: 0,
-                        });
-                    }
-                }
+                self.collect_width(start, orf, width, |_| true, &mut found, budget)?;
             }
             Some(())
         })?;
         Some(found)
+    }
+
+    fn collect_width(
+        &self,
+        start: usize,
+        orf: &[u8],
+        width: usize,
+        allows: impl Fn(u64) -> bool,
+        found: &mut Anchors,
+        budget: &mut Budget,
+    ) -> Option<()> {
+        if orf.len() < width {
+            return Some(());
+        }
+        let mask = (1u64 << (4 * width)) - 1;
+        let mut word = reduced_key(&orf[..width - 1]);
+        for (j, &aa) in orf[width - 1..].iter().enumerate() {
+            word = ((word << 4) | u64::from(REDUCED[aa as usize])) & mask;
+            if !allows(word) {
+                continue;
+            }
+            let Some(postings) = self.postings.get(&(width, word)) else { continue };
+            budget.postings(postings.len())?;
+            for &(index, side) in postings {
+                let prepared = &self.pairs[index];
+                let observed = &orf[j..j + width];
+                let expected = &prepared.windows[side];
+                if prepared.fixed(side).iter().any(|&site| observed[site] != expected[site]) {
+                    continue;
+                }
+                let score = window_score(observed, expected);
+                found.entry(index).or_default()[side].push(Anchor {
+                    query: start + 3 * j, width, score, indel_bases: 0,
+                });
+            }
+        }
+        Some(())
     }
 
     fn pair_anchors<'a>(
