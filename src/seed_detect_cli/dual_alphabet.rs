@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use super::protein::cross_frame::{Evidence, Hit, MotifPair, Scanner};
 use super::{scan_with, DetectArgs, DetectorKind, LoadedLibrary};
 use crate::seed_detect::{Detection, Detector, Method, Profile};
-use crate::seeddb::Lineage;
 
 #[derive(Deserialize)]
 pub(super) struct ProfileMotif {
@@ -139,7 +138,7 @@ pub(super) fn run(
         "cross-frame detection reports motif pairs without ORF filtering or bait export"
     );
     let lineage = args.lineage.context("cross-frame detection requires --lineage")?;
-    let profiles = library.protein_profiles.context("cross-frame detection requires format 3 lineage profiles")?;
+    let profiles = library.protein_profiles.context("cross-frame detection requires lineage profiles")?;
     let code = profiles.translation_code(lineage, args.genetic_code)?;
     let motifs = library.protein_motif_pairs.into_iter()
         .filter(|motif| motif.lineages.iter().any(|name| name == lineage.name()))

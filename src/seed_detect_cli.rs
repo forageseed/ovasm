@@ -249,11 +249,12 @@ fn load_library(path: &Path) -> Result<LoadedLibrary> {
                 && pack.protein_motif_pairs.is_empty()
                 && (pack.protein.is_some() || !pack.markers.is_empty())
         }
-        3 => pack.protein.is_none() && pack.protein_profiles.is_some(),
+        3 => pack.protein.is_none() && pack.protein_profiles.is_some() && pack.protein_motif_pairs.is_empty(),
+        4 => pack.protein.is_none() && pack.protein_profiles.is_some() && !pack.protein_motif_pairs.is_empty(),
         _ => false,
     };
     if pack.name.trim().is_empty() || !usable {
-        bail!("expected format 1 DNA, format 2 DNA or single protein profile, or format 3 lineage protein profiles");
+        bail!("expected format 1 DNA, format 2 single-profile markers, format 3 lineage profiles, or format 4 lineage profiles and motif pairs");
     }
     if let Some(profiles) = &pack.protein_profiles {
         profiles.validate()?;
@@ -573,7 +574,7 @@ pub(crate) fn run(args: DetectArgs) -> Result<()> {
             bail!("DNA matching and bait export options require --detector dna");
         }
         if library.protein_profiles.is_some() && args.lineage.is_none() {
-            bail!("format 3 protein detection requires --lineage");
+            bail!("a multi-lineage pack requires --lineage for protein detection");
         }
         let name = library.name.clone();
         let sha256 = library.sha256.clone();

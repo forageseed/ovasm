@@ -1,6 +1,6 @@
 # Protein-family detection with `.ovseed`
 
-`ovasm seedlib detect` accepts formats 1, 2 and 3. A format 2 pack may contain the `markers` array, a `protein` section, or both. A single marker kind selects its detector automatically. Use `--detector dna` or `--detector protein` for a mixed pack.
+`ovasm seedlib detect` accepts formats 1 through 4. A format 2 pack may contain the `markers` array, a `protein` section, or both. A single marker kind selects its detector automatically. Select the detector explicitly for mixed packs.
 
 ```shell
 ovasm seedlib detect --library families.ovseed.json --reads candidates.fasta \
@@ -30,6 +30,23 @@ The shipped small pack lists table 1 for land plants, 2 and 5 for animals, and 3
 The shipped pack also carries an existing set of Poaceae DNA windows used in the Nipponbare CLR experiment. Plants have mitochondrial and plastid protein families. The animal and fungal profiles have mitochondrial families. DNA-marker validation applies to the marker panel's own taxonomic and chemistry scope.
 
 `scripts/build_cross_kingdom_ovseed.py` builds the small pack from the repository protein panels, with three representatives per family by default. Representatives cover spaced anchor keys weighted by how many training genera support them. For held-out testing, pass all held-out genera with repeated `--exclude-genus` arguments before representation selection. The output records its training panel hashes and exclusion list. The optional `--dna-library` argument incorporates a compatible existing marker array. Use the DNA detector with a validated platform marker array for CLR and mixed-technology experiments.
+
+## Discriminative short motif pairs
+
+Format 4 adds `protein_motif_pairs` to format 3. Each pair names its `id`, organelle `target`, gene `family`, `layer` and applicable `lineages`. The `left` and `right` motifs are 6–12 amino acids each. `left_fixed` and `right_fixed` list the zero-based sites that require the recorded residue. Other sites accept residues from the same predefined amino-acid group. The two inclusive `gap_min_aa` and `gap_max_aa` bounds measure the distance between the motif starts.
+
+`scripts/build_ovseed_motifs.py` records support among surveyed species and among species with an annotated copy of the gene. The core tiers use the surveyed species as the denominator. The builder checks candidate motifs against the other organelle and annotated nuclear proteins and emits an audit alongside the pack. The audit records the population used to estimate support, the excluded genera and the background sources. The recorded constraints describe variation in the training proteins.
+
+The CLR matcher translates both strands. A pair requires two non-overlapping motifs in order on one strand. Their starts can fall in different translation frames. The detector measures the spacing in bases with a bounded tolerance for insertions or deletions, and reports the original-read coordinates and frame offsets.
+
+Three detectors can be compared on one CLR input. `dna` with `--method gapped` uses the DNA windows. `cross-frame-protein` uses the motif pairs. `combined` scans both on the same input pass and gives extra weight when both support the same organelle on one read. Competing protein targets at overlapping loci do not vote independently. Across distinct loci, a tied top score or a search limit leaves the read unassigned.
+
+```shell
+ovasm seedlib detect --library held-out-motifs.ovseed.json --reads clr.fastq.gz \
+  --profile clr --detector combined --lineage landplants --out clr-detection
+```
+
+These detectors write read-level candidate evidence. The CLR and hybrid recruitment commands continue to use their DNA window route.
 
 ## DNA windows grouped by gene family
 
