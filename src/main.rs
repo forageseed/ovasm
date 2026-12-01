@@ -3205,12 +3205,8 @@ fn recruit_with_gate(
         let from_reads = bait.targets[target].from_reads;
         let target_words = bait.target_kmers(target).len();
         let union_words = bait.len();
-        let min_record_support = if initial.sparse_minimum && args.extend_min_count == 3 {
-            2
-        } else {
-            args.extend_min_count
-        };
-        let solid_kmers = bait.add_seed_reads(target, path, min_record_support)?;
+        let (min_record_support, solid_kmers) =
+            initial.add_solid_kmers(&mut bait, target, args.extend_min_count)?;
         // These windows augment an existing bait. Keep its normal extension and depth policy.
         bait.targets[target].seed_length = seed_length;
         bait.targets[target].from_reads = from_reads;

@@ -635,6 +635,31 @@ where
 /// 99.65% to 99.64% and non-gold k-mers from 17,200 to 10,800.
 pub const SEED_PEAK_FRACTION: f64 = 0.25;
 
+/// Count independent .ovseed records when the trusted prescan is too shallow to
+/// supply a three-record peak. The caller has already deduplicated read pairs.
+pub(crate) fn solid_kmers_for_initial_bait<'a, I>(k: usize, reads: I, min_count: u32) -> Vec<u64>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    if min_count != 2 {
+        return solid_kmers(k, reads, min_count, SEED_PEAK_FRACTION);
+    }
+    let mut observed = FxHashSet::default();
+    let mut shared = FxHashSet::default();
+    let mut in_record = FxHashSet::default();
+    for bases in reads {
+        in_record.clear();
+        for (_, word) in CanonicalKmers::new(bases, k) {
+            if in_record.insert(word) && !observed.insert(word) {
+                shared.insert(word);
+            }
+        }
+    }
+    let mut solid: Vec<_> = shared.into_iter().collect();
+    solid.sort_unstable();
+    solid
+}
+
 /// Canonical k-mers seen in at least `min_count` reads, and from `peak_fraction` of the depth
 /// peak (a tenth for iterative extension).
 ///
@@ -766,6 +791,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_initial_bait_requires_two_records_for_each_word() {
+        let first = b"AAAACGCAGTTAGAAA";
+        let second = b"TCTCGCAGTTAGTGT";
+        let shared = solid_kmers_for_initial_bait(5, [first.as_slice(), second.as_slice()], 2);
+        assert!(!shared.is_empty());
+        assert!(solid_kmers_for_initial_bait(5, [first.as_slice()], 2).is_empty());
+        assert!(solid_kmers_for_initial_bait(5, [first.as_slice(), second.as_slice()], 3).is_empty());
+    }
 
     #[test]
     fn tracking_includes_existing_keys_that_gain_another_target() {
