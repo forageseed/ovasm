@@ -5194,19 +5194,19 @@ mod tests {
 
     #[test]
     fn the_majority_ways_pass_the_phase_check_of_the_search() {
-        // A (u0) closes on itself and goes to B (u1), each 6 reads; C (u2) goes to B and to A, 6
-        // each; B goes to C through R (u3, 6 reads) or S (u4, 3 reads). Reads phase A B S and C B R,
-        // never A B R. The master circle A B S C is outvoted at B S C (3 of 9).
+        // A (u0) closes on itself and goes to B (u1), each 60 reads; C (u2) goes to B and to A,
+        // 60 each; B goes to C through R (u3, 60 reads) or S (u4, 30 reads). This count makes
+        // 30 of 90 at B S C strong enough to split. Reads phase A B S and C B R, never A B R.
         let bridge = |walk: Vec<Oriented>, reads| Bridge { walk, reads, topological: false, weak: false };
         let label = |w: &[Oriented]| w.iter().map(|&(s, f)| format!("u{s}{}", if f { '+' } else { '-' })).collect::<Vec<_>>().join(" ");
         let (a, b, c, r_, s_) = ((0, true), (1, true), (2, true), (3, true), (4, true));
         let br = with_rc(vec![
-            bridge(vec![a, b], 6),
-            bridge(vec![a, a], 6),
-            bridge(vec![c, a], 6),
-            bridge(vec![c, b], 6),
-            bridge(vec![b, r_, c], 6),
-            bridge(vec![b, s_, c], 3),
+            bridge(vec![a, b], 60),
+            bridge(vec![a, a], 60),
+            bridge(vec![c, a], 60),
+            bridge(vec![c, b], 60),
+            bridge(vec![b, r_, c], 60),
+            bridge(vec![b, s_, c], 30),
         ]);
         let blocked = |w: &[Oriented], circular: bool| {
             let n = w.len();
@@ -5244,7 +5244,8 @@ mod tests {
             let (w, c) = test_cover(&br, &m, &label).unwrap();
             (w, c, m)
         }];
-        promote_master_circle(&mut r2, &br, &label, &make, &|_, _| true).unwrap();
+        let unrestricted = promote_master_circle(&mut r2, &br, &label, &make, &|_, _| true).unwrap();
+        assert!(unrestricted.demoted);
         assert!(r2[0].1.molecules.iter().any(|m| m.path == "u0+ u1+ u3+ u2+" && m.circular));
     }
 
@@ -5320,26 +5321,43 @@ mod tests {
 
     #[test]
     fn a_junction_needs_half_the_reads_at_each_of_its_ends() {
-        // u0 -> u2 through u3: 4 of the 10 reads leaving u0 go there (6 go on to u5), and all 4
-        // reads coming into u2 come from u0. The geometric mean says 0.632; the rule's share is 0.4.
+        // u0 -> u2 through u3: 40% of reads leaving u0 go there, and all reads coming into u2
+        // come from u0. The geometric mean is 0.632 and the lower-end share is 0.4.
         let bridge = |walk: Vec<Oriented>, reads| Bridge { walk, reads, topological: false, weak: false };
         let label = |w: &[Oriented]| w.iter().map(|&(s, f)| format!("u{s}{}", if f { '+' } else { '-' })).collect::<Vec<_>>().join(" ");
-        let br = with_rc(vec![
-            bridge(vec![(0, true), (3, true), (2, true)], 4),
-            bridge(vec![(2, true), (3, true), (0, true)], 4),
-            bridge(vec![(0, true), (3, true), (5, true)], 6),
+        let bridges = |scale: u64| with_rc(vec![
+            bridge(vec![(0, true), (3, true), (2, true)], 4 * scale),
+            bridge(vec![(2, true), (3, true), (0, true)], 4 * scale),
+            bridge(vec![(0, true), (3, true), (5, true)], 6 * scale),
         ]);
+        let ranked = |br: &[Bridge]| {
+            let f = vec![Found { start: (0, true), bridges: vec![0, 1], circular: true }];
+            let (w, c) = test_cover(br, &f, &label).unwrap();
+            vec![(w, c, f)]
+        };
+        let minority = vec!["u0+ u3+ u2+ (0.400)".to_string()];
+
+        // Four of ten records the minority junction without splitting the observed circle.
+        let br = bridges(1);
         assert!((exit_fractions(&br)[0] - 0.4f64.sqrt()).abs() < 1e-9);
         assert!((lower_end_shares(&br)[0] - 0.4).abs() < 1e-9);
         assert!((lower_end_shares(&br)[1] - 1.0).abs() < 1e-9);
-        let f = vec![Found { start: (0, true), bridges: vec![0, 1], circular: true }];
-        let (w, c) = test_cover(&br, &f, &label).unwrap();
-        let mut r = vec![(w, c, f)];
+        let mut r = ranked(&br);
+        let mc = promote_master_circle(
+            &mut r, &br, &label, &|_| panic!("four of ten is inconclusive"), &|_, _| true,
+        ).unwrap();
+        assert!(!mc.demoted && !mc.alternative_full_circle);
+        assert_eq!(mc.minority_junctions, minority);
+        assert!(r[0].1.molecules[0].circular);
+
+        // Forty of a hundred has the same shares and enough evidence to split.
+        let br = bridges(10);
+        let mut r = ranked(&br);
         let make = |c: &[Found]| test_cover(&br, c, &label);
         let mc = promote_master_circle(&mut r, &br, &label, &make, &|_, _| true).unwrap();
         assert!(mc.demoted);
-        assert_eq!(mc.minority_junctions, vec!["u0+ u3+ u2+ (0.400)".to_string()]);
-        // u0's majority leaves the circle (to u5); u2 -> u0 is taken: one linear molecule
+        assert_eq!(mc.minority_junctions, minority);
+        // The majority at u0 points outside this component's master anchors.
         let mut out: Vec<(&str, bool)> = r[0].1.molecules.iter().map(|m| (m.path.as_str(), m.circular)).collect();
         out.sort();
         assert_eq!(out, vec![("u2+ u3+ u0+", false)]);
