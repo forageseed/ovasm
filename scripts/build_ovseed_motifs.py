@@ -181,6 +181,8 @@ class Pair:
     denominators: dict
     family_denominators: dict
     rejected_backgrounds: set = field(default_factory=set)
+    exact_backgrounds: dict = field(default_factory=lambda: {"left": set(), "right": set()})
+    rendered: tuple | None = None
 
 
 def count_pairs(records, width):
@@ -274,10 +276,16 @@ def matching_positions(sequence, left, right, low, high):
         start = sequence.find(left, start + 1)
 
 
-def screen(candidates, families, backgrounds, excluded):
+def screen(candidates, families, backgrounds, excluded, minimum_core_species, exclude_exact):
     lookups = defaultdict(list)
+    exact = defaultdict(list)
     for pair in candidates:
         lookups[pair.left[:6]].append(pair)
+        if exclude_exact:
+            pair.rendered = representation(pair, families, minimum_core_species)
+            motif = pair.rendered[0]
+            for side in ("left", "right"):
+                exact[motif[side][:6]].append((pair, side, motif[side]))
 
     def inspect(sequence, source, positive=None):
         reduced = sequence.translate(REDUCE)
@@ -290,6 +298,13 @@ def screen(candidates, families, backgrounds, excluded):
                 low, high = max(len(pair.left), pair.low - 4), min(80, pair.high + 4)
                 if reduced.find(pair.right, start + low, start + high + len(pair.right)) >= 0:
                     pair.rejected_backgrounds.add(source)
+        if exact:
+            for start in range(len(sequence) - 5):
+                for pair, side, anchor in exact.get(sequence[start:start + 6], ()):
+                    if source in pair.exact_backgrounds[side] or positive == (pair.target, pair.family):
+                        continue
+                    if sequence.startswith(anchor, start):
+                        pair.exact_backgrounds[side].add(source)
 
     organelle_sequences = Counter()
     for key, lineages in sorted(families.items()):
@@ -313,6 +328,23 @@ def screen(candidates, families, backgrounds, excluded):
     if {stats["lineage"] for stats in nuclear_audit.values() if stats["unique_sequences"]} != set(LINEAGES):
         raise ValueError("Each lineage needs a nonempty annotated nuclear protein background")
     return dict(nuclear=nuclear_audit, non_target_organelle=organelle_sequences)
+
+
+def exact_filter_audit(candidates):
+    eligible = [pair for pair in candidates if not pair.rejected_backgrounds]
+    removed = [pair for pair in eligible if any(pair.exact_backgrounds.values())]
+    return dict(
+        eligible_after_paired_background=len(eligible),
+        extra_pairs_removed=len(removed),
+        exact_left_hits=sum(bool(p.exact_backgrounds["left"]) for p in removed),
+        exact_right_hits=sum(bool(p.exact_backgrounds["right"]) for p in removed),
+        exact_both_hits=sum(all(p.exact_backgrounds.values()) for p in removed),
+        distinct_literal_anchors_removed=len({
+            p.rendered[0][side] for p in removed for side in ("left", "right") if p.exact_backgrounds[side]
+        }),
+        removed_by_layer=Counter(p.layer for p in removed),
+        removed_by_background=Counter(source for p in removed for source in set.union(*p.exact_backgrounds.values())),
+    )
 
 
 def representation(pair, families, minimum_core_species):
@@ -360,12 +392,12 @@ def select_pairs(candidates, families, cap, minimum_core_species):
     order = {"cross_kingdom_core": 0, "lineage_core": 1, "family_specific": 2}
     selected, provenance, picked = [], [], defaultdict(list)
     for pair in sorted(candidates, key=lambda p: (order[p.layer], rank(p), p.target, p.family)):
-        if pair.rejected_backgrounds:
+        if pair.rejected_backgrounds or any(pair.exact_backgrounds.values()):
             continue
         keys = [(pair.target, pair.family, pair.layer, group) for group in pair.lineages]
         if any(len(picked[k]) >= cap or any(abs(pair.start - pos) < len(pair.left) for pos in picked[k]) for k in keys):
             continue
-        motif, evidence = representation(pair, families, minimum_core_species)
+        motif, evidence = pair.rendered or representation(pair, families, minimum_core_species)
         selected.append(motif)
         provenance.append(evidence)
         for key in keys:
@@ -383,7 +415,8 @@ def make_pack(args):
         raise ValueError(f"Base protein pack has not excluded {sorted(excluded - base_excluded)}")
     families, survey, panel_audit = donors_from_panels(args.panel_dir, args.survey, excluded)
     candidates, hit_counts = nominate(families, survey, args.motif_length, args.shortlist, args.min_core_species)
-    backgrounds = screen(candidates, families, args.background, excluded)
+    exclude_exact = args.background_policy == "paired-and-exact"
+    backgrounds = screen(candidates, families, args.background, excluded, args.min_core_species, exclude_exact)
     selected, provenance = select_pairs(candidates, families, args.pairs_per_family, args.min_core_species)
     if not selected:
         raise ValueError("No discriminative motif pairs passed the selection criteria")
@@ -392,7 +425,7 @@ def make_pack(args):
     base["protein_motif_pairs"] = selected
     base["metadata"]["motif_construction"] = dict(
         layer_counts=Counter(p["layer"] for p in selected), survey_sha256=file_digest(args.survey),
-        excluded_genera=sorted(excluded), motif_lengths=args.motif_length,
+        excluded_genera=sorted(excluded), motif_lengths=args.motif_length, background_policy=args.background_policy,
     )
     if args.dna_library:
         dna = json.loads(args.dna_library.read_bytes())
@@ -411,7 +444,8 @@ def make_pack(args):
         parameters=dict(
             motif_lengths=args.motif_length, core_species_min=args.min_core_species, core_fraction=.8,
             family_specific_fraction=.2, min_family_species=2, max_gap_aa=80, max_observed_gap_spread_aa=20,
-            screen_gap_slack_aa=4, shortlist_per_family_group_length=args.shortlist,
+            screen_gap_slack_aa=4, background_policy=args.background_policy,
+            shortlist_per_family_group_length=args.shortlist,
             retained_per_family_lineage_layer=args.pairs_per_family,
             fixed="a residue is fixed if invariant across all observations with sufficient independent species",
             denominator="all distinct curated organelle genomes with a verifiable annotation for the lineage and compartment",
@@ -419,6 +453,7 @@ def make_pack(args):
         qualifying_pairs_before_shortlist=hit_counts,
         shortlisted_by_layer=Counter(p.layer for p in candidates),
         background_rejected=Counter(p.layer for p in candidates if p.rejected_backgrounds),
+        exact_filter=exact_filter_audit(candidates) if exclude_exact else None,
         rejected_by_background=Counter(label for p in candidates for label in p.rejected_backgrounds),
         selected_by_layer=Counter(p["layer"] for p in selected),
         selected_by_lineage=Counter((g + ":" + p["layer"]) for p in selected for g in p["lineages"]),
@@ -434,6 +469,10 @@ def main():
     parser.add_argument("--base-pack", type=Path, required=True)
     parser.add_argument("--dna-library", type=Path)
     parser.add_argument("--background", type=Path, action="append", required=True)
+    parser.add_argument(
+        "--background-policy", choices=("paired-and-exact", "paired"), default="paired-and-exact",
+        help="Also reject any exact template-side motif in a background protein by default",
+    )
     parser.add_argument("--exclude-genus", action="append", default=[])
     parser.add_argument("--motif-length", type=int, action="append", choices=range(6, 13))
     parser.add_argument("--min-core-species", type=int, default=5)
