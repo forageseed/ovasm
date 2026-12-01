@@ -10,10 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::panel::{genetic_code, residue_code, BLOSUM62, STOP};
 
 use super::translate::Codons;
-use super::{
-    motifs, Detector, Pack, MAX_GAP, MAX_INDEX_RESIDUES, MAX_KEY_POSTINGS, MAX_READ_PAIR_CHECKS,
-    MAX_READ_POSTINGS, MIN_GAP, PATTERN_WIDTH, REDUCED,
-};
+use super::{MAX_GAP, MAX_INDEX_RESIDUES, MAX_KEY_POSTINGS, MAX_READ_PAIR_CHECKS, MAX_READ_POSTINGS, REDUCED};
 
 const MIN_MOTIF_WIDTH: usize = 6;
 const MAX_MOTIF_WIDTH: usize = 12;
@@ -78,47 +75,6 @@ pub(in crate::seed_detect_cli) struct Evidence {
     pub(in crate::seed_detect_cli) hits: Vec<Hit>,
 }
 
-pub(in crate::seed_detect_cli) struct Scanner {
-    index: Index,
-}
-
-enum Index {
-    Representatives(Box<Detector>),
-    Pairs(Box<PairIndex>),
-}
-
-impl Scanner {
-    pub(in crate::seed_detect_cli) fn new(pack: Pack) -> Result<Self> {
-        Ok(Self {
-            index: Index::Representatives(Box::new(Detector::new(pack)?)),
-        })
-    }
-
-    pub(in crate::seed_detect_cli) fn from_pairs(code: u8, pairs: Vec<MotifPair>) -> Result<Self> {
-        Ok(Self {
-            index: Index::Pairs(Box::new(PairIndex::new(code, pairs)?)),
-        })
-    }
-
-    pub(in crate::seed_detect_cli) fn detect(&self, read: &[u8]) -> Evidence {
-        let mut budget = Budget::default();
-        let mut hits = Vec::new();
-        for reverse in [false, true] {
-            let orientation = Orientation { reverse, read_len: read.len() };
-            let completed = match &self.index {
-                Index::Representatives(detector) => {
-                    scan_representatives(detector, read, orientation, &mut budget, &mut hits)
-                }
-                Index::Pairs(index) => index.scan(read, orientation, &mut budget, &mut hits),
-            };
-            if completed.is_none() {
-                return truncated();
-            }
-        }
-        reduce(hits)
-    }
-}
-
 fn truncated() -> Evidence {
     Evidence { truncated: true, hits: Vec::new() }
 }
@@ -146,10 +102,8 @@ impl Orientation {
 #[derive(Clone, Copy)]
 struct Anchor {
     query: usize,
-    donor: usize,
     width: usize,
     score: i32,
-    key: u32,
 }
 
 impl Anchor {
@@ -157,11 +111,11 @@ impl Anchor {
         self.query + 3 * self.width
     }
 
-    fn evidence(self, orientation: Orientation) -> AnchorEvidence {
+    fn evidence(self, orientation: Orientation, donor: usize) -> AnchorEvidence {
         AnchorEvidence {
             read_interval: orientation.interval(self.query, self.end()),
             frame: self.query % 3,
-            representative_interval_aa: [self.donor, self.donor + self.width],
+            representative_interval_aa: [donor, donor + self.width],
         }
     }
 }
@@ -174,8 +128,8 @@ fn pair(
 ) -> Pair {
     let query_gap_bases = right.query - left.query;
     Pair {
-        left: left.evidence(orientation),
-        right: right.evidence(orientation),
+        left: left.evidence(orientation, 0),
+        right: right.evidence(orientation, donor_gap_aa),
         query_gap_bases,
         donor_gap_aa,
         net_indel_bases: query_gap_bases as i32 - (3 * donor_gap_aa) as i32,
@@ -224,8 +178,6 @@ struct Locus<'a> {
     label: Label<'a>,
     read_interval: [usize; 2],
     strand: char,
-    anchor_blocks: usize,
-    cross_frame_links: usize,
     anchor_score: i32,
     pair: Pair,
 }
@@ -243,7 +195,7 @@ fn reduce(mut candidates: Vec<Locus<'_>>) -> Evidence {
     // orientation. Other families/targets or separate copies remain available
     // for independent competition in the caller.
     candidates.sort_unstable_by_key(|x| {
-        (Reverse(x.anchor_blocks), Reverse(x.anchor_score),
+        (Reverse(x.anchor_score),
          x.pair.net_indel_bases.unsigned_abs(), x.read_interval[1] - x.read_interval[0],
          x.read_interval, x.label.target, x.label.family, x.strand, x.label.layer,
          x.label.representative, x.pair.left.read_interval, x.pair.right.read_interval)
@@ -269,8 +221,8 @@ fn reduce(mut candidates: Vec<Locus<'_>>) -> Evidence {
             layer: x.label.layer.map(str::to_string),
             read_interval: x.read_interval,
             strand: x.strand,
-            anchor_blocks: x.anchor_blocks,
-            cross_frame_links: x.cross_frame_links,
+            anchor_blocks: 2,
+            cross_frame_links: usize::from(x.pair.changes_frame()),
             anchor_score: x.anchor_score,
             pair: x.pair,
         });
@@ -278,14 +230,8 @@ fn reduce(mut candidates: Vec<Locus<'_>>) -> Evidence {
     Evidence { hits, truncated: false }
 }
 
-fn compare_window(query: &[u8], donor: &[u8]) -> (i32, usize) {
-    let mut score = 0;
-    let mut identities = 0;
-    for (&q, &d) in query.iter().zip(donor) {
-        score += i32::from(BLOSUM62[q as usize][d as usize]);
-        identities += usize::from(q == d);
-    }
-    (score, identities)
+fn window_score(query: &[u8], motif: &[u8]) -> i32 {
+    query.iter().zip(motif).map(|(&q, &m)| i32::from(BLOSUM62[q as usize][m as usize])).sum()
 }
 
 fn each_orf(
@@ -309,112 +255,6 @@ fn each_orf(
     Some(())
 }
 
-fn scan_representatives<'a>(
-    detector: &'a Detector,
-    read: &[u8],
-    orientation: Orientation,
-    budget: &mut Budget,
-    hits: &mut Vec<Locus<'a>>,
-) -> Option<()> {
-    let mut anchors = BTreeMap::<_, Vec<Anchor>>::new();
-    each_orf(&detector.codons, read, orientation.reverse, |start, orf| {
-        for (query, key) in motifs(orf) {
-            let Some(postings) = detector.index.get(&key) else { continue };
-            budget.postings(postings.len())?;
-            for &(index, donor) in postings {
-                let observed = &orf[query..query + PATTERN_WIDTH];
-                let expected = &detector.donors[index].sequence[donor..donor + PATTERN_WIDTH];
-                let (score, identities) = compare_window(observed, expected);
-                if identities >= 3 && score >= 20 {
-                    anchors.entry(index).or_default().push(Anchor {
-                        query: start + 3 * query,
-                        donor,
-                        width: PATTERN_WIDTH,
-                        score,
-                        key,
-                    });
-                }
-            }
-        }
-        Some(())
-    })?;
-    for (i, mut anchors) in anchors {
-        let donor = &detector.donors[i];
-        let (family, target) = &detector.families[donor.family];
-        let label = Label { target, family, representative: &donor.id, layer: None };
-        anchors.sort_unstable_by_key(|x| (x.query, x.donor, x.key));
-        chain(&anchors, label, orientation, budget, hits)?;
-    }
-    Some(())
-}
-
-#[derive(Clone, Copy)]
-struct Chain {
-    first: usize,
-    blocks: usize,
-    crossing: usize,
-    score: i32,
-    audit_pair: Option<Pair>,
-}
-
-fn chain<'a>(
-    anchors: &[Anchor],
-    label: Label<'a>,
-    orientation: Orientation,
-    budget: &mut Budget,
-    hits: &mut Vec<Locus<'a>>,
-) -> Option<()> {
-    let mut state: Vec<_> = anchors.iter().enumerate().map(|(i, a)| Chain {
-        first: i, blocks: 1, crossing: 0, score: a.score, audit_pair: None,
-    }).collect();
-    for (i, &left) in anchors.iter().enumerate() {
-        let after = i + 1 + anchors[i + 1..].partition_point(|x| x.query < left.end());
-        let prefix = state[i];
-        for (j, &right) in anchors.iter().enumerate().skip(after) {
-            let observed = right.query - left.query;
-            if observed > 3 * MAX_GAP + MAX_NET_INDEL_BASES {
-                break;
-            }
-            budget.pair()?;
-            let Some(donor_gap) = right.donor.checked_sub(left.donor) else { continue };
-            if !(MIN_GAP..=MAX_GAP).contains(&donor_gap)
-                || left.key == right.key || !compatible(observed, donor_gap) {
-                continue;
-            }
-            let edge = pair(left, right, donor_gap, orientation);
-            let blocks = prefix.blocks + 1;
-            let score = prefix.score + right.score - edge.net_indel_bases.abs();
-            if (blocks, score) > (state[j].blocks, state[j].score) {
-                let audit_pair = match prefix.audit_pair {
-                    Some(previous) if previous.changes_frame() || !edge.changes_frame() => previous,
-                    _ => edge,
-                };
-                state[j] = Chain {
-                    first: prefix.first,
-                    blocks,
-                    crossing: prefix.crossing + usize::from(edge.changes_frame()),
-                    score,
-                    audit_pair: Some(audit_pair),
-                };
-            }
-        }
-    }
-    for (last, state) in anchors.iter().zip(state) {
-        if let Some(edge) = state.audit_pair {
-            propose(hits, Locus {
-                label,
-                read_interval: orientation.interval(anchors[state.first].query, last.end()),
-                strand: orientation.strand(),
-                anchor_blocks: state.blocks,
-                cross_frame_links: state.crossing,
-                anchor_score: state.score,
-                pair: edge,
-            })?;
-        }
-    }
-    Some(())
-}
-
 fn reduced_key(residues: &[u8]) -> u64 {
     residues.iter().fold(0, |word, &aa| (word << 4) | u64::from(REDUCED[aa as usize]))
 }
@@ -430,15 +270,27 @@ impl PreparedPair {
     }
 }
 
-struct PairIndex {
+pub(in crate::seed_detect_cli) struct Scanner {
     codons: Codons,
     pairs: Vec<PreparedPair>,
     postings: FxHashMap<(usize, u64), Vec<(usize, usize)>>,
     widths: Vec<usize>,
 }
 
-impl PairIndex {
-    fn new(code: u8, input: Vec<MotifPair>) -> Result<Self> {
+impl Scanner {
+    pub(in crate::seed_detect_cli) fn detect(&self, read: &[u8]) -> Evidence {
+        let mut budget = Budget::default();
+        let mut hits = Vec::new();
+        for reverse in [false, true] {
+            let orientation = Orientation { reverse, read_len: read.len() };
+            if self.scan(read, orientation, &mut budget, &mut hits).is_none() {
+                return truncated();
+            }
+        }
+        reduce(hits)
+    }
+
+    pub(in crate::seed_detect_cli) fn from_pairs(code: u8, input: Vec<MotifPair>) -> Result<Self> {
         ensure!(!input.is_empty(), "the motif index requires at least one pair");
         let mut pairs = Vec::new();
         let mut postings = FxHashMap::<_, Vec<_>>::default();
@@ -504,9 +356,9 @@ impl PairIndex {
                         if prepared.fixed(side).iter().any(|&site| observed[site] != expected[site]) {
                             continue;
                         }
-                        let (score, _) = compare_window(observed, expected);
+                        let score = window_score(observed, expected);
                         found.entry(index).or_default()[side].push(Anchor {
-                            query: start + 3 * j, donor: 0, width, score, key: 0,
+                            query: start + 3 * j, width, score,
                         });
                     }
                 }
@@ -530,13 +382,11 @@ impl PairIndex {
                     if !compatible(gap, donor_gap) {
                         continue;
                     }
-                    let edge = pair(left, Anchor { donor: donor_gap, ..seen }, donor_gap, orientation);
+                    let edge = pair(left, seen, donor_gap, orientation);
                     propose(hits, Locus {
                         label,
                         read_interval: orientation.interval(left.query, seen.end()),
                         strand: orientation.strand(),
-                        anchor_blocks: 2,
-                        cross_frame_links: usize::from(edge.changes_frame()),
                         anchor_score: left.score + seen.score - edge.net_indel_bases.abs(),
                         pair: edge,
                     })?;
@@ -552,10 +402,6 @@ mod tests {
     use super::*;
     use crate::evidence::revcomp;
 
-    const DONOR: &str = concat!(
-        "MIKWFQTPGADNVHSLERYCWQFLPGDRSNHYVATIEKMCHVQREQPKALD",
-        "TNFGLMQVCAKEIRPLYNWDSHTVGRFQMGSKIAYRECHTDVNPASLMKQ",
-    );
     const LEFT: &str = "WFQTPGAD";
     const RIGHT: &str = "FQMGSKIA";
     const GAP_AA: usize = 35;
@@ -661,27 +507,17 @@ mod tests {
     }
 
     #[test]
-    fn representative_anchors_cross_a_local_frame_change() {
-        let pack = serde_json::from_value(serde_json::json!({
-            "genetic_code": 1, "families": [{
-                "target": "mitochondrion", "id": "test",
-                "representatives": [{"id":"ref","sequence":DONOR}]
-            }]
-        })).unwrap();
-        let scanner = Scanner::new(pack).unwrap();
-        for delta in [-1, 1] {
-            let mut read = dna(DONOR);
-            let junction = 3 * 49 + 1;
-            if delta > 0 {
-                read.insert(junction, b'T');
-            } else {
-                read.remove(junction);
-            }
-            let got = scanner.detect(&read);
-            assert!(!got.truncated);
-            let hit = got.hits.iter().find(|h| h.strand == '+' && h.cross_frame_links > 0).unwrap();
-            assert!(hit.anchor_blocks >= 2);
-            assert_eq!(hit.pair.net_indel_bases, delta);
-        }
+    fn windows_may_touch_but_cannot_overlap_even_within_the_gap_tolerance() {
+        let touching_right = "DFQMGSKI";
+        let mut marker = motif_marker();
+        marker.right = touching_right.into();
+        marker.gap_min_aa = LEFT.len();
+        marker.gap_max_aa = LEFT.len();
+        let scanner = Scanner::from_pairs(1, vec![marker]).unwrap();
+        let adjacent = scanner.detect(&dna(&format!("{LEFT}{touching_right}")));
+        assert_eq!(adjacent.hits.len(), 1);
+        assert_eq!(adjacent.hits[0].pair.left.read_interval[1], adjacent.hits[0].pair.right.read_interval[0]);
+        let overlap = scanner.detect(&dna(&format!("{LEFT}{}", &touching_right[1..])));
+        assert!(overlap.hits.is_empty());
     }
 }
