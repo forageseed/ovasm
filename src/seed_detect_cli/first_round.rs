@@ -1,7 +1,7 @@
 //! Experimental sample-read bait for the first long-read recruitment round.
 
 pub(crate) use super::protein::first_round::{
-    prepare as prepare_protein, prepare_paired as prepare_paired_protein,
+    prepare as prepare_protein, prepare_paired as prepare_paired_protein, GUARD_EXCLUSIONS,
     run as inspect_protein, Options as ProteinOptions, PrepareArgs,
 };
 
@@ -441,6 +441,7 @@ mod tests {
                 ordinal,
                 id: read_id.to_owned(),
                 raw_id: Vec::new(),
+                quality: None,
                 bases: b"AGTCACTTAGAGGCTTACCTTGATTGACAGTCAT".to_vec(),
             },
             Detection {

@@ -131,6 +131,8 @@ impl Profiles {
             ensure!(!profile.families.is_empty(), "{name}: no protein families");
             let mut present = BTreeSet::new();
             for family in &profile.families {
+                ensure!(family._role == ProteinRole::Seed && family.representatives.iter().all(|r| r._role == ProteinRole::Seed),
+                    "{name}: protein decoys belong in the bacterial_decoys section");
                 ensure!(
                     matches!(family.target.as_str(), "mitochondrion" | "plastid" | "nucleus")
                         && (family.target != "plastid" || lineage.has_plastid()),
@@ -183,12 +185,12 @@ impl Profiles {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum ProteinRole {
-    // Other roles are reserved until negative matching has defined semantics.
     #[default]
     Seed,
+    Decoy,
 }
 
 #[derive(Deserialize)]
@@ -475,6 +477,8 @@ impl Detector {
         let mut donors = Vec::new();
         let mut residues = 0;
         for family in pack.families {
+            ensure!(family._role == ProteinRole::Seed && family.representatives.iter().all(|r| r._role == ProteinRole::Seed),
+                "protein decoys belong in the bacterial_decoys section");
             ensure!(!family.id.trim().is_empty(), "empty protein family ID");
             ensure!(matches!(family.target.as_str(), "mitochondrion" | "plastid" | "nucleus"),
                 "invalid protein target {:?}", family.target);
@@ -857,13 +861,13 @@ mod tests {
     );
 
     #[test]
-    fn defaults_seed_role_for_legacy_representatives_and_rejects_reserved_roles() {
+    fn defaults_seed_role_for_legacy_representatives_and_reads_decoy_role() {
         let legacy = r#"{"id":"p","sequence":"ACDEFGHIKLMNPQRSTVWY"}"#;
         let explicit = r#"{"id":"p","sequence":"ACDEFGHIKLMNPQRSTVWY","role":"seed"}"#;
         assert!(serde_json::from_str::<Representative>(legacy).is_ok());
         assert!(serde_json::from_str::<Representative>(explicit).is_ok());
         let reserved = explicit.replace("\"seed\"", "\"decoy\"");
-        assert!(serde_json::from_str::<Representative>(&reserved).is_err());
+        assert!(serde_json::from_str::<Representative>(&reserved).unwrap()._role == ProteinRole::Decoy);
     }
 
     fn family(id: &str) -> Family {

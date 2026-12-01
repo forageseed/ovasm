@@ -95,6 +95,8 @@ struct MarkerPack<'a> {
     protein_profiles: Option<BTreeMap<String, &'a RawValue>>,
     #[serde(default, borrow)]
     protein_motif_pairs: Vec<&'a RawValue>,
+    #[serde(default, borrow)]
+    bacterial_decoys: Option<&'a RawValue>,
     #[serde(default)]
     recruit_support: RecruitSupport,
 }
@@ -223,6 +225,7 @@ struct LoadedLibrary {
     protein_profiles: Option<protein::Profiles>,
     protein_motif_pairs: Vec<dual_alphabet::ProfileMotif>,
     has_motif_pairs: bool,
+    bacterial_decoys: Option<protein::Pack>,
     gene_families: BTreeMap<String, String>,
     recruit_support: RecruitSupport,
 }
@@ -247,6 +250,10 @@ impl LoadedLibrary {
 }
 
 fn load_library(path: &Path, lineage: Option<Lineage>) -> Result<LoadedLibrary> {
+    load_library_with_decoys(path, lineage, false)
+}
+
+fn load_library_with_decoys(path: &Path, lineage: Option<Lineage>, decode_decoys: bool) -> Result<LoadedLibrary> {
     let mut phase = Instant::now();
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let read_seconds = phase.elapsed().as_secs_f64();
@@ -273,7 +280,7 @@ fn load_library(path: &Path, lineage: Option<Lineage>) -> Result<LoadedLibrary> 
         4 | 5 => pack.protein.is_none() && pack.protein_profiles.is_some() && !pack.protein_motif_pairs.is_empty(),
         _ => false,
     };
-    if pack.name.trim().is_empty() || !usable {
+    if pack.name.trim().is_empty() || !usable || (pack.bacterial_decoys.is_some() && pack.format_version != 5) {
         bail!("expected format 1 DNA, format 2 single-profile markers, format 3 lineage profiles, or format 4/5 lineage profiles and motif pairs");
     }
     let mut validation_seconds = phase.elapsed().as_secs_f64();
@@ -295,6 +302,10 @@ fn load_library(path: &Path, lineage: Option<Lineage>) -> Result<LoadedLibrary> 
     let protein_motif_pairs = selected_motifs.into_iter().map(|raw| {
         dual_alphabet::decode_motif(raw, pack.format_version)
     }).collect::<Result<Vec<_>>>()?;
+    let bacterial_decoys = if decode_decoys {
+        let raw = pack.bacterial_decoys.context("cross-kingdom competition needs a format 5 pack with bacterial_decoys")?;
+        Some(serde_json::from_str(raw.get()).context("parsing the bacterial competition panel")?)
+    } else { None };
     json_seconds += phase.elapsed().as_secs_f64();
     phase = Instant::now();
     if let Some(profiles) = &protein_profiles {
@@ -360,6 +371,7 @@ fn load_library(path: &Path, lineage: Option<Lineage>) -> Result<LoadedLibrary> 
         protein_profiles,
         protein_motif_pairs,
         has_motif_pairs: !pack.protein_motif_pairs.is_empty(),
+        bacterial_decoys,
         gene_families,
         recruit_support: pack.recruit_support,
     })
@@ -417,6 +429,7 @@ struct Record {
     id: String,
     raw_id: Vec<u8>,
     bases: Vec<u8>,
+    quality: Option<Vec<u8>>,
 }
 
 fn scan_records(
@@ -446,7 +459,7 @@ fn scan_until<T: Send>(
     detect: impl Fn(&[u8]) -> T + Sync,
     visit: impl FnMut(&mut Vec<Record>, Vec<T>) -> Result<bool>,
 ) -> Result<bool> {
-    scan_inputs_until(ScanInputs::Separate(reads), detect, visit)
+    scan_inputs_until(ScanInputs::Separate(reads), false, detect, visit)
 }
 
 #[derive(Clone, Copy)]
@@ -460,6 +473,7 @@ fn next_record(
     path: &Path,
     file_index: usize,
     ordinal: usize,
+    with_quality: bool,
 ) -> Result<Option<Record>> {
     let Some(record) = reader.next() else { return Ok(None) };
     let record = record.with_context(|| format!("reading {} record {}", path.display(), ordinal + 1))?;
@@ -469,12 +483,15 @@ fn next_record(
     }
     let id = std::str::from_utf8(id)
         .with_context(|| format!("non-UTF-8 read ID in {} record {}", path.display(), ordinal + 1))?;
-    Ok(Some(Record { file_index, ordinal, id: id.to_owned(), raw_id: record.id().to_vec(), bases: record.seq().into_owned() }))
+    let quality = if with_quality { record.qual().map(<[u8]>::to_vec) } else { None };
+    Ok(Some(Record { file_index, ordinal, id: id.to_owned(), raw_id: record.id().to_vec(),
+        bases: record.seq().into_owned(), quality }))
 }
 
 /// Commit ordered batches. A paired batch never splits a pair at the stopping boundary.
 fn scan_inputs_until<T: Send>(
     input: ScanInputs<'_>,
+    with_quality: bool,
     detect: impl Fn(&[u8]) -> T + Sync,
     mut visit: impl FnMut(&mut Vec<Record>, Vec<T>) -> Result<bool>,
 ) -> Result<bool> {
@@ -505,7 +522,7 @@ fn scan_inputs_until<T: Send>(
                 let mut reader = needletail::parse_fastx_file(path)
                     .with_context(|| format!("opening FASTX {}", path.display()))?;
                 let mut ordinal = 0;
-                while let Some(record) = next_record(reader.as_mut(), path, file_index, ordinal)? {
+                while let Some(record) = next_record(reader.as_mut(), path, file_index, ordinal, with_quality)? {
                     if push(record, None)? { return Ok(true); }
                     ordinal += 1;
                 }
@@ -517,8 +534,8 @@ fn scan_inputs_until<T: Send>(
             let mut r2 = needletail::parse_fastx_file(right)
                 .with_context(|| format!("opening FASTX {}", right.display()))?;
             for ordinal in 0.. {
-                let left_record = next_record(r1.as_mut(), left, 0, ordinal)?;
-                let right_record = next_record(r2.as_mut(), right, 1, ordinal)?;
+                let left_record = next_record(r1.as_mut(), left, 0, ordinal, with_quality)?;
+                let right_record = next_record(r2.as_mut(), right, 1, ordinal, with_quality)?;
                 match (left_record, right_record) {
                     (Some(a), Some(b)) => {
                         if crate::recruit::sample_name(a.id.as_bytes(), true)

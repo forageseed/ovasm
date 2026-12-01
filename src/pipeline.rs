@@ -1489,6 +1489,7 @@ fn post_plastid_addback(cfg: &RunConfig) -> bool {
         && cfg.seeds.contains_key("mitochondrion")
         && cfg.read_admission_manifest.is_none()
         && cfg.read_source_exclusions.is_none()
+        && !cfg.ovseed_protein.ovseed_compete_kingdoms
 }
 
 struct UndownsampledPools(Vec<PathBuf>);
@@ -1601,6 +1602,14 @@ fn recruit_all(
                 "ovseed_first_round".into(),
                 path_str(&directory.join("report.json")),
             );
+            if cfg.ovseed_protein.ovseed_compete_kingdoms {
+                let exclusions = directory.join(crate::seed_detect_cli::first_round::GUARD_EXCLUSIONS);
+                if exclusions.is_file() {
+                    argv = argv.opt("--read-source-exclusions", &exclusions);
+                    files.insert("ovseed_guard_exclusions".into(), path_str(&exclusions));
+                }
+                files.insert("ovseed_guard_report".into(), path_str(&directory.join("guard-report.json")));
+            }
             baits
         } else {
             Vec::new()
@@ -1664,6 +1673,7 @@ fn recruit_all(
             if cfg.placeholder_recruit_qualities
                 && cfg.read_admission_manifest.is_none()
                 && cfg.read_source_exclusions.is_none()
+                && !cfg.ovseed_protein.ovseed_compete_kingdoms
                 && effective_max_meth.is_none()
                 && !cfg.reads.iter().any(|p| crate::methylation::is_bam_path(p))
             {

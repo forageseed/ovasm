@@ -1049,7 +1049,7 @@ const ADAPTERS: [&[u8]; 2] = [b"AGATCGGAAGAGC", b"CTGTCTCTTATACACATCT"];
 const ADAPTER_TAIL_MIN: usize = 10;
 /// A read cut shorter than this is left out: shorter than the bait's k-mers (k 21), it could neither
 /// be recruited nor counted.
-const ADAPTER_KEEP_MIN: usize = 21;
+pub(crate) const ADAPTER_KEEP_MIN: usize = 21;
 
 /// Where adapter read-through starts in a short read (`ADAPTERS`): the first whole adapter start, or
 /// at least `ADAPTER_TAIL_MIN` bases of one at the read's end. `None` for a clean or a long read.
