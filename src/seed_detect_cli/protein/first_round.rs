@@ -400,6 +400,8 @@ fn prepare_inputs(
                     let record = &read.source;
                     serde_json::to_writer(&mut sources, &json!({
                         "target": target, "read_id": record.id, "seed_id": seed.id(),
+                        "read_header_sha256": crate::ovseed_recruit::fingerprint(&record.raw_id),
+                        "read_sequence_sha256": crate::ovseed_recruit::fingerprint(&record.bases),
                         "fragment_id": seed.fragment, "mate": paired.then_some(record.file_index + 1),
                         "file_index": record.file_index, "ordinal": record.ordinal,
                         "bases": record.bases.len(), "whole_read": true, "anchors": read.anchors,
@@ -510,7 +512,7 @@ mod tests {
         let mut hit = anchor("mitochondrion", 300, [10, 60]);
         hit.family = family.into();
         SupportedRead {
-            source: Record { file_index: 0, ordinal: index, id: format!("read{index}"), bases: vec![b'A'; 120] },
+            source: Record { file_index: 0, ordinal: index, id: format!("read{index}"), raw_id: Vec::new(), bases: vec![b'A'; 120] },
             anchors: vec![Anchor::Full(hit)],
             reliable_families: reliable.then(|| family.to_owned()).into_iter().collect(),
             distributed_support: false,

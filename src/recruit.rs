@@ -2071,6 +2071,8 @@ pub(crate) struct InitialSeedReads {
     pub target: String,
     pub path: String,
     pub min_record_support: u32,
+    #[serde(skip)]
+    pub(crate) shallow_evidence: Option<PathBuf>,
     pub solid_kmers: usize,
     pub added_target_kmers: usize,
     pub added_union_kmers: usize,
@@ -5728,6 +5730,10 @@ pub(crate) fn run_with_options_and_gate(
     }
 
     let source_cand_guard = crate::metrics::StageGuard::start("source_candidates");
+    let shallow_partials = crate::ovseed_recruit::retain_shallow_partials(
+        &initial_seed_reads, &numt_path, &bait, &cfg.params, gate.as_ref(),
+        exclusions.as_ref(), admission.is_some(),
+    )?;
     let mut source_candidates =
         crate::retained::recruitment(
             &cfg.out_dir, &numt_path, &bait, &cfg.params, frontier_audit.as_mut(), exclusions.as_ref(),
@@ -5846,9 +5852,20 @@ pub(crate) fn run_with_options_and_gate(
             }
         })?;
         failed?;
+        let available = cfg.max_bases.unwrap_or(u64::MAX).saturating_sub(kept_bases);
         let added = if let Some(plan) = &mut admission {
-            let available = cfg.max_bases.unwrap_or(u64::MAX).saturating_sub(kept_bases);
             plan.append(t, &mut w, eligible, available)?
+        } else if let Some(partials) = &shallow_partials {
+            let admitted = partials.append(t, &mut w, eligible, available)?;
+            res.numt.reads -= admitted.reads;
+            res.numt.bases -= admitted.bases;
+            if admitted.reads > 0 {
+                source_candidates["ovseed_shallow_mitochondrion"] = serde_json::json!({
+                    "read_evidence": numt_path.with_file_name("ovseed-shallow-mitochondrion.jsonl"),
+                    "retained_reads": admitted.reads, "retained_bases": admitted.bases,
+                });
+            }
+            admitted
         } else {
             TargetCounts::default()
         };

@@ -3214,6 +3214,7 @@ fn recruit_with_gate(
             target: name.clone(),
             path: path.display().to_string(),
             min_record_support,
+            shallow_evidence: initial.shallow_evidence.clone(),
             solid_kmers,
             added_target_kmers: bait.target_kmers(target).len() - target_words,
             added_union_kmers: bait.len() - union_words,

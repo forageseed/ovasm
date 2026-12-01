@@ -333,6 +333,7 @@ struct Record {
     file_index: usize,
     ordinal: usize,
     id: String,
+    raw_id: Vec<u8>,
     bases: Vec<u8>,
 }
 
@@ -386,7 +387,7 @@ fn next_record(
     }
     let id = std::str::from_utf8(id)
         .with_context(|| format!("non-UTF-8 read ID in {} record {}", path.display(), ordinal + 1))?;
-    Ok(Some(Record { file_index, ordinal, id: id.to_owned(), bases: record.seq().into_owned() }))
+    Ok(Some(Record { file_index, ordinal, id: id.to_owned(), raw_id: record.id().to_vec(), bases: record.seq().into_owned() }))
 }
 
 /// Commit ordered batches. A paired batch never splits a pair at the stopping boundary.

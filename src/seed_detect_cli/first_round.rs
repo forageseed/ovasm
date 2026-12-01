@@ -440,6 +440,7 @@ mod tests {
                 file_index: 0,
                 ordinal,
                 id: read_id.to_owned(),
+                raw_id: Vec::new(),
                 bases: b"AGTCACTTAGAGGCTTACCTTGATTGACAGTCAT".to_vec(),
             },
             Detection {
