@@ -23,6 +23,12 @@ OFFSETS = (0, 1, 3, 4, 6, 7, 9)
 GROUPS = ("A", "C", "DENQ", "FWY", "G", "H", "ILMV", "KR", "P", "ST")
 GROUP = str.maketrans({aa: str(i) for i, block in enumerate(GROUPS) for aa in block})
 RESIDUES = set("ACDEFGHIKLMNPQRSTVWY")
+UNRESOLVED_TAXON_NAMES = {
+    "anonymous", "genus", "indet", "organism", "placeholder", "sample", "sp", "species", "spp",
+    "taxon", "unassigned", "unclassified", "uncultured", "undefined", "unidentified", "unknown",
+    "unlabelled", "unlabeled", "unnamed", "unspecified", "your",
+}
+UNCERTAIN_OR_MIXED_TAXA = {"aff", "cf", "hybrid", "x", "×"}
 
 
 def genus_of(organism):
@@ -30,6 +36,24 @@ def genus_of(organism):
     if not match:
         raise ValueError(f"No genus in {organism!r}")
     return match.group(1).casefold()
+
+
+def protein_donor_genus(organism):
+    """Return the genus only when the positive protein header names a resolved species."""
+    tokens = re.split(r"[_\s.]+", organism.strip())
+    if len(tokens) < 2:
+        return None
+    genus, species, *_ = tokens
+    if not re.fullmatch(r"[A-Z][a-z]+(?:-[a-z]+)*", genus):
+        return None
+    if not re.fullmatch(r"[a-z]{2,}(?:-[a-z]+)*", species):
+        return None
+    normalized = [token.casefold() for token in tokens]
+    if any(token in UNRESOLVED_TAXON_NAMES for token in normalized[:2]):
+        return None
+    if any(token in UNCERTAIN_OR_MIXED_TAXA for token in normalized):
+        return None
+    return normalized[0]
 
 
 def read_exclusions(path, additional):
@@ -162,10 +186,9 @@ def profile(source, default, allowed, exclude, limit):
         if not re.fullmatch(r"[a-z0-9._-]+", gene):
             raise ValueError(f"{source}: invalid family {gene!r}")
         source_counts["records"] += 1
-        try:
-            genus = genus_of(donor)
-        except ValueError:
-            source_counts["unverified_donor_genus"] += 1
+        genus = protein_donor_genus(donor)
+        if genus is None:
+            source_counts["unverified_donor_taxon"] += 1
             continue
         if genus in exclude:
             source_counts["excluded"] += 1
@@ -210,7 +233,8 @@ def main():
         parser.error("--representatives must be 1 to 8")
     excluded, exclude_sha = read_exclusions(args.exclude_list, args.exclude_genus)
     metadata = dict(excluded_genera=sorted(excluded), exclude_list_sha256=exclude_sha,
-                    per_family_limit=args.representatives, input_panels={})
+                    per_family_limit=args.representatives, input_panels={},
+                    protein_donor_policy="named_binomial_without_placeholder_or_ambiguous_taxa")
     pack = dict(format_version=3, name="cross-kingdom-protein-anchors", metadata=metadata, protein_profiles={})
     for name, (filename, default, allowed) in LINEAGES.items():
         p, stats = profile(args.panel_dir / filename, default, allowed, excluded, args.representatives)
