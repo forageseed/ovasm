@@ -387,4 +387,46 @@ mod tests {
         let ambiguous = idx.decide(vec![hit(4, 200, 310), hit(5, 800, 415)]);
         assert!(ambiguous.winner.is_none());
     }
+
+    #[test]
+    fn translation_keeps_original_coordinates_and_separates_foreign_bins() {
+        let plant = Source::Organelle { lineage: Lineage::Landplants, plastid: false };
+        let fungus = Source::Organelle { lineage: Lineage::Fungi, plastid: false };
+        let mut idx = Index {
+            host: Lineage::Landplants,
+            markers: Vec::new(),
+            words: FxHashMap::default(),
+            translations: vec![Translation { codons: Codons::new(genetic_code(11).unwrap()), mask: 1 }],
+        };
+        let pattern = "ARNDCEQGHILKMFPSTWYV".repeat(6);
+        let second = "VYWTSPFMKLIHGQECDNRA".repeat(6);
+        let outside = "MCTRVHSQKFDILNGEYWPA".repeat(6);
+        let to_dna = |protein: &str| -> Vec<u8> {
+            let acids = genetic_code(11).unwrap();
+            let bases = b"ACGT";
+            protein.bytes().flat_map(|a| {
+                let i = acids.iter().position(|&aa| aa == a).unwrap();
+                [bases[i / 16], bases[i / 4 % 4], bases[i % 4]]
+            }).collect()
+        };
+        idx.add_marker(plant, "cox1", 1, [&pattern[..]].into_iter()).unwrap();
+        idx.add_marker(plant, "nad1", 1, [&second[..]].into_iter()).unwrap();
+        idx.add_marker(fungus, "cox1", 1, [&outside[..]].into_iter()).unwrap();
+        let foreign_bases = to_dna(&outside);
+        let foreign = idx.scan(&foreign_bases);
+        assert_eq!(foreign.winner.map(Source::label).as_deref(), Some("fungi.mitochondrion"));
+        assert!(foreign.excludes(Lineage::Landplants));
+        let first = to_dna(&pattern);
+        let second = to_dna(&second);
+        let combined = [first.as_slice(), b"NNNN", &foreign_bases, b"NNN", &second].concat();
+        for read in [combined.clone(), crate::evidence::revcomp(&combined)] {
+            let mixed = idx.scan(&read);
+            assert_eq!(mixed.winner, Some(plant));
+            assert!(mixed.protected_host && !mixed.excludes(Lineage::Landplants));
+            let counterpart = mixed.loci.iter().find(|l| idx.markers[l.marker].source == fungus).unwrap();
+            let start = if read == combined { first.len() + 4 } else { second.len() + 3 };
+            assert_eq!((counterpart.start, counterpart.end), (start, start + foreign_bases.len()));
+        }
+    }
+
 }

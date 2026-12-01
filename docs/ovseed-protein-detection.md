@@ -73,3 +73,26 @@ ovasm seedlib prepare --ovseed seeddb/cross-kingdom-motifs.v4.ovseed.json \
 ```
 
 `seedlib prepare` uses the same prescan and writes the original bait FASTAs, `bait-sources.jsonl` and `report.json` with the core counts and stopping result.
+
+
+
+## Optional cross-kingdom competition on HiFi reads
+
+Build the v5 guard pack with the existing eukaryotic pack and the accessioned bacterial GenBank chromosomes. The builder emits a TSV with the original chromosome, strain, protein accession and record SHA-256. The original v5 section stays unchanged.
+
+~~~sh
+python scripts/add_ovseed_bacterial_decoys.py \
+  --base seeddb/full-eukaryota.v5.ovseed.json \
+  --genbank NC_003047.1.gb NC_008380.1.gb NC_004463.1.gb NC_002947.4.gb \
+  --out full-eukaryota.v5.guard.ovseed.json \
+  --provenance bacterial-decoy-accessions.tsv
+
+ovasm seedlib prepare --ovseed full-eukaryota.v5.guard.ovseed.json \
+  --profile hifi --reads reads.fastq.gz --lineage landplants \
+  --organelle mitochondrion --ovseed-compete-kingdoms --ovseed-bins \
+  --out guard-prescan
+~~~
+
+Use the same opt-in flags with `ovasm run hifi --ovseed` for native recruitment and assembly. The selected lineage is the host. The guard compares translated evidence in overlapping intervals, then assigns a source to the whole read if the evidence warrants it. Reads with two independent markers from the same host organelle retain their host assignment when a foreign marker is local to the read. Weak and conflicting reads remain eligible for the ordinary recruiter. The guard cannot establish ancestry of an insert or assign sequence that has no informative marker. Foreign genetic codes come from the common tables and each available profile's default. The explicit code option applies to the requested lineage.
+
+The report records the full prescan, the assignments with read intervals, and the input-provenance-bound exclusions used by recruitment. With `--ovseed-bins`, one scan also creates original-read FASTA bait for each confident source. Each organelle bin can be used with `ovasm find recruit --seed-reads <organelle>=<bin.fasta>` and the original input, followed by assembly of the recruited target reads. The bacterial bin is a control and does not become organelle bait. The switch is off by default, and ordinary v3, v4 and v5 packs can still be used as before.
