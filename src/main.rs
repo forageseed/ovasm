@@ -1250,11 +1250,15 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
     // in every lineage: the seed libraries are far from most animals and fungi, and of 26 DToL
     // land plants the protein seeds did better than the library in 8 (Acer campestre
     // mitochondrion 0.02 to 0.9985 of Oatk's, Buxus 0.86 to 0.998), the same in 15, worse in 3
-    let protein_seeds = args.protein_seeds
-        || (!args.no_protein_seeds
-            && args.read_type == pipeline::ReadType::Hifi
-            && args.read_set == pipeline::ReadSet::WholeGenome
-            && args.recruit != pipeline::RecruitBy::Discover);
+    if args.ovseed.is_some() && args.protein_seeds {
+        bail!("--ovseed already selects the protein prescan; omit --protein-seeds");
+    }
+    let protein_seeds = args.ovseed.is_none()
+        && (args.protein_seeds
+            || (!args.no_protein_seeds
+                && args.read_type == pipeline::ReadType::Hifi
+                && args.read_set == pipeline::ReadSet::WholeGenome
+                && args.recruit != pipeline::RecruitBy::Discover));
     if args.protein_seeds
         && (args.read_type != pipeline::ReadType::Hifi
             || args.read_set != pipeline::ReadSet::WholeGenome
