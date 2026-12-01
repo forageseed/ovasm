@@ -1,6 +1,7 @@
 //! Find protein-family candidates with spaced anchors and verify family coverage.
 
 mod align;
+pub(super) mod cross_frame;
 mod translate;
 pub(crate) mod first_round;
 
