@@ -15,7 +15,7 @@ use anyhow::{ensure, Context, Result};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::panel::{genetic_code, residue_code, STOP};
+use crate::panel::{genetic_code, residue_code, LINEAGE_MAX_EVALUE, STOP};
 use crate::seeddb::Lineage;
 
 use super::{scan_with, DetectArgs};
@@ -162,6 +162,8 @@ struct Detector {
     families: Vec<(String, String)>,
     donors: Vec<Donor>,
     index: FxHashMap<u32, Vec<(usize, usize)>>,
+    indexed_residues: usize,
+    require_significance: bool,
 }
 
 fn motifs(sequence: &[u8]) -> impl Iterator<Item = (usize, u32)> + '_ {
@@ -240,7 +242,37 @@ struct CompositionControl {
     reversed_score: i32,
     reversed_paired_residues: usize,
     reversed_identical_residues: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    significance: Option<Significance>,
     rejects: bool,
+}
+
+#[derive(Serialize)]
+struct Significance {
+    orf_residues: usize,
+    indexed_residues: usize,
+    forward_bits: f64,
+    reversed_bits: f64,
+    expected_bits: f64,
+    required_bits: f64,
+    corrected_bits: f64,
+    passes: bool,
+}
+
+impl Significance {
+    fn estimate(forward: i32, reversed: i32, orf_residues: usize, indexed_residues: usize) -> Self {
+        let forward_bits = align::bit_score(forward);
+        let reversed_bits = align::bit_score(reversed);
+        // Use the entire ORF and lineage panel even though the verifier was
+        // nominated in a smaller window on one representative.
+        let expected_bits = (orf_residues as f64 * indexed_residues as f64).log2();
+        let required_bits = expected_bits - LINEAGE_MAX_EVALUE.log2();
+        let corrected_bits = forward_bits - (reversed_bits - expected_bits).max(0.0);
+        Self {
+            orf_residues, indexed_residues, forward_bits, reversed_bits, expected_bits,
+            required_bits, corrected_bits, passes: corrected_bits >= required_bits,
+        }
+    }
 }
 
 fn score_lead(score: i32) -> i32 {
@@ -270,7 +302,9 @@ impl Hit {
             let partial_source_rival = different_source && other.anchor_blocks >= 2
                 && other.paired_residues > 0
                 && 100 * other.identical_residues >= MIN_IDENTITY * other.paired_residues
-                && !other.rejected_by_composition();
+                && other.composition_control.as_ref().is_none_or(|control| {
+                    !control.rejects && control.significance.as_ref().is_none_or(|e| e.passes)
+                });
             (different_source || self.family != other.family)
                 && (other.qualifies || partial_source_rival)
                 && self.at_same_locus(other)
@@ -333,7 +367,14 @@ impl Detector {
             }
             families <= MAX_KEY_FAMILIES
         });
-        Ok(Self { codons, families, donors, index })
+        Ok(Self {
+            codons, families, donors, index, indexed_residues: residues, require_significance: false,
+        })
+    }
+
+    fn with_lineage(mut self, lineage: Option<Lineage>) -> Self {
+        self.require_significance = matches!(lineage, Some(Lineage::Metazoa | Lineage::Fungi));
+        self
     }
 
     fn detect(&self, read: &[u8], min_orf: usize) -> Detection {
@@ -452,15 +493,25 @@ impl Detector {
             let plausible = reversed.score >= MIN_SCORE
                 && reversed.paired >= required_pairs.min(alignment.paired)
                 && 100 * reversed.identical >= MIN_IDENTITY * reversed.paired;
+            let significance = self.require_significance.then(|| Significance::estimate(
+                alignment.score, reversed.score, orf.residues.len(), self.indexed_residues,
+            ));
+            let lost_to_composition = significance.as_ref().is_some_and(|estimate| {
+                estimate.forward_bits >= estimate.required_bits && !estimate.passes
+            });
             CompositionControl {
                 reversed_score: reversed.score,
                 reversed_paired_residues: reversed.paired,
                 reversed_identical_residues: reversed.identical,
-                rejects: plausible && alignment.score - reversed.score < score_lead(alignment.score),
+                significance,
+                rejects: lost_to_composition || (plausible
+                    && alignment.score - reversed.score < score_lead(alignment.score)),
             }
         });
         let qualifies = alignment.paired >= required_pairs
-            && composition_control.as_ref().is_some_and(|control| !control.rejects);
+            && composition_control.as_ref().is_some_and(|control| {
+                !control.rejects && control.significance.as_ref().is_none_or(|e| e.passes)
+            });
         let (family, target) = &self.families[donor.family];
         Some(Hit {
             family: family.clone(), target: target.clone(), representative: donor.id.clone(),
@@ -504,7 +555,7 @@ pub(super) fn run(args: DetectArgs, name: String, sha256: String, pack: Pack, st
     let min_orf = args.min_protein_orf.unwrap_or(MIN_ORF);
     ensure!(min_orf >= MIN_GAP + PATTERN_WIDTH, "--min-protein-orf must allow two separate anchors");
     let code = pack.genetic_code;
-    let detector = Detector::new(pack)?;
+    let detector = Detector::new(pack)?.with_lineage(args.lineage);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(args.threads).build()?;
     fs::create_dir(&args.out).with_context(|| format!("creating new directory {}", args.out.display()))?;
     let part = args.out.join("candidates.jsonl.part");
@@ -539,6 +590,8 @@ pub(super) fn run(args: DetectArgs, name: String, sha256: String, pack: Pack, st
         "min_orf_aa": min_orf, "min_family_coverage_percent": MIN_COVERAGE, "min_identity_percent": MIN_IDENTITY,
         "min_alignment_score": MIN_SCORE, "verified_representatives_per_family_per_orf": VERIFY_DONORS_PER_FAMILY,
         "composition_control": "local_alignment_of_reversed_residues_at_the_same_locus",
+        "composition_significance_max_evalue": detector.require_significance.then_some(LINEAGE_MAX_EVALUE),
+        "indexed_representative_residues": detector.indexed_residues,
         "counts": {"reads_scanned": reads, "candidate_reads": candidates, "assigned_reads": calls, "truncated_reads": truncated},
         "elapsed_seconds": started.elapsed().as_secs_f64(), "peak_rss_mb": crate::recruit::peak_rss_mb(),
     });
@@ -661,6 +714,17 @@ mod tests {
                 control.rejects && control.reversed_score == hit.score
             })
         }));
+    }
+
+    #[test]
+    fn full_panel_search_space_requires_significance_beyond_reverse_order() {
+        let biased = Significance::estimate(150, 145, 120, 14_400);
+        assert!(biased.forward_bits >= biased.required_bits && !biased.passes);
+        assert!(Significance::estimate(350, 75, 120, 14_400).passes);
+
+        let weak = Significance::estimate(45, 0, 120, 14_400);
+        assert_eq!(weak.forward_bits, weak.corrected_bits);
+        assert!(!weak.passes);
     }
 
     #[test]

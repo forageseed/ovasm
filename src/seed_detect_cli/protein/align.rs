@@ -8,6 +8,17 @@ const SCORE_SHIFT: u32 = 32;
 const PAIRED_SHIFT: u32 = 16;
 const COUNT_MASK: i64 = u16::MAX as i64;
 
+/// Gapped BLOSUM62 bit score using the NCBI BLAST (10, 1) parameters.
+/// The first gap residue costs 11 in both conventions.
+pub(super) fn bit_score(score: i32) -> f64 {
+    const LAMBDA: f64 = 0.243;
+    const K: f64 = 0.024;
+    if score <= 0 {
+        return 0.0;
+    }
+    (LAMBDA * f64::from(score) - K.ln()) / std::f64::consts::LN_2
+}
+
 #[derive(Clone, Copy, Default)]
 struct Score {
     // A signed score followed by two unsigned residue counts. Integer order

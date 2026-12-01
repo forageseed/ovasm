@@ -336,7 +336,7 @@ fn prepare_inputs(
     let mut indexed_targets: BTreeSet<_> = pairs.iter().map(|pair| pair.target.clone()).collect();
     let (pack, mut core_by_target) = library_contents.into_protein(lineage, options.ovseed_genetic_code)?;
     let code = pack.genetic_code;
-    let full = if short { None } else { Some(Detector::new(pack)?) };
+    let full = if short { None } else { Some(Detector::new(pack)?.with_lineage(Some(lineage))) };
     if let Some(detector) = &full {
         indexed_targets.extend(detector.families.iter().map(|(_, target)| target.clone()));
     }
@@ -344,6 +344,9 @@ fn prepare_inputs(
     let mut methods = Vec::new();
     if full.is_some() { methods.push("full_protein"); }
     if motifs.is_some() { methods.push("cross_frame"); }
+    let significance_evalue = full.as_ref()
+        .filter(|detector| detector.require_significance)
+        .map(|_| crate::panel::LINEAGE_MAX_EVALUE);
     let scanner = Scanner { full, motifs };
     let (reads, paired): (Vec<&Path>, _) = match input {
         ScanInputs::Separate(reads) => (reads.iter().map(PathBuf::as_path).collect(), false),
@@ -431,6 +434,7 @@ fn prepare_inputs(
         "library": library, "library_name": library_name, "library_sha256": library_sha,
         "inputs": reads, "profile": profile, "lineage": lineage.name(), "genetic_code": code,
         "detector": "protein", "methods": methods, "indexed_targets": indexed_targets,
+        "composition_significance_max_evalue": significance_evalue,
         "bait": if paired { "paired_fragment" } else { "whole_original_read" },
         "support_unit": if short { "fragment_name" } else { "read_id" },
         "paired": paired, "requires_corroborated_core": v4,
