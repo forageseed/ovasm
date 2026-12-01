@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::seed_detect::{is_unvetoed_seed, Detection, Detector, Hit, Marker, Method, Profile, Role};
 use crate::seeddb::Lineage;
 
+mod dual_alphabet;
 pub(crate) mod first_round;
 mod protein;
 
@@ -25,6 +26,10 @@ const BATCH_RECORDS: usize = 4096;
 enum DetectorKind {
     Dna,
     Protein,
+    /// Pair short protein motifs in DNA coordinates across translation frames.
+    CrossFrameProtein,
+    /// Scan DNA windows and cross-frame motif pairs independently in one pass.
+    Combined,
 }
 
 #[derive(Args)]
@@ -38,7 +43,7 @@ pub(crate) struct DetectArgs {
     /// Read type for this scan. Scan each input library of a hybrid independently.
     #[arg(long, value_enum)]
     profile: Profile,
-    /// Marker kind to scan. Required if the pack has both DNA and protein entries.
+    /// Marker detector. Specify explicitly for mixed packs.
     #[arg(long, value_enum)]
     detector: Option<DetectorKind>,
     /// Protein profile for a multi-lineage pack.
@@ -84,6 +89,8 @@ struct MarkerPack {
     protein: Option<protein::Pack>,
     #[serde(default)]
     protein_profiles: Option<protein::Profiles>,
+    #[serde(default)]
+    protein_motif_pairs: Vec<dual_alphabet::ProfileMotif>,
     #[serde(default)]
     recruit_support: RecruitSupport,
 }
@@ -200,6 +207,7 @@ struct LoadedLibrary {
     markers: Vec<Marker>,
     protein: Option<protein::Pack>,
     protein_profiles: Option<protein::Profiles>,
+    protein_motif_pairs: Vec<dual_alphabet::ProfileMotif>,
     gene_families: BTreeMap<String, String>,
     recruit_support: RecruitSupport,
 }
@@ -231,11 +239,16 @@ fn load_library(path: &Path) -> Result<LoadedLibrary> {
         1 => {
             pack.protein.is_none()
                 && pack.protein_profiles.is_none()
+                && pack.protein_motif_pairs.is_empty()
                 && !pack.markers.is_empty()
                 && pack.markers.iter().all(|marker| marker.gene_family.is_none())
                 && pack.recruit_support == RecruitSupport::Window
         }
-        2 => pack.protein_profiles.is_none() && (pack.protein.is_some() || !pack.markers.is_empty()),
+        2 => {
+            pack.protein_profiles.is_none()
+                && pack.protein_motif_pairs.is_empty()
+                && (pack.protein.is_some() || !pack.markers.is_empty())
+        }
         3 => pack.protein.is_none() && pack.protein_profiles.is_some(),
         _ => false,
     };
@@ -245,6 +258,7 @@ fn load_library(path: &Path) -> Result<LoadedLibrary> {
     if let Some(profiles) = &pack.protein_profiles {
         profiles.validate()?;
     }
+    dual_alphabet::validate_membership(&pack.protein_motif_pairs)?;
     let mut ids = BTreeSet::new();
     let mut markers = Vec::with_capacity(pack.markers.len());
     let mut gene_families = BTreeMap::new();
@@ -292,6 +306,7 @@ fn load_library(path: &Path) -> Result<LoadedLibrary> {
         markers,
         protein: pack.protein,
         protein_profiles: pack.protein_profiles,
+        protein_motif_pairs: pack.protein_motif_pairs,
         gene_families,
         recruit_support: pack.recruit_support,
     })
@@ -548,8 +563,11 @@ pub(crate) fn run(args: DetectArgs) -> Result<()> {
         Some(kind) => kind,
         None if library.markers.is_empty() => DetectorKind::Protein,
         None if !library.has_protein() => DetectorKind::Dna,
-        None => bail!("mixed marker packs require --detector dna or --detector protein"),
+        None => bail!("mixed marker packs require an explicit --detector"),
     };
+    if matches!(kind, DetectorKind::CrossFrameProtein | DetectorKind::Combined) {
+        return dual_alphabet::run(args, library, kind, started);
+    }
     if matches!(kind, DetectorKind::Protein) {
         if args.method != Method::Linked || args.k.is_some() || args.bait_flank != 0 || args.max_seeds != 0 {
             bail!("DNA matching and bait export options require --detector dna");

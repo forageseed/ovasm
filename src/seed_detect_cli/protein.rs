@@ -75,6 +75,14 @@ struct Profile {
 }
 
 impl Profiles {
+    pub(super) fn translation_code(&self, lineage: Lineage, requested: Option<u8>) -> Result<u8> {
+        let name = lineage.name();
+        let profile = self.0.get(name).with_context(|| format!("no protein profile for {name}"))?;
+        let code = requested.unwrap_or(profile.default_genetic_code);
+        ensure!(profile.genetic_codes.contains(&code), "{name}: genetic code {code} is not listed in the profile");
+        Ok(code)
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(!self.0.is_empty(), "format 3 requires a protein profile");
         for (name, profile) in &self.0 {
@@ -120,10 +128,9 @@ impl Profiles {
         lineage: Lineage,
         requested: Option<u8>,
     ) -> Result<(Pack, BTreeMap<String, BTreeSet<String>>)> {
+        let code = self.translation_code(lineage, requested)?;
         let name = lineage.name();
         let profile = self.0.remove(name).with_context(|| format!("no protein profile for {name}"))?;
-        let code = requested.unwrap_or(profile.default_genetic_code);
-        ensure!(profile.genetic_codes.contains(&code), "{name}: genetic code {code} is not listed in the profile");
         Ok((Pack { genetic_code: code, families: profile.families }, profile.core_families))
     }
 }
