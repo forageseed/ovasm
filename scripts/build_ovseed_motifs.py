@@ -11,6 +11,7 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 
 LINEAGES = ("landplants", "metazoa", "fungi")
 PANELS = dict(zip(LINEAGES, (
@@ -21,7 +22,7 @@ GROUPS = ("A", "C", "DENQ", "FWY", "G", "H", "ILMV", "KR", "P", "ST")
 REDUCE = str.maketrans({aa: str(i) for i, group in enumerate(GROUPS) for aa in group})
 BINOMIAL = re.compile(r"^([A-Z][a-z]+)[_ ]([a-z][a-z-]+)(?=[_ .\t]|$)")
 VALID = re.compile(r"[ACDEFGHIKLMNPQRSTVWY]{12,}\Z")
-ASSEMBLY_CLASSES = {"Chromosome"}
+ASSEMBLY_CLASSES = {"Chromosome", "Linkage Group"}
 
 
 def fasta(path):
@@ -133,7 +134,7 @@ def nuclear_proteins(directory, excluded):
         species=species, lineage=origin[0], source=origin[1], annotated_accessions=len(annotated),
         assembly_sha256=file_digest(assembly), feature_sha256=file_digest(features), fasta_sha256=file_digest(proteins),
         fasta_nuclear_records=0, unique_sequences=0, sequence_residues=0,
-        selection="CDS protein accession explicitly assigned to a nuclear chromosome in assembly and feature reports",
+        selection="CDS protein accession explicitly assigned to a nuclear chromosome or linkage group in assembly and feature reports",
     )
 
     def sequences():
@@ -276,7 +277,7 @@ def matching_positions(sequence, left, right, low, high):
         start = sequence.find(left, start + 1)
 
 
-def screen(candidates, families, backgrounds, excluded, minimum_core_species, exclude_exact):
+def screen(candidates, families, backgrounds, minimum_core_species, exclude_exact):
     lookups = defaultdict(list)
     exact = defaultdict(list)
     for pair in candidates:
@@ -320,11 +321,11 @@ def screen(candidates, families, backgrounds, excluded, minimum_core_species, ex
                     inspect(sequence, source, key)
 
     nuclear_audit = {}
-    for directory in backgrounds:
-        stats, sequences = nuclear_proteins(directory, excluded)
-        nuclear_audit[directory.name] = stats
+    for name, stats, sequences in backgrounds:
+        nuclear_audit[name] = stats
         for sequence in sequences:
-            inspect(sequence, directory.name)
+            inspect(sequence, name)
+        print(f"Screened {stats['unique_sequences']} nuclear proteins from {stats['species']}", file=sys.stderr, flush=True)
     if {stats["lineage"] for stats in nuclear_audit.values() if stats["unique_sequences"]} != set(LINEAGES):
         raise ValueError("Each lineage needs a nonempty annotated nuclear protein background")
     return dict(nuclear=nuclear_audit, non_target_organelle=organelle_sequences)
@@ -413,10 +414,14 @@ def make_pack(args):
     base_excluded = {g.casefold() for g in base.get("metadata", {}).get("excluded_genera", [])}
     if not excluded <= base_excluded:
         raise ValueError(f"Base protein pack has not excluded {sorted(excluded - base_excluded)}")
+    backgrounds_to_screen = [(path.name, *nuclear_proteins(path, excluded)) for path in args.background]
     families, survey, panel_audit = donors_from_panels(args.panel_dir, args.survey, excluded)
+    print(f"Validated {len(backgrounds_to_screen)} annotated nuclear backgrounds and {len(families)} organelle families",
+          file=sys.stderr, flush=True)
     candidates, hit_counts = nominate(families, survey, args.motif_length, args.shortlist, args.min_core_species)
+    print(f"Shortlisted {len(candidates)} positive motif pairs", file=sys.stderr, flush=True)
     exclude_exact = args.background_policy == "paired-and-exact"
-    backgrounds = screen(candidates, families, args.background, excluded, args.min_core_species, exclude_exact)
+    backgrounds = screen(candidates, families, backgrounds_to_screen, args.min_core_species, exclude_exact)
     selected, provenance = select_pairs(candidates, families, args.pairs_per_family, args.min_core_species)
     if not selected:
         raise ValueError("No discriminative motif pairs passed the selection criteria")
