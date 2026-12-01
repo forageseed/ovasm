@@ -1583,14 +1583,17 @@ fn recruit_all(
                 .copied()
                 .filter(|target| cfg.seeds.contains_key(*target))
                 .collect();
-            log("preparing .ovseed whole-read protein bait for the first HiFi recruitment pass");
-            let baits = crate::seed_detect_cli::first_round::prepare_protein(
+            let preset = match cfg.read_type {
+                ReadType::Hifi => crate::Preset::Hifi,
+                ReadType::Sr => crate::Preset::Sr,
+            };
+            log("preparing .ovseed whole-read bait for the first recruitment pass");
+            let baits = crate::ovseed_recruit::prepare(
                 pack,
                 &cfg.reads,
                 &targets,
                 &directory,
-                crate::Preset::Hifi.defaults().0,
-                crate::seed_detect::Profile::Hifi,
+                preset,
                 cfg.seed_lineage,
                 cfg.ovseed_protein,
             )?;

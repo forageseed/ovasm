@@ -35,6 +35,7 @@ mod longread;
 mod master;
 mod metrics;
 mod methylation;
+mod ovseed_recruit;
 mod minimizer_index;
 mod pan;
 mod pan_external;
@@ -1154,8 +1155,10 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
         bail!("--recruit-iterations must be at least 1");
     }
     if args.ovseed.is_some() {
-        if args.read_type != pipeline::ReadType::Hifi {
-            bail!("--ovseed in this entry is for HiFi reads; use the existing two-round short-read recruitment");
+        if args.ovseed_protein.ovseed_paired
+            && (args.read_type != pipeline::ReadType::Sr || args.reads.len() != 2)
+        {
+            bail!("--ovseed-paired needs run short with exactly two mate files");
         }
         if args.read_set != pipeline::ReadSet::WholeGenome
             || args.recruit != pipeline::RecruitBy::Seeds
@@ -3080,7 +3083,7 @@ pub(crate) fn run_recruit_with_gate(
     precomputed_gate: Option<crate::seedfree::DepthGate>,
     retain_assembly_pools: bool,
     prebuilt_replay: Option<crate::replay::Replay>,
-    initial_baits: &[(String, PathBuf)],
+    initial_baits: &[ovseed_recruit::InitialBait],
 ) -> Result<recruit::RecruitmentEvidence> {
     let name = argv[1..3]
         .iter()
@@ -3109,7 +3112,7 @@ fn recruit_with_gate(
     precomputed_gate: Option<crate::seedfree::DepthGate>,
     retain_assembly_pools: bool,
     prebuilt_replay: Option<crate::replay::Replay>,
-    initial_baits: &[(String, PathBuf)],
+    initial_baits: &[ovseed_recruit::InitialBait],
 ) -> Result<recruit::RecruitmentEvidence> {
     if let Some(m) = args.max_read_methylation {
         anyhow::ensure!((0.0..=1.0).contains(&m), "--max-read-methylation must be in [0, 1]");
@@ -3190,7 +3193,9 @@ fn recruit_with_gate(
         eprintln!("[ovasm] seed {name}: {n} solid k-mers from reads {path}");
     }
     let mut initial_seed_reads = Vec::new();
-    for (name, path) in initial_baits {
+    for initial in initial_baits {
+        let name = &initial.target;
+        let path = &initial.path;
         let target = bait
             .targets
             .iter()
@@ -3200,13 +3205,19 @@ fn recruit_with_gate(
         let from_reads = bait.targets[target].from_reads;
         let target_words = bait.target_kmers(target).len();
         let union_words = bait.len();
-        let solid_kmers = bait.add_seed_reads(target, path, args.extend_min_count)?;
+        let min_record_support = if initial.sparse_minimum && args.extend_min_count == 3 {
+            2
+        } else {
+            args.extend_min_count
+        };
+        let solid_kmers = bait.add_seed_reads(target, path, min_record_support)?;
         // These windows augment an existing bait. Keep its normal extension and depth policy.
         bait.targets[target].seed_length = seed_length;
         bait.targets[target].from_reads = from_reads;
         initial_seed_reads.push(recruit::InitialSeedReads {
             target: name.clone(),
             path: path.display().to_string(),
+            min_record_support,
             solid_kmers,
             added_target_kmers: bait.target_kmers(target).len() - target_words,
             added_union_kmers: bait.len() - union_words,

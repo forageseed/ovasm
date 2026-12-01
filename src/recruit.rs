@@ -2070,6 +2070,7 @@ pub struct TargetOutput {
 pub(crate) struct InitialSeedReads {
     pub target: String,
     pub path: String,
+    pub min_record_support: u32,
     pub solid_kmers: usize,
     pub added_target_kmers: usize,
     pub added_union_kmers: usize,
