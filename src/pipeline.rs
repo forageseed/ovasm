@@ -6057,17 +6057,22 @@ mod tests {
     }
 
     fn write_attempt(dir: &std::path::Path, fasta: &str, circular: bool) -> serde_json::Value {
+        use super::write_json;
+        use serde_json::json;
         use std::fs;
         fs::create_dir_all(dir.join("recruit")).unwrap();
         fs::write(dir.join("recruit/reads.fastq"), fasta).unwrap();
-        fs::write(dir.join("molecules.fasta"), fasta).unwrap();
-        fs::write(dir.join("assembly.gfa"), fasta).unwrap();
-        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
-        fs::write(dir.join("linearization.json"), format!("{{\"fasta\": \"{}\", \"of\": \"{fasta}\"}}", p("molecules.fasta"))).unwrap();
-        fs::write(dir.join("evidence.json"), format!("{{\"gfa\": \"{}\", \"of\": \"{fasta}\"}}", p("assembly.gfa"))).unwrap();
-        let s = serde_json::json!({"status": "complete", "lengths": [fasta.len()], "circular": [circular],
-                                   "molecules": 1, "fasta": p("molecules.fasta"), "of": fasta});
-        fs::write(dir.join("summary.json"), serde_json::to_string(&s).unwrap()).unwrap();
+        let fasta_path = dir.join("molecules.fasta");
+        let graph_path = dir.join("assembly.gfa");
+        fs::write(&fasta_path, fasta).unwrap();
+        fs::write(&graph_path, fasta).unwrap();
+        write_json(&dir.join("linearization.json"), &json!({ "fasta": &fasta_path, "of": fasta })).unwrap();
+        write_json(&dir.join("evidence.json"), &json!({ "gfa": graph_path, "of": fasta })).unwrap();
+        let s = json!({
+            "status": "complete", "lengths": [fasta.len()], "circular": [circular],
+            "molecules": 1, "fasta": fasta_path, "of": fasta,
+        });
+        write_json(&dir.join("summary.json"), &s).unwrap();
         s
     }
 

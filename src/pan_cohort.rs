@@ -1197,12 +1197,17 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let panel = "H\tVN:Z:1.0\nS\t1\tAAAAC\nS\t2\tCCCCG\nS\t3\tGGGGT\nS\t4\tTTTTA\nL\t1\t+\t2\t+\t0M\nL\t2\t+\t4\t+\t0M\nL\t1\t+\t3\t+\t0M\nL\t3\t+\t4\t+\t0M\nP\tR1#1#mt\t1+,2+,4+\t0M,0M\nP\tR2#1#mt\t1+,3+,4+\t0M,0M\n";
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("panel.gfa"), panel).unwrap();
+        let panel_path = dir.join("panel.gfa");
+        fs::write(&panel_path, panel).unwrap();
+        let reference = serde_json::to_vec(&serde_json::json!({
+            "mitochondrion": { "gfa": panel_path },
+        }))
+        .unwrap();
         for (s, allele, novel) in [("s1", "2+", "ACGTACGTTT"), ("s2", "3+", "AAACGTACGT")] {
             let d = dir.join(s);
             let o = d.join("mitochondrion");
             fs::create_dir_all(&o).unwrap();
-            fs::write(d.join("reference.json"), format!("{{\"mitochondrion\":{{\"gfa\":\"{}\"}}}}", dir.join("panel.gfa").display())).unwrap();
+            fs::write(d.join("reference.json"), &reference).unwrap();
             fs::write(o.join("individual.gfa"), format!("H\tVN:Z:1.0\nS\t1\tAAAAC\nS\t2\t{}\nS\t3\tTTTTA\nS\t4\t{novel}\n", if allele == "2+" { "CCCCG" } else { "GGGGT" })).unwrap();
             let refn = if allele == "2+" { 1 } else { 2 };
             fs::write(o.join("individual.segments.tsv"), format!("sample\tsegment\tlength\tpieces\n{s}_reference_supported\tref.0.0.5\t5\t1+\n{s}_reference_supported\tref.{refn}.0.5\t5\t2+\n{s}_reference_supported\tref.3.0.5\t5\t3+\n{s}_denovo\t{s}_denovo.u1\t15\t1+,2+,3+\n{s}_denovo\t{s}_denovo.u2\t10\t4+\n")).unwrap();
