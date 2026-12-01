@@ -2010,15 +2010,13 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                 let targets: Vec<_> = organelles.iter().copied()
                     .filter(|target| seeds.contains_key(*target))
                     .collect();
-                let profile = match o.ovseed_profile {
-                    Some(OvseedProfile::Ont) => Profile::Ont,
-                    Some(OvseedProfile::Clr) => Profile::Clr,
-                    None if short.is_some() => Profile::Clr,
-                    None if high_error.as_deref().is_some_and(|reason| {
-                        reason.contains("named as PacBio subreads") || reason.contains("Phred 0")
-                    }) => Profile::Clr,
-                    None => Profile::Ont,
-                };
+                let explicit = o.ovseed_profile.map(|profile| match profile {
+                    OvseedProfile::Ont => Profile::Ont,
+                    OvseedProfile::Clr => Profile::Clr,
+                });
+                let profile = crate::seed_detect_cli::first_round::long_profile(
+                    long, short.is_some(), explicit,
+                )?;
                 let baits = if matches!(profile, Profile::Ont) && short.is_none() {
                     log("preparing .ovseed whole-read protein bait for the first ONT round");
                     crate::seed_detect_cli::first_round::prepare_protein(

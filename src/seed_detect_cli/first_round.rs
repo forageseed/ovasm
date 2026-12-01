@@ -25,6 +25,43 @@ const MAX_FAMILY_RECORDS: usize = 96;
 // Keep this in step with find recruit and longread's split_partial.
 const MIN_SUPPORT: u32 = 3;
 
+pub(crate) fn long_profile(reads: &[PathBuf], hybrid: bool, explicit: Option<Profile>) -> Result<Profile> {
+    if let Some(profile) = explicit {
+        return Ok(profile);
+    }
+    if hybrid {
+        return Ok(Profile::Clr);
+    }
+    let Some(path) = reads.first() else {
+        return Ok(Profile::Ont);
+    };
+    let mut reader = needletail::parse_fastx_file(path)
+        .with_context(|| format!("reading {} for .ovseed chemistry", path.display()))?;
+    let (mut sampled, mut clr) = (0, 0);
+    while sampled < 32 {
+        let Some(record) = reader.next() else { break; };
+        let record = record?;
+        let id = record.id().split(|byte| byte.is_ascii_whitespace()).next().unwrap_or_default();
+        let pacbio_subread = || {
+            let mut fields = id.split(|&byte| byte == b'/');
+            let movie = fields.next().unwrap_or_default();
+            let zmw = fields.next().unwrap_or_default();
+            let span = fields.next().unwrap_or_default();
+            let mut ends = span.split(|&byte| byte == b'_');
+            let is_decimal = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+            movie.starts_with(b"m") && is_decimal(zmw) && fields.next().is_none()
+                && ends.next().is_some_and(is_decimal) && ends.next().is_some_and(is_decimal)
+                && ends.next().is_none()
+        };
+        let missing_qualities = record.qual().is_some_and(|q| {
+            !q.is_empty() && q.iter().all(|&value| value == b'!')
+        });
+        sampled += 1;
+        clr += usize::from(pacbio_subread() || missing_qualities);
+    }
+    Ok(if sampled > 0 && 2 * clr >= sampled { Profile::Clr } else { Profile::Ont })
+}
+
 type WindowRank = (usize, Reverse<usize>, usize, usize, usize);
 
 struct Window {

@@ -314,3 +314,60 @@ pub(crate) fn prepare(
     report.flush()?;
     Ok(baits)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn anchor(target: &str, score: i32, interval: [usize; 2]) -> Hit {
+        Hit {
+            family: "test".into(),
+            target: target.into(),
+            representative: "donor".into(),
+            strand: '+',
+            frame: 0,
+            read_interval: interval,
+            family_interval_aa: [0, 100],
+            family_length: 100,
+            paired_residues: 100,
+            identical_residues: 92,
+            family_coverage: 1.,
+            anchor_span_aa: 85,
+            anchor_blocks: 4,
+            score,
+            qualifies: true,
+        }
+    }
+
+    #[test]
+    fn protein_bait_competes_against_each_source_at_the_same_locus() {
+        let mt = anchor("mitochondrion", 300, [300, 600]);
+        for source in ["nucleus", "plastid"] {
+            let stronger_away = anchor(source, 350, [800, 1100]);
+            let near_tie = anchor(source, 290, [330, 630]);
+            let weaker = anchor(source, 250, [330, 630]);
+            assert!(wins_locally(&mt, &[stronger_away]));
+            assert!(!wins_locally(&mt, &[near_tie]));
+            assert!(wins_locally(&mt, &[weaker]));
+        }
+    }
+
+    #[test]
+    fn whole_read_bait_needs_distinct_core_families_and_retains_complete_sequence() {
+        let mut selected = Target {
+            core: ["a".into(), "b".into()].into_iter().collect(),
+            ..Target::default()
+        };
+        for (index, family) in ["a", "a", "a", "b", "b", "b"].into_iter().enumerate() {
+            let mut hit = anchor("mitochondrion", 300, [10, 60]);
+            hit.family = family.into();
+            let sequence = vec![b'A'; 120];
+            selected.retain(Record {
+                file_index: 0, ordinal: index, id: format!("read{index}"), bases: sequence,
+            }, vec![hit]);
+            assert_eq!(selected.core_supported(), index == 5);
+        }
+        assert_eq!(selected.exportable().count(), 6);
+        assert!(selected.exportable().all(|seed| seed.source.bases.len() == 120));
+    }
+}
