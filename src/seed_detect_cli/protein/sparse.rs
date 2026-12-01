@@ -10,7 +10,7 @@ use crate::panel::BLOSUM62;
 
 use super::{
     cross_frame, nomination_window, required_pairs, score_lead, Anchor, Budget, Detector, Hit,
-    Hits, Nomination, Nominations, Orf, MAX_ALIGNMENT_CELLS, MIN_SCORE, REDUCED,
+    Hits, Nomination, Nominations, Orf, RankCutoff, Verification, MAX_ALIGNMENT_CELLS, MIN_SCORE, REDUCED,
 };
 
 const SHORT_WORD: usize = 4;
@@ -346,10 +346,16 @@ impl Planner {
                         } else {
                             0
                         };
-                        let hit = full.verify(
+                        let cutoff = best.as_ref().map(|(hit, earlier)| RankCutoff {
+                            incumbent: hit.rank(),
+                            candidate_wins_tie: donor.order < earlier.order,
+                        });
+                        let Verification::Scored(hit) = full.verify(
                             &orf, &full.donors[donor.nomination.donor], &donor.nomination.pairs,
-                            donor.window, lower_bound, budget,
-                        )?;
+                            donor.window, lower_bound, cutoff, budget,
+                        )? else {
+                            continue;
+                        };
                         if best.as_ref().is_none_or(|(old, old_donor)| {
                             hit.rank() > old.rank() || (hit.rank() == old.rank() && donor.order < old_donor.order)
                         }) {

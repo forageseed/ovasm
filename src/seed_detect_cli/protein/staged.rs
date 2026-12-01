@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use super::translate::Frames;
-use super::{cross_frame, sparse, Budget, Detection, Detector, Hits, Orf, MIN_ORF, PATTERN_WIDTH, REDUCED};
+use super::{cross_frame, sparse, Budget, Detection, Detector, Hits, Orf, ReverseDedupWork, MIN_ORF, PATTERN_WIDTH, REDUCED};
 
 pub(super) struct Index {
     full: FullKeyFilter,
@@ -40,7 +40,11 @@ impl Index {
         };
 
         let full = (read.len() >= 3 * MIN_ORF).then(|| {
-            let mut budget = Budget { rank_only_reverse: true, ..Budget::default() };
+            let mut budget = Budget {
+                rank_only_reverse: true,
+                reverse_dedup: self.sparse.as_ref().map(|_| ReverseDedupWork::default()),
+                ..Budget::default()
+            };
             let mut nominated = Vec::new();
             let mut truncated = false;
             'strands: for reverse in [false, true] {
@@ -78,6 +82,15 @@ impl Index {
             work.forward_cells = budget.cells - budget.bounded_cells_saved;
             work.bounded_cells_saved = budget.bounded_cells_saved;
             work.reverse_cells = budget.reversed_cells;
+            work.reverse_dedup = budget.reverse_dedup.map(|mut dedup| {
+                // Exact control output for each retained family/ORF hit costs
+                // this many cells with one full call per hit and no memoization.
+                dedup.retained_hit_reverse_cells = hits.values()
+                    .filter(|hit| hit.composition_control.is_some())
+                    .map(|hit| (hit.family_length * (hit.read_interval[1] - hit.read_interval[0]) / 3) as u64)
+                    .sum();
+                dedup
+            });
             Detector::summarize_hits(hits, truncated)
         });
 
@@ -141,6 +154,7 @@ pub(super) struct Work {
     forward_cells: usize,
     bounded_cells_saved: usize,
     reverse_cells: usize,
+    reverse_dedup: Option<ReverseDedupWork>,
     family_refinement: Option<sparse::Counts>,
 }
 
@@ -158,6 +172,8 @@ pub(super) struct Counts {
     forward_alignment_cells: u64,
     certified_forward_cells_avoided: u64,
     reverse_control_alignment_cells: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reverse_dedup: Option<ReverseDedupWork>,
     #[serde(skip_serializing_if = "Option::is_none")]
     family_refinement: Option<sparse::Counts>,
 }
@@ -178,6 +194,9 @@ impl Counts {
         self.forward_alignment_cells += work.forward_cells as u64;
         self.certified_forward_cells_avoided += work.bounded_cells_saved as u64;
         self.reverse_control_alignment_cells += work.reverse_cells as u64;
+        if let Some(dedup) = work.reverse_dedup {
+            self.reverse_dedup.get_or_insert_with(ReverseDedupWork::default).add(dedup);
+        }
         if let Some(counts) = work.family_refinement {
             self.family_refinement.get_or_insert_with(sparse::Counts::default).add(counts);
         }

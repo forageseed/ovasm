@@ -206,7 +206,29 @@ struct Budget {
     verified_donors: usize,
     reversed_cells: usize,
     rank_only_reverse: bool,
+    reverse_dedup: Option<ReverseDedupWork>,
     alignment: align::Workspace,
+}
+
+#[derive(Default, Serialize)]
+struct ReverseDedupWork {
+    forward_dp_ns: u64,
+    reverse_dp_ns: u64,
+    reverse_controls_run: u64,
+    reverse_controls_skipped: u64,
+    reverse_cells_avoided: u64,
+    retained_hit_reverse_cells: u64,
+}
+
+impl ReverseDedupWork {
+    fn add(&mut self, other: Self) {
+        self.forward_dp_ns += other.forward_dp_ns;
+        self.reverse_dp_ns += other.reverse_dp_ns;
+        self.reverse_controls_run += other.reverse_controls_run;
+        self.reverse_controls_skipped += other.reverse_controls_skipped;
+        self.reverse_cells_avoided += other.reverse_cells_avoided;
+        self.retained_hit_reverse_cells += other.retained_hit_reverse_cells;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -300,10 +322,18 @@ fn score_lead(score: i32) -> i32 {
     (score / 10).max(12)
 }
 
+type HitRank = (bool, i32, usize, usize, usize);
+
+fn hit_rank(
+    qualifies: bool, score: i32, paired: usize, family_len: usize, blocks: usize, span: usize,
+) -> HitRank {
+    (qualifies, score, 10_000 * paired / family_len, blocks, span)
+}
+
 impl Hit {
-    fn rank(&self) -> (bool, i32, usize, usize, usize) {
-        (self.qualifies, self.score, 10_000 * self.paired_residues / self.family_length,
-         self.anchor_blocks, self.anchor_span_aa)
+    fn rank(&self) -> HitRank {
+        hit_rank(self.qualifies, self.score, self.paired_residues, self.family_length,
+                 self.anchor_blocks, self.anchor_span_aa)
     }
 
     fn at_same_locus(&self, other: &Hit) -> bool {
@@ -332,6 +362,23 @@ impl Hit {
                 && self.score - other.score < score_lead(self.score)
         })
     }
+}
+
+#[derive(Clone, Copy)]
+struct RankCutoff {
+    incumbent: HitRank,
+    candidate_wins_tie: bool,
+}
+
+impl RankCutoff {
+    fn excludes(self, upper: HitRank) -> bool {
+        upper < self.incumbent || (upper == self.incumbent && !self.candidate_wins_tie)
+    }
+}
+
+enum Verification {
+    Scored(Hit),
+    Dominated,
 }
 
 #[derive(Serialize)]
@@ -490,8 +537,14 @@ impl Detector {
             for item in nominations {
                 let donor = &self.donors[item.donor];
                 let window = nomination_window(orf.residues.len(), donor.sequence.len(), &item.pairs);
-                let hit = self.verify(&orf, donor, &item.pairs, window, 0, budget)?;
                 let key = (family, orf.reverse, orf.start);
+                let cutoff = budget.reverse_dedup.as_ref().and_then(|_| hits.get(&key)).map(|hit| RankCutoff {
+                    incumbent: hit.rank(),
+                    candidate_wins_tie: false,
+                });
+                let Verification::Scored(hit) = self.verify(&orf, donor, &item.pairs, window, 0, cutoff, budget)? else {
+                    continue;
+                };
                 if hits.get(&key).map_or(true, |old| hit.rank() > old.rank()) {
                     hits.insert(key, hit);
                 }
@@ -507,14 +560,16 @@ impl Detector {
         pairs: &[(Anchor, Anchor)],
         [lo, hi]: [usize; 2],
         lower_bound: i32,
+        cutoff: Option<RankCutoff>,
         budget: &mut Budget,
-    ) -> Option<Hit> {
+    ) -> Option<Verification> {
         let family_length = donor.sequence.len();
         let cells = budget.cells.saturating_add((hi - lo).saturating_mul(family_length));
         if cells > MAX_ALIGNMENT_CELLS { return None; }
         budget.cells = cells;
         budget.verified_donors += 1;
         let interval = &orf.residues[lo..hi];
+        let forward_started = budget.reverse_dedup.is_some().then(Instant::now);
         let alignment = if lower_bound > 0 {
             let (alignment, actual) = budget.alignment.local_bounded(interval, &donor.sequence, lower_bound);
             budget.bounded_cells_saved += interval.len() * family_length - actual;
@@ -522,6 +577,9 @@ impl Detector {
         } else {
             budget.alignment.local(interval, &donor.sequence)
         };
+        if let Some((work, start)) = budget.reverse_dedup.as_mut().zip(forward_started) {
+            work.forward_dp_ns += start.elapsed().as_nanos() as u64;
+        }
         let query_start = lo + alignment.query_start;
         let query_end = lo + alignment.query_end;
         let supported = |a: Anchor| {
@@ -545,17 +603,36 @@ impl Detector {
         let credible = anchor_blocks >= 2 && alignment.score >= MIN_SCORE
             && 100 * alignment.identical >= MIN_IDENTITY * alignment.paired;
         let required_pairs = required_pairs(family_length);
+        if let Some((work, cutoff)) = budget.reverse_dedup.as_mut().zip(cutoff.filter(|_| credible)) {
+            // The reverse control can only remove qualification. It cannot
+            // raise the forward score, coverage or anchor counts. Only the
+            // winning representative in this family and ORF reaches competition.
+            let can_qualify = alignment.paired >= required_pairs && (!self.require_significance
+                || Significance::estimate(alignment.score, 0, orf.residues.len(), self.indexed_residues).passes);
+            let upper = hit_rank(can_qualify, alignment.score, alignment.paired, family_length,
+                                 anchor_blocks, anchor_span_aa);
+            if cutoff.excludes(upper) {
+                work.reverse_controls_skipped += 1;
+                work.reverse_cells_avoided += ((query_end - query_start) * family_length) as u64;
+                return Some(Verification::Dominated);
+            }
+        }
         // Reverse only the translated interval that supplied the forward score.
         // Its residue composition remains intact, including low-complexity runs,
         // and the control cannot borrow a different gene elsewhere on the read.
         let composition_control = credible.then(|| {
             let interval = &orf.residues[query_start..query_end];
             budget.reversed_cells += interval.len() * family_length;
+            let reverse_started = budget.reverse_dedup.is_some().then(Instant::now);
             let reversed = if budget.rank_only_reverse {
                 budget.alignment.reversed_counts(interval, &donor.sequence)
             } else {
                 budget.alignment.reversed_local(interval, &donor.sequence).into()
             };
+            if let Some((work, start)) = budget.reverse_dedup.as_mut().zip(reverse_started) {
+                work.reverse_dp_ns += start.elapsed().as_nanos() as u64;
+                work.reverse_controls_run += 1;
+            }
             let plausible = reversed.score >= MIN_SCORE
                 && reversed.paired >= required_pairs.min(alignment.paired)
                 && 100 * reversed.identical >= MIN_IDENTITY * reversed.paired;
@@ -579,7 +656,7 @@ impl Detector {
                 !control.rejects && control.significance.as_ref().is_none_or(|e| e.passes)
             });
         let (family, target) = &self.families[donor.family];
-        Some(Hit {
+        Some(Verification::Scored(Hit {
             family: family.clone(), target: target.clone(), representative: donor.id.clone(),
             strand: if orf.reverse { '-' } else { '+' }, frame: orf.frame,
             read_interval: orf.interval(query_start, query_end),
@@ -587,7 +664,7 @@ impl Detector {
             paired_residues: alignment.paired, identical_residues: alignment.identical,
             family_coverage: alignment.paired as f64 / family_length as f64,
             anchor_blocks, anchor_span_aa, score: alignment.score, composition_control, qualifies,
-        })
+        }))
     }
 }
 
@@ -762,6 +839,56 @@ mod tests {
         assert!(detection.best_family.is_none());
         assert_eq!(detection.hits.len(), 2);
         assert!(detection.hits.iter().all(|hit| hit.qualifies));
+    }
+
+    #[test]
+    fn reverse_dedup_preserves_winner_and_cross_source_competition() {
+        let mut mitochondrial = family("mitochondrial");
+        mitochondrial.representatives.extend([
+            Representative { id: "weaker".into(), sequence: format!("{}CWWWC", &DONOR[..DONOR.len() - 5]) },
+            Representative { id: "equal".into(), sequence: DONOR.into() },
+        ]);
+        let mut plastid = family("plastid");
+        plastid.target = "plastid".into();
+        let detector = Detector::new(Pack {
+            genetic_code: 1,
+            families: vec![mitochondrial, plastid],
+        }).unwrap();
+        let residues: Vec<_> = DONOR.bytes().map(|aa| residue_code(aa).unwrap()).collect();
+        let orf = Orf { residues: &residues, start: 0, frame: 0, reverse: false, read_len: 3 * residues.len() };
+        let nominate = |donor| Nomination {
+            donor,
+            pairs: vec![(Anchor { query: 0, donor: 0, key: 1 },
+                         Anchor { query: 20, donor: 20, key: 2 })],
+            anchor_span_permyriad: 0,
+        };
+        let scan = |dedup: bool| {
+            let nominations = Nominations::from([
+                (0, (0..3).map(nominate).collect()),
+                (1, vec![nominate(3)]),
+            ]);
+            let mut budget = Budget {
+                rank_only_reverse: true,
+                reverse_dedup: dedup.then(ReverseDedupWork::default),
+                ..Budget::default()
+            };
+            let mut hits = Hits::new();
+            detector.verify_nominations(orf, nominations, &mut hits, &mut budget).unwrap();
+            (Detector::summarize_hits(hits, false), budget)
+        };
+        let (baseline, full) = scan(false);
+        let (deduped, work) = scan(true);
+        assert_eq!(serde_json::to_value(&deduped).unwrap(), serde_json::to_value(&baseline).unwrap());
+        assert_eq!(deduped.hits.len(), 2);
+        assert!(deduped.hits.iter().all(|hit| hit.qualifies));
+        assert!(deduped.best_target.is_none());
+        let counts = work.reverse_dedup.unwrap();
+        assert_eq!((counts.reverse_controls_run, counts.reverse_controls_skipped), (2, 2));
+        assert_eq!(work.cells, full.cells);
+        assert_eq!(work.reversed_cells as u64 + counts.reverse_cells_avoided, full.reversed_cells as u64);
+
+        let same = deduped.hits[0].rank();
+        assert!(!RankCutoff { incumbent: same, candidate_wins_tie: true }.excludes(same));
     }
 
     #[test]
