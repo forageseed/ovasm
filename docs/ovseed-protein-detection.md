@@ -7,7 +7,7 @@ ovasm seedlib detect --library families.ovseed.json --reads candidates.fasta \
   --profile hifi --detector protein --threads 4 --out family-detection
 ```
 
-The `protein` section contains an NCBI `genetic_code` (1, 2, 3, 4 or 5) and `families`. Each family has an `id`, a `target` (`mitochondrion`, `plastid`, or `nucleus`), and `representatives`. A representative has a donor `id` and an amino-acid `sequence` using the 20 standard residues. Family IDs are unique per target and donor IDs are unique per family. The input to detection is DNA FASTA or FASTQ, including gzip. Protein detection is an explicit diagnostic command.
+The `protein` section contains an NCBI `genetic_code` (1, 2, 3, 4, 5 or 9) and `families`. Each family has an `id`, a `target` (`mitochondrion`, `plastid`, or `nucleus`), and `representatives`. A representative has a donor `id` and an amino-acid `sequence` using the 20 standard residues. Family IDs are unique per target and donor IDs are unique per family. The input to detection is DNA FASTA or FASTQ, including gzip. Protein detection is an explicit diagnostic command.
 
 The detector translates both strands and searches each stop-free translation. Its spaced anchors use positions 0, 1, 3, 4, 6, 7, and 9 in a ten-residue window. These positions match within the groups A, C, DENQ, FWY, G, H, ILMV, KR, P, and ST. Pairs link two distinct anchors in one frame and on one representative, with query gaps of 12–80 residues and donor gaps within three residues or ten percent of the query gap. Anchors shared across too many families are omitted from the index.
 
@@ -20,14 +20,14 @@ The default minimum translation is 80 amino acids. Use `--min-protein-orf` to in
 Format 3 replaces `protein` with `protein_profiles`. A profile is keyed by `landplants`, `metazoa` or `fungi` and holds its `families`, a `default_genetic_code`, the allowed `genetic_codes`, and optionally a set of `core_families` per organelle. A profile stores one set of peptide representatives. All allowed tables can use that set. Pick the organism's profile explicitly, and override the table when the mitochondrial annotation calls for it.
 
 ```shell
-ovasm seedlib detect --library seeddb/cross-kingdom.v3.ovseed.json \
+ovasm seedlib detect --library seeddb/cross-kingdom-motifs.v4.ovseed.json \
   --reads vertebrate.fastq.gz --profile hifi --detector protein \
   --lineage metazoa --genetic-code 2 --out family-detection
 ```
 
-The shipped small pack lists table 1 for land plants, 2 and 5 for animals, and 3 and 4 for fungi. The caller supplies the lineage. The pack's default table covers a common case within that lineage, and a specimen may require an explicit table. The masks apply to internal codons during six-frame scanning. See [NCBI's translation tables](https://www.ncbi.nlm.nih.gov/Taxonomy/Utils/wprintgc.cgi#SG3).
+The shipped packs list table 1 for land plants, 2, 4, 5 and 9 for animals, and 3 and 4 for fungi. Select the lineage and use the specimen's annotated translation table when it differs from the profile default. The six-frame scanner uses the internal-codon translations. [NCBI translation tables](https://www.ncbi.nlm.nih.gov/Taxonomy/Utils/wprintgc.cgi)
 
-The shipped pack also carries an existing set of Poaceae DNA windows used in the Nipponbare CLR experiment. Plants have mitochondrial and plastid protein families. The animal and fungal profiles have mitochondrial families. DNA-marker validation applies to the marker panel's own taxonomic and chemistry scope.
+The v4 pack includes audited Poaceae and Fabids DNA windows. Plants have mitochondrial and plastid protein families. The animal and fungal profiles have mitochondrial families. DNA-window evidence applies to the training scope recorded in the pack.
 
 `scripts/build_cross_kingdom_ovseed.py` builds the small pack from the repository protein panels, with three representatives per family by default. Representatives cover spaced anchor keys weighted by how many training genera support them. For held-out testing, pass all held-out genera with repeated `--exclude-genus` arguments before representation selection. The output records its training panel hashes and exclusion list. The optional `--dna-library` argument incorporates a compatible existing marker array. Use the DNA detector with a validated platform marker array for CLR and mixed-technology experiments.
 
@@ -41,14 +41,14 @@ The CLR matcher translates both strands. A pair requires two non-overlapping mot
 
 Three detectors can be compared on one CLR input. `dna` with `--method gapped` uses the DNA windows. `cross-frame-protein` uses the motif pairs. `combined` scans both on the same input pass and gives extra weight when both support the same organelle on one read. Competing protein targets at overlapping loci do not vote independently. Across distinct loci, a tied top score or a search limit leaves the read unassigned.
 
-The experimental `seeddb/cross-kingdom-motifs.v4.ovseed.json` pack includes the three protein lineages, short motif pairs, and the Poaceae DNA windows. The DNA windows in this file have the same taxonomic sampling as the format 3 pack.
+Use `seeddb/cross-kingdom-motifs.v4.ovseed.json` for short motif and combined detection, or for v4 first-round bait. Both pack builders read `data/lineage_panels.excluded_genera.txt` and combine it with explicit `--exclude-genus` options. Repeated `--dna-library` options add audited DNA panels. The build records excluded genera, source fingerprints, and the retained DNA donor genera. Shared-core motifs are screened against nuclear proteins and the other organelle so overlapping annotations of the same mitochondrial locus can support source identification.
 
 ```shell
 ovasm seedlib detect --library seeddb/cross-kingdom-motifs.v4.ovseed.json --reads clr.fastq.gz \
   --profile clr --detector combined --lineage landplants --out clr-detection
 ```
 
-These detectors write read-level candidate evidence. The CLR and hybrid recruitment commands continue to use their DNA window route.
+These detectors write read-level candidate evidence. Short reads can use the strict motif and combined detectors via `--profile short`. In combined detection, independently supported windows and gene families increase the score and close conflicts remain unassigned. `--clr-indel` enables the bounded indel check for explicit plant mitochondrial CLR detection.
 
 ## DNA windows grouped by gene family
 
@@ -58,14 +58,14 @@ The CLR and hybrid `--ovseed` paths use DNA windows with support per window fami
 
 ## Whole-read bait for HiFi and ONT
 
-On `run hifi`, `--ovseed` with whole-genome reads and seed-based recruitment selects the package's protein prescan. It bypasses the normally selected built-in protein prescan. Pure ONT uses the same protein path. Use `--ovseed-profile clr` when a CLR archive lacks its original subread names and qualities. The hybrid and CLR commands keep the DNA window path. The ordinary short-read command uses its existing recruitment.
+On `run hifi` and pure ONT, a v4 `--ovseed` pack combines strict motif evidence with composition-checked full-family protein evidence. The prescan searches the two sources independently and sends eligible whole reads to the ordinary bait recruitment. CLR and hybrid recruitment use their DNA-window route. On `run short`, v4 `--ovseed` uses short motifs for the first scan. Supply `--ovseed-paired` for two synchronized mate files and `--paired` with `seedlib prepare --profile short`. Paired observations count once; recruitment receives the original files. Runs without `--ovseed` use their usual entry points.
 
 An anchor needs a clear score lead over any overlapping hit from a competing source in the same strand and frame. Available competing sources are listed in the report. If two source targets have independent winning loci on a read, it is not assigned as a whole-read bait. An accepted record contributes its entire original sequence to the initial bait. The usual solid k-mer rule still applies. Recruitment beyond the first round uses the ordinary pipeline.
 
-A profile with a declared core can stop the prescan at a batch boundary after every requested target has three distinct records per core family and usable solid k-mers. A scan continues to end of input while a core family lacks support. Add `--ovseed-no-early-stop` for a full-scan comparison, or `--ovseed-genetic-code` to choose another permitted table.
+A profile with a declared core can stop the prescan at a batch boundary after every requested target has three distinct reliable observations per core family and usable solid k-mers. V4 HiFi mitochondrial scans can use exact k-mers shared by two independently supported records after scanning to the end if three-record bait is unavailable. This fallback supplies initial bait while the usual recruitment depth and source gates still apply. Add `--ovseed-no-early-stop` for a full-scan comparison and `--ovseed-genetic-code` to choose a permitted table on `run`.
 
 ```shell
-ovasm seedlib prepare --ovseed seeddb/cross-kingdom.v3.ovseed.json \
+ovasm seedlib prepare --ovseed seeddb/cross-kingdom-motifs.v4.ovseed.json \
   --reads reads.fastq.gz --profile hifi --lineage landplants \
   --organelle plastid --out inspect-ovseed-bait
 ```
