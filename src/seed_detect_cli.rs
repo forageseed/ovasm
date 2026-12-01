@@ -9,7 +9,8 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use crate::seed_detect::{is_unvetoed_seed, Detection, Detector, Hit, Marker, Method, Profile, Role};
@@ -80,20 +81,20 @@ pub(crate) struct DetectArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MarkerPack {
+struct MarkerPack<'a> {
     format_version: u32,
     name: String,
     #[serde(default)]
     #[serde(rename = "metadata")]
-    _metadata: serde_json::Value,
+    _metadata: IgnoredAny,
     #[serde(default)]
     markers: Vec<MarkerEntry>,
     #[serde(default)]
     protein: Option<protein::Pack>,
-    #[serde(default)]
-    protein_profiles: Option<protein::Profiles>,
-    #[serde(default)]
-    protein_motif_pairs: Vec<dual_alphabet::ProfileMotif>,
+    #[serde(default, borrow)]
+    protein_profiles: Option<BTreeMap<String, &'a RawValue>>,
+    #[serde(default, borrow)]
+    protein_motif_pairs: Vec<&'a RawValue>,
     #[serde(default)]
     recruit_support: RecruitSupport,
 }
@@ -209,6 +210,7 @@ struct LibraryTiming {
     read_seconds: f64,
     json_seconds: f64,
     validation_seconds: f64,
+    scope_seconds: f64,
     sha256_seconds: f64,
 }
 
@@ -220,6 +222,7 @@ struct LoadedLibrary {
     protein: Option<protein::Pack>,
     protein_profiles: Option<protein::Profiles>,
     protein_motif_pairs: Vec<dual_alphabet::ProfileMotif>,
+    has_motif_pairs: bool,
     gene_families: BTreeMap<String, String>,
     recruit_support: RecruitSupport,
 }
@@ -243,14 +246,14 @@ impl LoadedLibrary {
     }
 }
 
-fn load_library(path: &Path) -> Result<LoadedLibrary> {
+fn load_library(path: &Path, lineage: Option<Lineage>) -> Result<LoadedLibrary> {
     let mut phase = Instant::now();
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let read_seconds = phase.elapsed().as_secs_f64();
     phase = Instant::now();
-    let pack: MarkerPack =
+    let pack: MarkerPack<'_> =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
-    let json_seconds = phase.elapsed().as_secs_f64();
+    let mut json_seconds = phase.elapsed().as_secs_f64();
     phase = Instant::now();
     let usable = match pack.format_version {
         1 => {
@@ -267,16 +270,41 @@ fn load_library(path: &Path) -> Result<LoadedLibrary> {
                 && (pack.protein.is_some() || !pack.markers.is_empty())
         }
         3 => pack.protein.is_none() && pack.protein_profiles.is_some() && pack.protein_motif_pairs.is_empty(),
-        4 => pack.protein.is_none() && pack.protein_profiles.is_some() && !pack.protein_motif_pairs.is_empty(),
+        4 | 5 => pack.protein.is_none() && pack.protein_profiles.is_some() && !pack.protein_motif_pairs.is_empty(),
         _ => false,
     };
     if pack.name.trim().is_empty() || !usable {
-        bail!("expected format 1 DNA, format 2 single-profile markers, format 3 lineage profiles, or format 4 lineage profiles and motif pairs");
+        bail!("expected format 1 DNA, format 2 single-profile markers, format 3 lineage profiles, or format 4/5 lineage profiles and motif pairs");
     }
-    if let Some(profiles) = &pack.protein_profiles {
+    let mut validation_seconds = phase.elapsed().as_secs_f64();
+    phase = Instant::now();
+    let protein_profiles = pack.protein_profiles.map(|mut profiles| -> Result<_> {
+        for key in profiles.keys() {
+            Lineage::from_name(key).with_context(|| format!("unknown protein lineage {key:?}"))?;
+        }
+        if let Some(lineage) = lineage {
+            profiles.retain(|name, _| name == lineage.name());
+        }
+        Ok(profiles)
+    }).transpose()?;
+    let selected_motifs = dual_alphabet::select_raw_motifs(&pack.protein_motif_pairs, lineage, pack.format_version)?;
+    let scope_seconds = phase.elapsed().as_secs_f64();
+    phase = Instant::now();
+    let protein_profiles = protein_profiles
+        .map(protein::Profiles::decode).transpose()?;
+    let protein_motif_pairs = selected_motifs.into_iter().map(|raw| {
+        dual_alphabet::decode_motif(raw, pack.format_version)
+    }).collect::<Result<Vec<_>>>()?;
+    json_seconds += phase.elapsed().as_secs_f64();
+    phase = Instant::now();
+    if let Some(profiles) = &protein_profiles {
+        if let Some(lineage) = lineage {
+            if profiles.is_empty() {
+                bail!("no protein profile for {}", lineage.name());
+            }
+        }
         profiles.validate()?;
     }
-    dual_alphabet::validate_membership(&pack.protein_motif_pairs)?;
     let mut ids = BTreeSet::new();
     let mut markers = Vec::with_capacity(pack.markers.len());
     let mut gene_families = BTreeMap::new();
@@ -318,10 +346,10 @@ fn load_library(path: &Path) -> Result<LoadedLibrary> {
     if pack.recruit_support == RecruitSupport::GeneFamily && annotated_seeds == 0 {
         bail!("gene_family recruitment support requires annotated DNA seed markers");
     }
-    let validation_seconds = phase.elapsed().as_secs_f64();
+    validation_seconds += phase.elapsed().as_secs_f64();
     phase = Instant::now();
     let sha256 = format!("{:x}", Sha256::digest(&bytes));
-    let timing = LibraryTiming { read_seconds, json_seconds, validation_seconds,
+    let timing = LibraryTiming { read_seconds, json_seconds, validation_seconds, scope_seconds,
                                  sha256_seconds: phase.elapsed().as_secs_f64() };
     Ok(LoadedLibrary {
         name: pack.name,
@@ -329,8 +357,9 @@ fn load_library(path: &Path) -> Result<LoadedLibrary> {
         sha256,
         markers,
         protein: pack.protein,
-        protein_profiles: pack.protein_profiles,
-        protein_motif_pairs: pack.protein_motif_pairs,
+        protein_profiles,
+        protein_motif_pairs,
+        has_motif_pairs: !pack.protein_motif_pairs.is_empty(),
         gene_families,
         recruit_support: pack.recruit_support,
     })
@@ -349,7 +378,7 @@ pub(crate) fn fill_ovseed_bootstraps(
     if lineage.has_builtin() {
         return Ok(());
     }
-    let library = load_library(pack)?;
+    let library = load_library(pack, Some(lineage))?;
     let profiles = library.protein_profiles.as_ref().context("expanded lineages need lineage profiles")?;
     let bootstrap = profiles.bootstrap_seeds(lineage)?;
     for (target, records) in bootstrap {
@@ -668,7 +697,7 @@ pub(crate) fn run(args: DetectArgs) -> Result<()> {
     if args.threads == 0 {
         bail!("--threads must be positive");
     }
-    let library = load_library(&args.library)?;
+    let library = load_library(&args.library, args.lineage)?;
     let kind = match args.detector {
         Some(kind) => kind,
         None if library.markers.is_empty() => DetectorKind::Protein,

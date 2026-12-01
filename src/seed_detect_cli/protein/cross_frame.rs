@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use anyhow::{ensure, Context, Result};
 use rustc_hash::FxHashMap;
@@ -18,6 +19,8 @@ const MIN_MOTIF_WIDTH: usize = 6;
 const MAX_MOTIF_WIDTH: usize = 12;
 const MAX_NET_INDEL_BASES: usize = 24;
 const MAX_REPORTED_LOCI: usize = 512;
+const MAX_KEYS_PER_MASKED_ANCHOR: usize = 256;
+const MAX_MASKED_POSTINGS: usize = 1_048_576;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +35,12 @@ pub(in crate::seed_detect_cli) struct MotifPair {
     pub(in crate::seed_detect_cli) left_fixed: Vec<usize>,
     #[serde(default)]
     pub(in crate::seed_detect_cli) right_fixed: Vec<usize>,
+    /// Allowed standard residues per position. A supplied list replaces the
+    /// reduced-group and fixed-site rules for this anchor only.
+    #[serde(default)]
+    pub(in crate::seed_detect_cli) left_allowed: Option<Vec<String>>,
+    #[serde(default)]
+    pub(in crate::seed_detect_cli) right_allowed: Option<Vec<String>>,
     /// Both bounds are inclusive and measure the distance between motif starts.
     pub(in crate::seed_detect_cli) gap_min_aa: usize,
     pub(in crate::seed_detect_cli) gap_max_aa: usize,
@@ -287,15 +296,79 @@ fn reduced_key(residues: &[u8]) -> u64 {
     residues.iter().fold(0, |word, &aa| (word << 4) | u64::from(REDUCED[aa as usize]))
 }
 
+fn allowed_masks(sites: Option<&[String]>, width: usize, id: &str) -> Result<Option<Vec<u32>>> {
+    let Some(sites) = sites else { return Ok(None) };
+    ensure!(sites.len() == width, "motif {id:?} needs one allowed residue set per anchor position");
+    let masks = sites.iter().map(|site| {
+        ensure!(!site.is_empty(), "motif {id:?} has an empty allowed residue set");
+        let mut mask = 0;
+        for residue in site.bytes() {
+            let index = residue_code(residue)
+                .with_context(|| format!("nonstandard residue in motif {id:?} allowed set"))?;
+            mask |= 1u32 << index;
+        }
+        Ok(mask)
+    }).collect::<Result<_>>()?;
+    Ok(Some(masks))
+}
+
 struct PreparedPair {
     marker: MotifPair,
     windows: [Vec<u8>; 2],
+    allowed: [Option<Vec<u32>>; 2],
     self_score: i32,
 }
 
 impl PreparedPair {
     fn fixed(&self, side: usize) -> &[usize] {
         if side == 0 { &self.marker.left_fixed } else { &self.marker.right_fixed }
+    }
+
+    fn lookup_keys(&self, side: usize, range: Range<usize>) -> Result<Vec<u64>> {
+        let Some(masks) = &self.allowed[side] else {
+            return Ok(vec![reduced_key(&self.windows[side][range])]);
+        };
+        let mut keys = vec![0];
+        for &mask in &masks[range] {
+            let mut groups = 0u16;
+            for (aa, &group) in REDUCED.iter().enumerate() {
+                if (mask >> aa) & 1 != 0 {
+                    groups |= 1 << group;
+                }
+            }
+            ensure!(keys.len() * groups.count_ones() as usize <= MAX_KEYS_PER_MASKED_ANCHOR,
+                "motif {:?} allowed sets expand to more than {MAX_KEYS_PER_MASKED_ANCHOR} reduced keys",
+                self.marker.id);
+            let prior = std::mem::take(&mut keys);
+            for group in 0..10 {
+                if groups & (1 << group) != 0 {
+                    keys.extend(prior.iter().map(|word| (word << 4) | group));
+                }
+            }
+        }
+        Ok(keys)
+    }
+
+    fn matches(&self, side: usize, observed: &[u8]) -> bool {
+        if let Some(masks) = &self.allowed[side] {
+            return observed.iter().zip(masks).all(|(&aa, mask)| (mask >> aa) & 1 != 0);
+        }
+        self.fixed(side).iter().all(|&site| observed[site] == self.windows[side][site])
+    }
+
+    fn matches_residue(&self, side: usize, site: usize, observed: u8) -> bool {
+        if observed == STOP {
+            return false;
+        }
+        if let Some(masks) = &self.allowed[side] {
+            return (masks[site] >> observed) & 1 != 0;
+        }
+        let expected = self.windows[side][site];
+        if self.fixed(side).contains(&site) {
+            observed == expected
+        } else {
+            REDUCED[observed as usize] == REDUCED[expected as usize]
+        }
     }
 }
 
@@ -400,6 +473,7 @@ impl Scanner {
         let mut widths = BTreeSet::new();
         let mut names = BTreeSet::new();
         let mut residues = 0;
+        let mut masked_postings = 0;
         for marker in input {
             ensure!(matches!(marker.target.as_str(), "mitochondrion" | "plastid" | "nucleus"),
                 "invalid motif target {:?}", marker.target);
@@ -421,16 +495,35 @@ impl Scanner {
                         && sites.iter().copied().collect::<BTreeSet<_>>().len() == sites.len(),
                     "motif {:?} has duplicate or out-of-range fixed positions", marker.id);
             }
-            for (side, window) in windows.iter().enumerate() {
-                residues += window.len();
-                ensure!(residues <= MAX_INDEX_RESIDUES, "motif pairs exceed the residue limit");
-                widths.insert(window.len());
-                postings.entry((window.len(), reduced_key(window))).or_default().push((pairs.len(), side));
-            }
+            let allowed = [
+                allowed_masks(marker.left_allowed.as_deref(), windows[0].len(), &marker.id)?,
+                allowed_masks(marker.right_allowed.as_deref(), windows[1].len(), &marker.id)?,
+            ];
             let self_score = windows.iter().map(|window| window_score(window, window)).sum();
-            pairs.push(PreparedPair { marker, windows, self_score });
+            let prepared = PreparedPair { marker, windows, allowed, self_score };
+            for (side, window) in prepared.windows.iter().enumerate() {
+                let width = window.len();
+                residues += width;
+                ensure!(residues <= MAX_INDEX_RESIDUES, "motif pairs exceed the residue limit");
+                widths.insert(width);
+                let keys = prepared.lookup_keys(side, 0..width)?;
+                if prepared.allowed[side].is_some() {
+                    masked_postings += keys.len();
+                    ensure!(masked_postings <= MAX_MASKED_POSTINGS, "masked motif index exceeds its postings limit");
+                }
+                for word in keys {
+                    postings.entry((width, word)).or_default().push((pairs.len(), side));
+                }
+            }
+            pairs.push(prepared);
         }
-        postings.retain(|_, items| items.len() <= MAX_KEY_POSTINGS);
+        postings.retain(|_, items| {
+            if items.len() > MAX_KEY_POSTINGS {
+                // Overfull keys in the new index must not hide old motif hits.
+                items.retain(|&(pair, side)| pairs[pair].allowed[side].is_none());
+            }
+            !items.is_empty() && items.len() <= MAX_KEY_POSTINGS
+        });
         Ok(Self {
             codons: Codons::new(genetic_code(code)?), pairs, postings,
             widths: widths.into_iter().collect(), clr_indel: None,
@@ -478,7 +571,7 @@ impl Scanner {
                 let prepared = &self.pairs[index];
                 let observed = &orf[j..j + width];
                 let expected = &prepared.windows[side];
-                if prepared.fixed(side).iter().any(|&site| observed[site] != expected[site]) {
+                if !prepared.matches(side, observed) {
                     continue;
                 }
                 let score = window_score(observed, expected);
@@ -560,8 +653,43 @@ mod tests {
             target: "mitochondrion".into(), family: "test".into(), id: "pair".into(),
             left: LEFT.into(), right: RIGHT.into(), gap_min_aa: GAP_AA, gap_max_aa: GAP_AA,
             left_fixed: Vec::new(), right_fixed: Vec::new(),
+            left_allowed: None, right_allowed: None,
             layer: "lineage_core".into(),
         }
+    }
+
+    #[test]
+    fn allowed_sets_admit_cross_group_residues_and_reject_unlisted_members() {
+        let mut marker = motif_marker();
+        let mut left: Vec<_> = LEFT.chars().map(|aa| aa.to_string()).collect();
+        left[0] = "WY".into();
+        left[1].push('A');
+        marker.left_allowed = Some(left);
+        marker.left_fixed.push(0);
+        let scanner = Scanner::from_pairs(1, vec![marker]).unwrap();
+        let tail = dna(RIGHT);
+        let mut read = dna(&format!("YA{}", &LEFT[2..]));
+        read.resize(3 * GAP_AA, b'N');
+        read.extend_from_slice(&tail);
+        for strand in [read.clone(), revcomp(&read)] {
+            assert_eq!(scanner.detect(&strand).hits.len(), 1);
+            let frames = Frames::new(&scanner.codons, &strand);
+            assert_eq!(scanner.detect_translated(&frames, &scanner.suffix_index()).hits.len(), 1);
+        }
+        read[..3].copy_from_slice(&dna("F"));
+        assert!(scanner.detect(&read).hits.is_empty());
+    }
+
+    #[test]
+    fn allowed_sets_validate_the_twenty_bit_boundary() {
+        let full = "ACDEFGHIKLMNPQRSTVWY";
+        assert_eq!(allowed_masks(Some(&[full.into()]), 1, "full").unwrap().unwrap(), [(1 << 20) - 1]);
+        for values in [vec![], vec![String::new()], vec!["X".into()], vec!["*".into()]] {
+            assert!(allowed_masks(Some(&values), 1, "bad").is_err());
+        }
+        let mut marker = motif_marker();
+        marker.left_allowed = Some(vec![full.into(); LEFT.len()]);
+        assert!(Scanner::from_pairs(1, vec![marker]).is_err());
     }
 
     fn motif_scanner() -> Scanner {
@@ -644,6 +772,26 @@ mod tests {
                 assert_eq!(hit.pair.net_indel_bases, i32::from(left_delta));
             }
         }
+    }
+
+    #[test]
+    fn clr_repair_checks_allowed_sets_on_the_edited_anchor() {
+        let mut marker = motif_marker();
+        marker.left.truncate(6);
+        marker.right.truncate(6);
+        let mut masks: Vec<_> = marker.left.chars().map(|aa| aa.to_string()).collect();
+        // The index uses the intact four-residue flank. Give it a different
+        // reduced group at site 5, and keep the edited codon constrained.
+        masks[5].push('R');
+        marker.left_allowed = Some(masks);
+        let scanner = Scanner::from_pairs_clr(1, vec![marker]).unwrap();
+        let mut read = internal_edit(dna(&format!("{}R", &LEFT[..5])), 1);
+        read.resize(3 * GAP_AA + 1, b'N');
+        read.extend(dna(&RIGHT[..6]));
+        let evidence = scanner.detect(&read);
+        assert!(evidence.hits.iter().any(|hit| hit.pair.left.indel_bases == 1));
+        read[15 + 1..18 + 1].copy_from_slice(&dna("K"));
+        assert!(scanner.detect(&read).hits.is_empty());
     }
 
     #[test]

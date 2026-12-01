@@ -9,7 +9,7 @@ use crate::evidence::revcomp;
 use crate::panel::residue_code;
 
 use super::{
-    reduce, reduced_key, Anchor, Anchors, Budget, ClrIndelEvidence, Evidence, Orientation,
+    reduce, Anchor, Anchors, Budget, ClrIndelEvidence, Evidence, Orientation,
     PreparedPair, Scanner, BLOSUM62, MAX_KEY_POSTINGS, MIN_MOTIF_WIDTH, REDUCED, STOP,
 };
 
@@ -23,7 +23,6 @@ struct Fragment {
     side: usize,
     edit_site: usize,
     offset: usize,
-    fixed: u16,
 }
 
 pub(super) struct Index {
@@ -39,14 +38,15 @@ impl Index {
                 continue;
             }
             for (side, window) in pair.windows.iter().enumerate() {
-                let fixed = pair.fixed(side).iter().fold(0u16, |mask, &site| mask | (1 << site));
                 // Require translated support on both sides of the changed codon.
                 for edit_site in 1..window.len() - 1 {
                     let after = window.len() - edit_site - 1;
                     let width = edit_site.max(after).min(MAX_FRAGMENT);
                     let offset = if edit_site >= after { edit_site - width } else { edit_site + 1 };
-                    let word = reduced_key(&window[offset..offset + width]) as usize;
-                    fragments[width - MIN_FRAGMENT][word].push(Fragment { pair: id, side, edit_site, offset, fixed });
+                    for word in pair.lookup_keys(side, offset..offset + width)? {
+                        fragments[width - MIN_FRAGMENT][word as usize]
+                            .push(Fragment { pair: id, side, edit_site, offset });
+                    }
                 }
             }
         }
@@ -135,7 +135,8 @@ impl Index {
                     budget.postings(postings.len())?;
                     let fragment_start = position - 3 * (width - 1);
                     for &fragment in postings {
-                        let expected = &scanner.pairs[fragment.pair].windows[fragment.side];
+                        let pair = &scanner.pairs[fragment.pair];
+                        let expected = &pair.windows[fragment.side];
                         for consumed in [2, 4] {
                             let delta = consumed as i8 - 3;
                             let shift = if fragment.offset > fragment.edit_site { isize::from(delta) } else { 0 };
@@ -146,7 +147,7 @@ impl Index {
                                 continue;
                             }
                             stats.checked_anchors += 1;
-                            if let Some(score) = self.score(oriented, &residues, expected, fragment, start, consumed) {
+                            if let Some(score) = self.score(oriented, &residues, pair, fragment, start, consumed) {
                                 found.entry(fragment.pair).or_default()[fragment.side].push(Anchor {
                                     query: start, width: expected.len(), score, indel_bases: delta,
                                 });
@@ -171,11 +172,12 @@ impl Index {
         &self,
         read: &[u8],
         residues: &[u8],
-        expected: &[u8],
+        pair: &PreparedPair,
         fragment: Fragment,
         start: usize,
         consumed: usize,
     ) -> Option<i32> {
+        let expected = &pair.windows[fragment.side];
         let edit = fragment.edit_site;
         let prefix = 0..edit;
         let suffix = edit + 1..expected.len();
@@ -186,32 +188,23 @@ impl Index {
             let position = if site < edit { start + 3 * site } else { start + 3 * site + consumed - 3 };
             let observed = residues[position];
             let donor = expected[site];
-            if observed == STOP || !fits(observed, donor, fragment.fixed & (1 << site) != 0) {
+            if !pair.matches_residue(fragment.side, site, observed) {
                 return None;
             }
             score += i32::from(BLOSUM62[observed as usize][donor as usize]);
         }
         let edit_start = start + 3 * edit;
         let donor = expected[edit];
-        let fixed = fragment.fixed & (1 << edit) != 0;
         let mut possible = self.repairs.mask(&read[edit_start..edit_start + consumed])?;
         let mut best = None;
         while possible != 0 {
             let observed = possible.trailing_zeros() as u8;
             possible &= possible - 1;
-            if fits(observed, donor, fixed) {
+            if pair.matches_residue(fragment.side, edit, observed) {
                 best = best.max(Some(i32::from(BLOSUM62[observed as usize][donor as usize])));
             }
         }
         best.map(|edit_score| score + edit_score - EDIT_PENALTY)
-    }
-}
-
-fn fits(observed: u8, donor: u8, fixed: bool) -> bool {
-    if fixed {
-        observed == donor
-    } else {
-        REDUCED[observed as usize] == REDUCED[donor as usize]
     }
 }
 

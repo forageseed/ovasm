@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 use super::protein::cross_frame::{ClrIndelEvidence, Evidence, Hit, MotifPair, Scanner};
 use super::{scan_with, DetectArgs, DetectorKind, LoadedLibrary};
@@ -17,23 +18,48 @@ use crate::seeddb::Lineage;
 #[derive(Deserialize)]
 pub(super) struct ProfileMotif {
     lineages: Vec<String>,
+    #[serde(default)]
+    genetic_codes: Vec<u8>,
     #[serde(flatten)]
     pair: MotifPair,
 }
 
-pub(super) fn motif_pairs_for_lineage(motifs: &[ProfileMotif], lineage: Lineage) -> Vec<MotifPair> {
+#[derive(Deserialize)]
+struct MotifMembership {
+    id: String,
+    target: String,
+    lineages: Vec<String>,
+    #[serde(default)]
+    genetic_codes: Vec<u8>,
+}
+
+pub(super) fn motif_pairs_for_lineage(
+    motifs: &[ProfileMotif], lineage: Lineage, code: u8,
+) -> Vec<MotifPair> {
     motifs.iter()
-        .filter(|motif| motif.lineages.iter().any(|name| name == lineage.name()))
+        .filter(|motif| (motif.genetic_codes.is_empty() || motif.genetic_codes.contains(&code))
+            && motif.lineages.iter().any(|name| name == lineage.name()))
         .map(|motif| motif.pair.clone())
         .collect()
 }
 
-pub(super) fn validate_membership(motifs: &[ProfileMotif]) -> Result<()> {
+pub(super) fn decode_motif(raw: &RawValue, version: u32) -> Result<ProfileMotif> {
+    let motif: ProfileMotif = serde_json::from_str(raw.get()).context("parsing a selected protein motif pair")?;
+    ensure!(version >= 5 || (motif.pair.left_allowed.is_none() && motif.pair.right_allowed.is_none()),
+        "motif {:?} needs format 5 to use allowed residue sets", motif.pair.id);
+    Ok(motif)
+}
+
+pub(super) fn select_raw_motifs<'a>(
+    motifs: &[&'a RawValue], active: Option<Lineage>, version: u32,
+) -> Result<Vec<&'a RawValue>> {
     let mut seen = BTreeSet::new();
-    for motif in motifs {
-        let id = &motif.pair.id;
+    let mut selected = Vec::new();
+    for &raw in motifs {
+        let motif: MotifMembership = serde_json::from_str(raw.get()).context("parsing motif lineage membership")?;
+        let id = &motif.id;
         ensure!(
-            !id.trim().is_empty() && seen.insert(id),
+            !id.trim().is_empty() && seen.insert(id.clone()),
             "empty or duplicate motif pair ID {id:?}"
         );
         let mut lineages = BTreeSet::new();
@@ -42,16 +68,26 @@ pub(super) fn validate_membership(motifs: &[ProfileMotif]) -> Result<()> {
             let lineage = Lineage::from_name(name)
                 .with_context(|| format!("invalid lineage {name:?} in motif pair {id:?}"))?;
             ensure!(
-                lineages.insert(name),
+                lineages.insert(name.as_str()),
                 "duplicate lineage {name:?} in motif pair {id:?}"
             );
             ensure!(
-                motif.pair.target != "plastid" || lineage.has_plastid(),
+                motif.target != "plastid" || lineage.has_plastid(),
                 "plastid motif pair {id:?} is incompatible with {name}"
             );
         }
+        ensure!(version >= 5 || motif.genetic_codes.is_empty(),
+            "motif {id:?} needs format 5 for a genetic-code filter");
+        let mut codes = BTreeSet::new();
+        for code in motif.genetic_codes {
+            ensure!(codes.insert(code), "motif {id:?} repeats genetic code {code}");
+            crate::panel::genetic_code(code).with_context(|| format!("motif {id:?} genetic code"))?;
+        }
+        if active.map_or(true, |lineage| lineages.contains(lineage.name())) {
+            selected.push(raw);
+        }
     }
-    Ok(())
+    Ok(selected)
 }
 
 const CONFLICT_MARGIN: u8 = 2;
@@ -250,7 +286,7 @@ pub(super) fn run(
         "--clr-indel requires --profile clr --lineage landplants");
     let profiles = library.protein_profiles.context("cross-frame detection requires lineage profiles")?;
     let code = profiles.translation_code(lineage, args.genetic_code)?;
-    let motifs = motif_pairs_for_lineage(&library.protein_motif_pairs, lineage);
+    let motifs = motif_pairs_for_lineage(&library.protein_motif_pairs, lineage, code);
     ensure!(!motifs.is_empty(), "the library has no motif pairs for {}", lineage.name());
     let motif_count = motifs.len();
     let protein = if args.clr_indel {
@@ -402,6 +438,30 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v5_masks_and_genetic_code_scope_keep_v4_semantics() {
+        let mut value = serde_json::json!({
+            "id": "demo", "target": "mitochondrion", "family": "cox1", "layer": "core",
+            "left": "DEFGIK", "right": "LNPQRY", "gap_min_aa": 6, "gap_max_aa": 10,
+            "lineages": ["metazoa"], "left_fixed": [1]
+        });
+        let old = serde_json::value::to_raw_value(&value).unwrap();
+        assert_eq!(select_raw_motifs(&[&old], Some(Lineage::Metazoa), 4).unwrap().len(), 1);
+        assert!(select_raw_motifs(&[&old], Some(Lineage::Fungi), 4).unwrap().is_empty());
+        let decoded = decode_motif(&old, 4).unwrap();
+        assert_eq!(decoded.pair.left_fixed, [1]);
+        assert!(decoded.pair.left_allowed.is_none());
+        assert_eq!(motif_pairs_for_lineage(&[decoded], Lineage::Metazoa, 4).len(), 1);
+        value["left_allowed"] = serde_json::json!(["DE", "EK", "F", "G", "I", "K"]);
+        value["genetic_codes"] = serde_json::json!([13]);
+        let raw = serde_json::value::to_raw_value(&value).unwrap();
+        assert!(select_raw_motifs(&[&raw], Some(Lineage::Metazoa), 4).is_err());
+        assert!(decode_motif(&raw, 4).is_err());
+        let motif = [decode_motif(&raw, 5).unwrap()];
+        assert!(motif_pairs_for_lineage(&motif, Lineage::Metazoa, 4).is_empty());
+        assert_eq!(motif_pairs_for_lineage(&motif, Lineage::Metazoa, 13).len(), 1);
+    }
 
     fn evidence(
         target: &'static str,

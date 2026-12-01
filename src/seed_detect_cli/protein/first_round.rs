@@ -329,16 +329,20 @@ fn prepare_inputs(
         "invalid organelle target for .ovseed protein bait"
     );
     ensure!((1..=crate::kmer::MAX_K).contains(&recruit_k), "invalid .ovseed recruitment k");
-    let library_contents = load_library(library)?;
+    let library_contents = load_library(library, Some(lineage))?;
     let library_timing = library_contents.timing;
     let mut phase = Instant::now();
     let library_name = library_contents.name.clone();
     let library_sha = library_contents.sha256.clone();
-    let v4 = !library_contents.protein_motif_pairs.is_empty();
-    let pairs = dual_alphabet::motif_pairs_for_lineage(&library_contents.protein_motif_pairs, lineage);
+    let v4 = library_contents.has_motif_pairs;
+    let code = library_contents.protein_profiles.as_ref()
+        .map(|profiles| profiles.translation_code(lineage, options.ovseed_genetic_code)).transpose()?;
+    let pairs = code.map_or_else(Vec::new, |code| {
+        dual_alphabet::motif_pairs_for_lineage(&library_contents.protein_motif_pairs, lineage, code)
+    });
     let short = matches!(profile, Profile::Short);
     ensure!(matches!(profile, Profile::Hifi | Profile::Ont) || v4,
-        ".ovseed protein bait for short or CLR reads needs a format 4 profile with motif pairs");
+        ".ovseed protein bait for short or CLR reads needs a format 4 or 5 profile with motif pairs");
     ensure!(!short || !pairs.is_empty(), "the selected .ovseed lineage has no short motif pairs");
     let mut indexed_targets: BTreeSet<_> = pairs.iter().map(|pair| pair.target.clone()).collect();
     let (pack, mut core_by_target) = library_contents.into_protein(lineage, options.ovseed_genetic_code)?;
@@ -478,7 +482,8 @@ fn prepare_inputs(
             "json_seconds": library_timing.json_seconds,
             "validation_seconds": library_timing.validation_seconds,
             "sha256_seconds": library_timing.sha256_seconds,
-            "lineage_seconds": lineage_seconds, "protein_index_seconds": protein_index_seconds,
+            "lineage_seconds": library_timing.scope_seconds + lineage_seconds,
+            "protein_index_seconds": protein_index_seconds,
             "motif_index_seconds": motif_index_seconds, "scan_seconds": scan_seconds,
             "bait_export_seconds": phase.elapsed().as_secs_f64(),
         },

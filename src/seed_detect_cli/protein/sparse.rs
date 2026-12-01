@@ -572,7 +572,8 @@ mod tests {
         let distant = format!("{prefix}{}", "W".repeat(190));
         let family = |id: &str, target: &str, sequence: String| Family {
             id: id.into(), target: target.into(),
-            representatives: vec![Representative { id: "reference".into(), sequence }],
+            representatives: vec![Representative { id: "reference".into(), sequence, _role: Default::default() }],
+            _role: Default::default(),
         };
         let detector = Detector::new(Pack {
             genetic_code: 1,

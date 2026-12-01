@@ -227,7 +227,8 @@ mod tests {
     fn detectors(weak_sources: bool) -> (Detector, cross_frame::Scanner) {
         let family = |id: &str, target: &str, sequence: String| Family {
             id: id.to_owned(), target: target.to_owned(),
-            representatives: vec![Representative { id: "donor".to_owned(), sequence }],
+            representatives: vec![Representative { id: "donor".to_owned(), sequence, _role: Default::default() }],
+            _role: Default::default(),
         };
         let mut families = vec![family("test", "mitochondrion", DONOR.to_owned())];
         if weak_sources {
@@ -240,6 +241,7 @@ mod tests {
             target: "mitochondrion".into(), family: "test".into(), id: "pair".into(),
             left: DONOR[LEFT..LEFT + 6].into(), right: DONOR[RIGHT..RIGHT + 8].into(),
             left_fixed: vec![0], right_fixed: vec![1],
+            left_allowed: None, right_allowed: None,
             gap_min_aa: RIGHT - LEFT, gap_max_aa: RIGHT - LEFT, layer: "lineage_core".into(),
         }]).unwrap();
         (full, short)

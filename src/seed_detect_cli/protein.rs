@@ -18,6 +18,7 @@ use std::time::Instant;
 use anyhow::{ensure, Context, Result};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 use crate::panel::{genetic_code, residue_code, LINEAGE_MAX_EVALUE, STOP};
 use crate::seeddb::Lineage;
@@ -89,6 +90,19 @@ pub(super) struct BootstrapSeed {
 }
 
 impl Profiles {
+    pub(super) fn decode(raw: BTreeMap<String, &RawValue>) -> Result<Self> {
+        let profiles = raw.into_iter().map(|(name, raw)| {
+            let profile = serde_json::from_str(raw.get())
+                .with_context(|| format!("parsing the {name} protein profile"))?;
+            Ok((name, profile))
+        }).collect::<Result<_>>()?;
+        Ok(Self(profiles))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(super) fn bootstrap_seeds(&self, lineage: Lineage) -> Result<&BTreeMap<String, Vec<BootstrapSeed>>> {
         Ok(&self.0.get(lineage.name()).with_context(|| format!("no protein profile for {}", lineage.name()))?.bootstrap_seeds)
     }
@@ -169,12 +183,22 @@ impl Profiles {
     }
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProteinRole {
+    // Other roles are reserved until negative matching has defined semantics.
+    #[default]
+    Seed,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Family {
     id: String,
     target: String,
     representatives: Vec<Representative>,
+    #[serde(default, rename = "role")]
+    _role: ProteinRole,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +206,8 @@ struct Family {
 struct Representative {
     id: String,
     sequence: String,
+    #[serde(default, rename = "role")]
+    _role: ProteinRole,
 }
 
 struct Donor {
@@ -830,10 +856,21 @@ mod tests {
         "TNFGLMQVCAKEIRPLYNWDSHTVGRFQMGSKIAYRECHTDVNPASLMKQ",
     );
 
+    #[test]
+    fn defaults_seed_role_for_legacy_representatives_and_rejects_reserved_roles() {
+        let legacy = r#"{"id":"p","sequence":"ACDEFGHIKLMNPQRSTVWY"}"#;
+        let explicit = r#"{"id":"p","sequence":"ACDEFGHIKLMNPQRSTVWY","role":"seed"}"#;
+        assert!(serde_json::from_str::<Representative>(legacy).is_ok());
+        assert!(serde_json::from_str::<Representative>(explicit).is_ok());
+        let reserved = explicit.replace("\"seed\"", "\"decoy\"");
+        assert!(serde_json::from_str::<Representative>(&reserved).is_err());
+    }
+
     fn family(id: &str) -> Family {
         Family {
             id: id.into(), target: "mitochondrion".into(),
-            representatives: vec![Representative { id: "donor".into(), sequence: DONOR.into() }],
+            representatives: vec![Representative { id: "donor".into(), sequence: DONOR.into(), _role: ProteinRole::Seed }],
+            _role: ProteinRole::Seed,
         }
     }
 
@@ -941,8 +978,8 @@ mod tests {
     fn reverse_dedup_preserves_winner_and_cross_source_competition() {
         let mut mitochondrial = family("mitochondrial");
         mitochondrial.representatives.extend([
-            Representative { id: "weaker".into(), sequence: format!("{}CWWWC", &DONOR[..DONOR.len() - 5]) },
-            Representative { id: "equal".into(), sequence: DONOR.into() },
+            Representative { id: "weaker".into(), sequence: format!("{}CWWWC", &DONOR[..DONOR.len() - 5]), _role: ProteinRole::Seed },
+            Representative { id: "equal".into(), sequence: DONOR.into(), _role: ProteinRole::Seed },
         ]);
         let mut plastid = family("plastid");
         plastid.target = "plastid".into();

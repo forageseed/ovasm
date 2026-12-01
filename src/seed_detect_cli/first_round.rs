@@ -273,7 +273,7 @@ pub(crate) fn prepare(
         (1..=crate::kmer::MAX_K).contains(&recruit_k),
         "invalid recruitment k for first-round seed reads"
     );
-    let loaded = load_library(library)?;
+    let loaded = load_library(library, None)?;
     let anchor_k = match profile {
         Profile::Clr => 11,
         Profile::Ont => 15,
