@@ -505,8 +505,16 @@ fn prepare_inputs(
         }));
     }
     sources.flush()?;
+    #[derive(Serialize)]
+    struct PrescanReport {
+        #[serde(flatten)]
+        fields: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cross_kingdom_competition: Option<PathBuf>,
+    }
+
     let mut report = BufWriter::new(File::create(out.join("report.json"))?);
-    serde_json::to_writer_pretty(&mut report, &json!({
+    let fields = json!({
         "library": library, "library_name": library_name, "library_sha256": library_sha,
         "inputs": reads, "profile": profile, "lineage": lineage.name(), "genetic_code": code,
         "detector": "protein", "methods": methods, "indexed_targets": indexed_targets,
@@ -518,7 +526,6 @@ fn prepare_inputs(
         "recruit_k": recruit_k, "minimum_distinct_reads_per_core_family": MIN_READS,
         "max_retained_reads_per_family": MAX_RECORDS_PER_FAMILY,
         "early_stop_enabled": can_stop && !compete, "stopped_early": early,
-        "cross_kingdom_competition": compete.then(|| out.join("guard-report.json")),
         "plant_mitochondrial_full_scan": scan_plant_mitochondria,
         "fungal_mitochondrial_full_scan": scan_fungal_mitochondria,
         "stop_reason": if early { "core_threshold_reached" } else { "input_exhausted" },
@@ -533,7 +540,14 @@ fn prepare_inputs(
             "motif_index_seconds": motif_index_seconds, "scan_seconds": scan_seconds,
             "bait_export_seconds": phase.elapsed().as_secs_f64(),
         },
-    }))?;
+    });
+    serde_json::to_writer_pretty(
+        &mut report,
+        &PrescanReport {
+            fields,
+            cross_kingdom_competition: compete.then(|| out.join("guard-report.json")),
+        },
+    )?;
     writeln!(report)?;
     report.flush()?;
     Ok(baits)
