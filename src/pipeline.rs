@@ -5140,6 +5140,9 @@ fn assemble_organelle(
         bail!("no k gave the {organelle} reads an assembly graph (every node under the threshold)");
     }
     let assembly = read_json(&dir.join("assembly.json"))?;
+    let has_pooled_phases = assembly["pooled_or_heteroplasmic"]["phase_blocks"]
+        .as_array()
+        .is_some_and(|blocks| !blocks.is_empty());
     let evidence = read_json(&dir.join("evidence.json"))?;
     let mut linear = read_json(&dir.join("linearization.json"))?;
     // the graph evidence, molecules and the unified graph are about
@@ -5183,7 +5186,9 @@ fn assemble_organelle(
     // by the model on a tie or a split.
     // a single molecule's gap between the ends of its longest anchor, from the reads across it
     // where the graph laid it otherwise (`span_fill`); before the polish, which then sees it
-    let span_fill = if cfg.read_type == ReadType::Hifi && dir.join("molecules.fasta").exists() {
+    // The legacy edits vote on spans independently. On a resolved pool that
+    // could replace a phased allele with a different individual's allele.
+    let span_fill = if !has_pooled_phases && cfg.read_type == ReadType::Hifi && dir.join("molecules.fasta").exists() {
         let span_guard = StageGuard::start("span_fill");
         let anchors = crate::span_fill::anchors_of(&graph, &linear)?;
         let molecules_fa = dir.join("molecules.fasta");
@@ -5216,7 +5221,7 @@ fn assemble_organelle(
     } else {
         None
     };
-    let homopolymer_polish = if cfg.read_type == ReadType::Hifi
+    let homopolymer_polish = if !has_pooled_phases && cfg.read_type == ReadType::Hifi
         && (assembly["uncorrected_shallow"].as_bool() == Some(true)
             || (assembly["corrected_reads"].is_string()
                 && assembly["node_depth"].as_f64().is_some_and(|d| d < SHALLOW_CORRECTED_MAX_DEPTH)))
@@ -5262,7 +5267,7 @@ fn assemble_organelle(
     };
     // stretches most of the reads hold otherwise (`tile_polish`): a low-count path through a short
     // repeat at a fallback k or node threshold, which neither of the above sees
-    let tile_polish = if cfg.read_type == ReadType::Hifi && dir.join("molecules.fasta").exists() {
+    let tile_polish = if !has_pooled_phases && cfg.read_type == ReadType::Hifi && dir.join("molecules.fasta").exists() {
         let tile_guard = StageGuard::start("tile_polish");
         let molecules_fa = dir.join("molecules.fasta");
         let before = dir.join("molecules.pretile.fasta");
@@ -5655,6 +5660,9 @@ fn assemble_organelle(
     if let Some(pooled) = assembly.get("pooled_or_heteroplasmic") {
         log("allelic bubbles suggest pooled or heteroplasmic reads; see assembly-report.txt");
         report["pooled_or_heteroplasmic"] = pooled.clone();
+        if has_pooled_phases {
+            report["pooled_or_heteroplasmic"]["unphased_polishing_skipped"] = json!(true);
+        }
     }
     let timing = overall_guard.finish();
     report["elapsed_seconds"] = json!(timing.elapsed_seconds);

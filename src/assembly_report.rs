@@ -110,6 +110,9 @@ fn pooled(assembly: &Path, report: &Value, out: &mut impl Write) -> io::Result<(
         }
         fasta.flush()?;
         writeln!(out, "Read-backed phase blocks\t{} ({NAME}; original read witnesses in assembly.json)", blocks.len())?;
+        if report["unphased_polishing_skipped"].as_bool() == Some(true) {
+            writeln!(out, "Unphased consensus edits skipped to preserve linked alleles.")?;
+        }
     }
     Ok(())
 }
