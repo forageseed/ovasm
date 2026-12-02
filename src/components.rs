@@ -19,16 +19,18 @@
 //! The thresholds were set on cases whose published genomes had been seen (see
 //! `ComponentParams`); they are not validated on unseen data.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::evidence::parse_gfa;
 use crate::panel::{sequence_genes, Panel, PanelParams};
+use crate::seed_detect_cli::first_round::{ComponentSignal, ShortGuard};
 
 /// The factors come from graphs whose published genomes had been seen (v3 holdout and two
 /// later Oatk species, reads pooled from seeds and depth clusters), not from unseen data.
@@ -413,11 +415,23 @@ pub struct ComponentReport {
     pub read_origin_status: Option<&'static str>,
     /// Source competition can prevent target assignment without excluding sequence.
     pub target_assignment: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cross_kingdom: Option<GuardEvidence>,
+}
+
+#[derive(Serialize)]
+struct GuardEvidence {
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_depth_ratio: Option<f64>,
+    #[serde(flatten)]
+    signal: ComponentSignal,
 }
 
 /// File name, beside the report, of the components the safety net removed
 /// (`ComponentParams::gene_free_safety_net`).
 pub const EXCLUDED_GFA: &str = "components.excluded.gfa";
+pub(crate) const EXCLUDED_BINS: &str = "components.excluded.bins";
 #[derive(Serialize)]
 
 pub struct ComponentsReport {
@@ -444,6 +458,8 @@ pub struct ComponentsReport {
     /// `EXCLUDED_GFA` when the safety net removed a component.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excluded_gfa: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    guard_bins: BTreeMap<String, String>,
     pub components: Vec<ComponentReport>,
     pub elapsed_seconds: f64,
     pub cpu_seconds: Option<f64>,
@@ -483,6 +499,10 @@ fn components_of(segments: usize, links: &[(usize, usize)]) -> Vec<Vec<usize>> {
 /// The GFA without the removed segments and every line that names one (links, containments,
 /// jumps, paths); the other lines as they were. Returns the text and the non-S lines left out.
 fn filter_gfa(text: &str, removed: &FxHashSet<&str>) -> (String, usize) {
+    filter_gfa_with_walks(text, removed, false)
+}
+
+fn filter_gfa_with_walks(text: &str, removed: &FxHashSet<&str>, walk_records: bool) -> (String, usize) {
     if removed.is_empty() {
         return (text.to_string(), 0);
     }
@@ -506,6 +526,7 @@ fn filter_gfa(text: &str, removed: &FxHashSet<&str>) -> (String, usize) {
                     .split([',', ';'])
                     .any(|s| gone(s.trim_end_matches(['+', '-'])))
             }),
+            Some("W") if walk_records => f.get(6).is_some_and(|steps| steps.split(['<', '>']).any(gone)),
             _ => false,
         };
         if drop {
@@ -515,6 +536,48 @@ fn filter_gfa(text: &str, removed: &FxHashSet<&str>) -> (String, usize) {
         }
     }
     (out, dropped)
+}
+
+fn protect_physical_tracks(text: &str, names: &[String], links: &mut Vec<(usize, usize)>) {
+    let ids: FxHashMap<_, _> = names.iter().enumerate().map(|(i, name)| (name.as_str(), i)).collect();
+    let mut add = |names: &mut dyn Iterator<Item = &str>| {
+        let mut prior = None;
+        for name in names {
+            let next = ids.get(name).copied();
+            if let (Some(a), Some(b)) = (prior, next) { links.push((a, b)); }
+            prior = next;
+        }
+    };
+    for line in text.lines() {
+        let f: Vec<_> = line.split('\t').collect();
+        match f.first().copied() {
+            Some("C" | "J") if f.len() > 3 => add(&mut [f[1], f[3]].into_iter()),
+            Some("P") if f.len() > 2 => add(&mut f[2].split([',', ';']).map(|s| s.trim_end_matches(['+', '-']))),
+            Some("W") if f.len() > 6 => add(&mut f[6].split(['<', '>']).filter(|s| !s.is_empty())),
+            _ => {}
+        }
+    }
+}
+
+fn guard_call(signal: &ComponentSignal, target_gene: bool, ratio: Option<f64>) -> &'static str {
+    if signal.host_marker || target_gene {
+        "host_evidence"
+    } else if signal.conflict {
+        "ambiguous_foreign_evidence"
+    } else if signal.foreign_source.is_none() {
+        "no_foreign_evidence"
+    } else if let Some(ratio) = ratio.filter(|r| r.is_finite() && *r > 0.0) {
+        let distinct_depth = !(0.5..=2.0).contains(&ratio);
+        if signal.independent_foreign_families || signal.strongest_foreign_bp >= 600
+            || (distinct_depth && signal.strongest_foreign_bp >= 300)
+        {
+            "foreign_component"
+        } else {
+            "insufficient_foreign_evidence_at_component_depth"
+        }
+    } else {
+        "no_depth_against_host_component"
+    }
 }
 
 pub fn run(
@@ -540,6 +603,14 @@ pub fn run_with_other(
     out_json: &Path,
     other_words: Option<&FxHashSet<u64>>,
 ) -> Result<ComponentsReport> {
+    run_with_short_guard(gfa, organelle, panel, p, out_gfa, out_json, other_words, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_short_guard(
+    gfa: &Path, organelle: &str, panel: &Panel, p: &ComponentParams,
+    out_gfa: &Path, out_json: &Path, other_words: Option<&FxHashSet<u64>>, guard: Option<&ShortGuard>,
+) -> Result<ComponentsReport> {
     let stage_guard = crate::metrics::StageGuard::start("components");
     let target_is_mito = match organelle {
         "mitochondrion" => true,
@@ -561,7 +632,8 @@ pub fn run_with_other(
             .and_then(|t| crate::unify::depth(t, g.seqs[s].len()))
             .map(|d| d.0)
     };
-    let links: Vec<(usize, usize)> = g.links.iter().map(|&(a, b)| (a.0, b.0)).collect();
+    let mut links: Vec<(usize, usize)> = g.links.iter().map(|&(a, b)| (a.0, b.0)).collect();
+    if guard.is_some() { protect_physical_tracks(&text, &g.names, &mut links); }
     let parts = components_of(g.names.len(), &links);
     // one stretch is a gene on assembled sequence, which holds each gene once
     let ip = PanelParams {
@@ -622,6 +694,12 @@ pub fn run_with_other(
         genes.push((target.gene_segments, other.gene_segments));
     }
     let (reference, calls) = decide(&stats, p);
+    let mut signals = guard.map(|guard| parts.iter().map(|part| {
+        guard.signal(organelle, part.iter().map(|&s| (g.names[s].as_str(), g.seqs[s].as_slice())))
+    }).collect::<Vec<_>>());
+    let guard_depth = signals.as_ref().and_then(|signals| signals.iter().zip(&stats)
+        .filter(|(signal, stat)| signal.host_target_marker && stat.depth.is_some_and(|d| d.is_finite() && d > 0.0))
+        .max_by_key(|(_, stat)| (stat.target_genes, stat.length)).and_then(|(_, stat)| stat.depth));
     let mut read_origin_input = None;
     let origins: Vec<SegmentOrigin> = if let Some(path) = &p.read_origins {
         let evidence: ReadOrigins = serde_json::from_str(&fs::read_to_string(path)?)?;
@@ -662,6 +740,7 @@ pub fn run_with_other(
     let reference_depth = reference.and_then(|r| stats[r].depth);
     let mut removed: FxHashSet<&str> = FxHashSet::default();
     let mut components = Vec::new();
+    let mut signals = signals.take().map(Vec::into_iter);
     for (id, (((part, stat), (target_genes, other_genes)), &(kept, reason))) in
         parts.iter().zip(&stats).zip(genes).zip(&calls).enumerate()
     {
@@ -706,7 +785,7 @@ pub fn run_with_other(
             Some("incomplete_nuclear_coverage")
         };
         // A marker-bearing target or any compatible/unresolved original read vetoes removal.
-        let (kept, reason) = if periodic_model_applies
+        let (mut kept, mut reason) = if periodic_model_applies
             && nuclear_only
             && target_genes.is_empty()
             && other_genes.is_empty()
@@ -715,6 +794,19 @@ pub fn run_with_other(
         } else {
             (kept, reason)
         };
+        let cross_kingdom = signals.as_mut().and_then(Iterator::next).map(|signal| {
+            if guard.is_some_and(|guard| guard.guard_only) {
+                (kept, reason) = (true, "short_guard_only");
+            }
+            let ratio = stat.depth.zip(guard_depth).map(|(depth, reference)| depth / reference);
+            let status = guard_call(&signal, !target_genes.is_empty(), ratio);
+            if status == "foreign_component" {
+                (kept, reason) = (false, "cross_kingdom_foreign_component");
+            } else if signal.host_target_marker && !kept && read_origin_status != Some("nuclear_context_only") {
+                (kept, reason) = (true, "cross_kingdom_host_protected");
+            }
+            GuardEvidence { status, host_depth_ratio: ratio.filter(|r| r.is_finite()), signal }
+        });
         if !kept {
             removed.extend(part.iter().map(|&s| g.names[s].as_str()));
         }
@@ -752,6 +844,7 @@ pub fn run_with_other(
             read_origin_evidence,
             read_origin_status,
             target_assignment,
+            cross_kingdom,
         });
     }
     for (path, assignment) in [
@@ -767,22 +860,41 @@ pub fn run_with_other(
             fs::write(path, filter_gfa(&text, &omit).0)?;
         }
     }
-    let (filtered, removed_lines) = filter_gfa(&text, &removed);
+    let (filtered, removed_lines) = filter_gfa_with_walks(&text, &removed, guard.is_some());
     fs::create_dir_all(out_gfa.parent().unwrap_or(Path::new(".")))?;
     fs::write(out_gfa, filtered)?;
     // the safety net's removed components, kept apart for whoever wants to look at them
-    let excluded_gfa = if p.gene_free_safety_net && !removed.is_empty() {
+    let excluded_gfa = if (p.gene_free_safety_net || guard.is_some()) && !removed.is_empty() {
         let kept_segments: FxHashSet<&str> = components
             .iter()
             .filter(|c| c.kept)
             .flat_map(|c| c.segments.iter().map(String::as_str))
             .collect();
         let path = out_json.with_file_name(EXCLUDED_GFA);
-        fs::write(&path, filter_gfa(&text, &kept_segments).0)?;
+        fs::write(&path, filter_gfa_with_walks(&text, &kept_segments, guard.is_some()).0)?;
         Some(EXCLUDED_GFA.to_string())
     } else {
         None
     };
+    let mut guard_bins = BTreeMap::new();
+    if guard.is_some_and(|guard| guard.export_bins) {
+        let mut grouped = BTreeMap::<&str, FxHashSet<&str>>::new();
+        for component in &components {
+            if let Some(source) = component.cross_kingdom.as_ref()
+                .filter(|e| e.status == "foreign_component").and_then(|e| e.signal.foreign_source.as_deref())
+            {
+                grouped.entry(source).or_default().extend(component.segments.iter().map(String::as_str));
+            }
+        }
+        let dir = out_json.with_file_name(EXCLUDED_BINS);
+        for (source, included) in grouped {
+            fs::create_dir_all(&dir)?;
+            let file = format!("{source}.gfa");
+            let omitted = g.names.iter().map(String::as_str).filter(|s| !included.contains(s)).collect();
+            fs::write(dir.join(&file), filter_gfa_with_walks(&text, &omitted, true).0)?;
+            guard_bins.insert(source.to_owned(), format!("{EXCLUDED_BINS}/{file}"));
+        }
+    }
     let sum = |kept: bool, f: &dyn Fn(&ComponentReport) -> usize| -> usize {
         components.iter().filter(|c| c.kept == kept).map(f).sum()
     };
@@ -806,6 +918,7 @@ pub fn run_with_other(
         removed_length: sum(false, &|c| c.length),
         removed_lines,
         excluded_gfa,
+        guard_bins,
         components,
         elapsed_seconds: 0.0,
         cpu_seconds: None,
@@ -1109,6 +1222,19 @@ mod tests {
         let parts = components_of(6, &[(4, 1), (1, 2), (5, 5)]);
         assert_eq!(parts, vec![vec![0], vec![1, 2, 4], vec![3], vec![5]]);
         assert!(components_of(0, &[]).is_empty());
+    }
+
+    #[test]
+    fn short_guard_honours_path_walk_and_graph_junction_records() {
+        let names = ["host", "insert", "path_link", "walk_link", "free"].map(String::from);
+        let text = "C\thost\t+\tinsert\t+\t0\t5M\nP\tp\tinsert+,path_link-\t*\nW\ts\t0\tchr\t0\t10\t>path_link<walk_link\n";
+        let mut links = Vec::new();
+        protect_physical_tracks(text, &names, &mut links);
+        assert_eq!(components_of(names.len(), &links), [vec![0, 1, 2, 3], vec![4]]);
+        let removed = FxHashSet::from_iter(["walk_link"]);
+        let (kept, dropped) = filter_gfa_with_walks(text, &removed, true);
+        assert_eq!(dropped, 1);
+        assert!(!kept.contains("\nW\t"));
     }
 
     #[test]

@@ -120,7 +120,7 @@ struct BoundManifest {
     provenance: Provenance,
     scope: String,
     records: Vec<(Vec<u8>, usize, Declaration)>,
-    guard: bool,
+    guard: Option<guard_flanks::Mode>,
 }
 
 fn bind_manifest(path: &Path, bait: &BaitSet, schema: &str, label: &str) -> Result<BoundManifest> {
@@ -129,8 +129,12 @@ fn bind_manifest(path: &Path, bait: &BaitSet, schema: &str, label: &str) -> Resu
     let bytes = std::fs::read(&path)?;
     let manifest: Manifest = serde_json::from_slice(&bytes)
         .with_context(|| format!("invalid {label} manifest {}", path.display()))?;
-    let guard = schema == EXCLUSION_SCHEMA && manifest.schema == GUARD_EXCLUSION_SCHEMA;
-    ensure!(manifest.schema == schema || guard, "unsupported {label} schema {:?}", manifest.schema);
+    let guard = match (schema, manifest.schema.as_str()) {
+        (EXCLUSION_SCHEMA, GUARD_EXCLUSION_SCHEMA) => Some(guard_flanks::Mode::Hifi),
+        (EXCLUSION_SCHEMA, GUARD_EXCLUSION_ONT_SCHEMA) => Some(guard_flanks::Mode::Ont),
+        _ => None,
+    };
+    ensure!(manifest.schema == schema || guard.is_some(), "unsupported {label} schema {:?}", manifest.schema);
     ensure!(!manifest.scope.trim().is_empty(), "{label} requires a scope");
     ensure!(!manifest.records.is_empty(), "{label} manifest has no records");
 
@@ -285,10 +289,12 @@ impl Admission {
 
 const EXCLUSION_SCHEMA: &str = "ovasm.read-source-exclusions.v1";
 pub(crate) const GUARD_EXCLUSION_SCHEMA: &str = "ovasm.read-source-exclusions.guard.v1";
+pub(crate) const GUARD_EXCLUSION_ONT_SCHEMA: &str = "ovasm.read-source-exclusions.guard-ont.v1";
 
 struct GuardPlan {
     mitochondrial_target: usize,
     roots: FxHashMap<Vec<u8>, String>,
+    mode: guard_flanks::Mode,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -366,10 +372,10 @@ impl Exclusions {
                 flank_review: None, foreign_intervals: Vec::new(),
             });
         }
-        let guard = if bound.guard {
+        let guard = if let Some(mode) = bound.guard {
             let mitochondrial_target = bait.targets.iter().position(|target| target.name == "mitochondrion");
             mitochondrial_target.filter(|&t| targets & (1 << t) != 0)
-                .map(|t| Self::bind_guard(t, &originals, &mut records)).transpose()?
+                .map(|t| Self::bind_guard(t, &originals, &mut records, mode)).transpose()?
         } else {
             None
         };
@@ -379,6 +385,7 @@ impl Exclusions {
 
     fn bind_guard(
         target: usize, originals: &FxHashMap<Vec<u8>, ExcludedOriginal>, records: &mut [ExcludedRecord],
+        mode: guard_flanks::Mode,
     ) -> Result<GuardPlan> {
         let first = &records[0].declaration.provenance;
         let file = first.path.clone();
@@ -425,17 +432,36 @@ impl Exclusions {
             "competition audit changed after guard manifest validation");
         ensure!(records.iter().filter(|row| row.target == target).all(|row| !row.foreign_intervals.is_empty()),
             "a mitochondrial guard exclusion is missing its original foreign intervals");
-        Ok(GuardPlan { mitochondrial_target: target, roots })
+        Ok(GuardPlan { mitochondrial_target: target, roots, mode })
     }
 
     pub(crate) fn guard_target(&self) -> Option<usize> {
-        self.guard.as_ref().map(|guard| guard.mitochondrial_target)
+        // ONT outer rounds can still use this round's corrected reads as bait.
+        // Their rescue runs only on the last actually used pool.
+        self.guard.as_ref().filter(|guard| guard.mode == guard_flanks::Mode::Hifi)
+            .map(|guard| guard.mitochondrial_target)
     }
 
     /// Apply after the last ordinary recruitment pass, before output caps. The
     /// source mask remains in effect for bait growth and all other rescue paths.
     pub(crate) fn admit_guard_flanks(
         &mut self, inputs: &[PathBuf], pool: &Path, partial: &Path,
+    ) -> Result<TargetCounts> {
+        self.review_flanks(inputs, pool, partial, None, None)
+    }
+
+    pub(crate) fn admit_selected_ont_flanks(
+        &mut self, inputs: &[PathBuf], pool: &Path, partial: &Path, guarded_pool: &Path,
+        extra_bases: Option<u64>,
+    ) -> Result<TargetCounts> {
+        ensure!(self.guard.as_ref().is_none_or(|guard| guard.mode == guard_flanks::Mode::Ont),
+            "the final ONT flank review requires ONT exclusion evidence");
+        self.review_flanks(inputs, pool, partial, Some(guarded_pool), extra_bases)
+    }
+
+    fn review_flanks(
+        &mut self, inputs: &[PathBuf], pool: &Path, partial: &Path, guarded_pool: Option<&Path>,
+        extra_bases: Option<u64>,
     ) -> Result<TargetCounts> {
         let Some(guard) = &self.guard else { return Ok(TargetCounts::default()) };
         let target = guard.mitochondrial_target;
@@ -444,7 +470,9 @@ impl Exclusions {
             for &i in &entry.rows {
                 let row = &mut self.records[i];
                 if row.target != target { continue; }
-                if row.organelle_match_passes.is_empty() && row.partial_match_passes.is_empty() {
+                if guard.mode == guard_flanks::Mode::Hifi
+                    && row.organelle_match_passes.is_empty() && row.partial_match_passes.is_empty()
+                {
                     row.flank_review = Some(guard_flanks::Assessment {
                         decision: "no_ordinary_mitochondrial_match", strongest: None,
                     });
@@ -457,7 +485,7 @@ impl Exclusions {
         let mut summary = GuardSummary { mitochondrial_backbone_root_reads: 0,
             mitochondrial_backbone_linked_reads: 0, admitted_reads_before_output_caps: 0 };
         if !review.is_empty() {
-            let backbone = guard_flanks::Backbone::from_pools(&guard.roots, pool, partial,
+            let backbone = guard_flanks::Backbone::from_pools(&guard.roots, pool, partial, guard.mode,
                 |id| self.originals.get(id).is_some_and(|entry| entry.mask & (1 << target) != 0))?;
             summary.mitochondrial_backbone_root_reads = backbone.root_reads;
             summary.mitochondrial_backbone_linked_reads = backbone.linked_reads;
@@ -468,7 +496,11 @@ impl Exclusions {
                     });
                 }
             } else {
-                let mut writer = BufWriter::new(OpenOptions::new().append(true).open(pool)?);
+                let mut writer = if guarded_pool.is_none() {
+                    Some(BufWriter::new(OpenOptions::new().append(true).open(pool)?))
+                } else {
+                    None
+                };
                 let (batches, reader) = crate::replay::source_batches(inputs);
                 let reviewed = (|| -> Result<()> {
                     for batch in &batches {
@@ -480,17 +512,28 @@ impl Exclusions {
                             ensure!(digest(&read.seq) == row.declaration.sequence_sha256
                                 && read.qual.as_deref().map(digest) == row.declaration.quality_sha256,
                                 "guard flank review original bytes or qualities changed");
-                            let assessment = backbone.evaluate(&read.seq, &row.foreign_intervals);
+                            let mut assessment = backbone.evaluate(&read.seq, &row.foreign_intervals);
+                            let bases = read.seq.len() as u64;
+                            if assessment.admitted() && extra_bases.is_some_and(|limit| bases > limit.saturating_sub(counts.bases)) {
+                                assessment.decision = "linked_host_flank_but_base_cap";
+                            }
                             if assessment.admitted() {
-                                write_rec(&mut writer, read)?;
+                                if let Some(output) = guarded_pool.filter(|_| writer.is_none()) {
+                                    // Keep the selected round's FASTQ as evidence of the
+                                    // veto. Open a separate assembly pool on first rescue.
+                                    let mut file = OpenOptions::new().append(true).create_new(true).open(output)?;
+                                    std::io::copy(&mut BufReader::new(File::open(pool)?), &mut file)?;
+                                    writer = Some(BufWriter::new(file));
+                                }
+                                write_rec(writer.as_mut().expect("open guarded pool"), read)?;
                                 counts.reads += 1;
-                                counts.bases += read.seq.len() as u64;
+                                counts.bases += bases;
                             }
                             row.flank_review = Some(assessment);
                         }
                     }
                     ensure!(review.is_empty(), "a guarded original is missing from the flank review input");
-                    writer.flush()?;
+                    if let Some(writer) = &mut writer { writer.flush()?; }
                     Ok(())
                 })();
                 drop(batches);

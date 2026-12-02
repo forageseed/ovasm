@@ -1,4 +1,5 @@
-//! Optional cross-lineage competition on original long reads.
+//! Optional cross-lineage competition on original reads and assembled components.
+mod collinear;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -10,7 +11,8 @@ use rustc_hash::FxHashMap;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::panel::{genetic_code, residue_code, STOP};
+use crate::panel::{genetic_code, residue_code, Panel, STOP};
+use crate::seed_detect::Profile;
 use crate::seeddb::Lineage;
 
 use super::super::{translate::Codons, Pack, Profiles, ProteinRole};
@@ -24,6 +26,8 @@ const WORD_MASK: u64 = (1 << (5 * WORD)) - 1;
 const MAX_UNSUPPORTED_BP: usize = 66;
 const MIN_COVERED_BP: usize = 99;
 const STRONG_SINGLE_BP: usize = 300;
+const MIN_SHORT_LOCUS_BP: usize = 63;
+const STRONG_SHORT_LOCUS_BP: usize = 105;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
@@ -106,12 +110,13 @@ impl Decision {
 pub(super) struct Index {
     markers: Vec<Marker>,
     words: FxHashMap<u64, Vec<usize>>,
+    collinear: Option<collinear::WordIndex>,
     translations: Vec<Translation>,
     host: Lineage,
 }
 
 impl Index {
-    pub(super) fn new(profiles: &Profiles, decoys: &Pack, host: Lineage, primary_code: u8) -> Result<Self> {
+    pub(super) fn new(profiles: &Profiles, decoys: &Pack, host: Lineage, primary_code: u8, noisy: bool) -> Result<Self> {
         ensure!(decoys.genetic_code == 11 && !decoys.families.is_empty(),
             "the bacterial competition layer needs table 11 and at least one decoy family");
         let mut codes = BTreeSet::from([1u8, 2, 4, 5, 11, primary_code]);
@@ -122,7 +127,8 @@ impl Index {
             *by_table.entry(genetic_code(code)?).or_default() |= bit;
         }
         let translations = by_table.into_iter().map(|(table, mask)| Translation { codons: Codons::new(table), mask }).collect();
-        let mut index = Self { markers: Vec::new(), words: FxHashMap::default(), translations, host };
+        let mut index = Self { markers: Vec::new(), words: FxHashMap::default(), translations, host,
+            collinear: noisy.then(collinear::WordIndex::default) };
         for (name, profile) in &profiles.0 {
             let lineage = Lineage::from_name(name).context("unknown competition profile")?;
             let mask = profile.genetic_codes.iter().filter_map(|c| code_bits.get(c)).fold(0, |a, b| a | b);
@@ -139,6 +145,7 @@ impl Index {
                 family.representatives.iter().map(|r| r.sequence.as_str()))?;
         }
         index.words.retain(|_, payload| payload.len() <= 24);
+        if let Some(words) = &mut index.collinear { words.finish(); }
         ensure!(!index.words.is_empty(), "cross-kingdom competition has no informative protein words");
         Ok(index)
     }
@@ -149,6 +156,9 @@ impl Index {
         for sequence in reps {
             let aa = sequence.bytes().map(residue_code).collect::<Option<Vec<_>>>()
                 .with_context(|| format!("nonstandard residue in competition family {family}"))?;
+            if codes != 0 {
+                if let Some(index) = &mut self.collinear { index.add(marker, &aa); }
+            }
             for word in aa.windows(WORD) {
                 let diversity = word.iter().fold(0u32, |mask, aa| mask | (1 << aa)).count_ones();
                 if diversity >= 4 {
@@ -156,7 +166,7 @@ impl Index {
                 }
             }
         }
-        if !keys.is_empty() && codes != 0 {
+        if codes != 0 && (!keys.is_empty() || self.collinear.is_some()) {
             self.markers.push(Marker { source, family: family.into(), codes });
             for key in keys {
                 self.words.entry(key).or_default().push(marker);
@@ -166,6 +176,23 @@ impl Index {
     }
 
     pub(super) fn scan(&self, read: &[u8]) -> Decision {
+        self.decide(self.exact_loci(read, MIN_COVERED_BP))
+    }
+
+    pub(super) fn scan_ont(&self, read: &[u8]) -> Decision {
+        match self.collinear.as_ref().and_then(|index| index.scan(read, &self.translations, &self.markers)) {
+            Some(loci) => self.decide(loci),
+            None => Decision { conflicts: true, ..Decision::default() },
+        }
+    }
+
+    pub(super) fn scan_short(&self, read: &[u8]) -> Decision {
+        // Keep one conservative mate-level call and unassigned winning loci for
+        // the fragment vote. The mate coordinates are never concatenated.
+        self.decide_with(self.exact_loci(read, MIN_SHORT_LOCUS_BP), STRONG_SHORT_LOCUS_BP)
+    }
+
+    fn exact_loci(&self, read: &[u8], min_covered_bp: usize) -> Vec<Locus> {
         let mut loci = Vec::new();
         let mut open = FxHashMap::<usize, Locus>::default();
         for table in &self.translations {
@@ -175,7 +202,7 @@ impl Index {
                     let mut length = 0usize;
                     let mut add = |mut locus: Locus| {
                         let span = locus.end - locus.start;
-                        if locus.covered < MIN_COVERED_BP || 2 * locus.covered < span {
+                        if locus.covered < min_covered_bp || 2 * locus.covered < span {
                             return;
                         }
                         if reverse {
@@ -212,10 +239,14 @@ impl Index {
                 }
             }
         }
-        self.decide(loci)
+        loci
     }
 
-    fn decide(&self, mut loci: Vec<Locus>) -> Decision {
+    fn decide(&self, loci: Vec<Locus>) -> Decision {
+        self.decide_with(loci, STRONG_SINGLE_BP)
+    }
+
+    fn decide_with(&self, mut loci: Vec<Locus>, strong_single_bp: usize) -> Decision {
         loci.sort_unstable_by_key(|hit| (Reverse(hit.covered), hit.start, hit.end, hit.marker));
         let mut winners: Vec<Locus> = Vec::new();
         for &hit in &loci {
@@ -250,7 +281,7 @@ impl Index {
         let candidate = source(best);
         let conflicts = winners.iter().copied().any(|h| source(h) != candidate);
         let two = winners.iter().copied().any(|other| source(other) == candidate && independent(best, other));
-        let strong = best.covered >= STRONG_SINGLE_BP && 3 * best.covered >= 2 * (best.end - best.start);
+        let strong = best.covered >= strong_single_bp && 3 * best.covered >= 2 * (best.end - best.start);
         let winner = (!conflicts && (candidate.is_host(self.host) || two || strong)).then_some(candidate);
         Decision { winner, conflicts, loci: winners, ..Decision::default() }
     }
@@ -261,6 +292,117 @@ impl Index {
             json!({"source": marker.source.label(), "family": marker.family,
                    "read_interval": [hit.start, hit.end], "covered_bp": hit.covered})
         }).collect()
+    }
+
+    fn short_fragment(&self, decisions: &[&Decision]) -> (Option<Source>, bool) {
+        let Some(source) = decisions.iter().find_map(|call| call.loci.first()
+            .map(|hit| self.markers[hit.marker].source)) else {
+            return (None, decisions.iter().any(|call| call.conflicts));
+        };
+        let conflict = decisions.iter().any(|call| call.conflicts || call.loci.iter()
+            .any(|hit| self.markers[hit.marker].source != source));
+        if conflict {
+            return (None, true);
+        }
+        let consistent_mates = decisions.len() == 2 && decisions.iter().all(|call| !call.loci.is_empty());
+        let winner = (consistent_mates || decisions.iter().any(|call| call.winner == Some(source))).then_some(source);
+        (winner, false)
+    }
+}
+
+/// Exact assembled-sequence competition for the opt-in short-read graph pass.
+pub(crate) struct ShortGuard {
+    index: Index,
+    pub(crate) export_bins: bool,
+    pub(crate) guard_only: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ComponentAnchor {
+    pub(crate) segment: String,
+    pub(crate) source: String,
+    family: String,
+    interval: [usize; 2],
+    covered_bp: usize,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ComponentSignal {
+    pub(crate) host_marker: bool,
+    pub(crate) host_target_marker: bool,
+    pub(crate) conflict: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) foreign_source: Option<String>,
+    pub(crate) independent_foreign_families: bool,
+    pub(crate) strongest_foreign_bp: usize,
+    anchors: Vec<ComponentAnchor>,
+}
+
+impl ShortGuard {
+    pub(crate) fn load(
+        library: &Path, host: Lineage, code: Option<u8>, export_bins: bool, guard_only: bool,
+    ) -> Result<(Self, Option<Panel>)> {
+        let decoded = super::load_library_with_decoys(library, None, true)?;
+        let profiles = decoded.protein_profiles.as_ref().context("cross-kingdom competition needs lineage profiles")?;
+        let primary_code = profiles.translation_code(host, code)?;
+        let index = Index::new(profiles, decoded.bacterial_decoys.as_ref().context("missing bacterial decoys")?,
+            host, primary_code, false)?;
+        // A lineage without an embedded panel still needs an ordinary graph
+        // gene report. Its V5 host proteins supply the annotation only.
+        let panel = if guard_only {
+            use std::fmt::Write as _;
+            let profile = profiles.0.get(host.name()).context("missing host protein profile")?;
+            let mut fasta = String::new();
+            for family in &profile.families {
+                let class = match family.target.as_str() {
+                    "mitochondrion" => "mito",
+                    "plastid" => "plastid",
+                    _ => continue,
+                };
+                for (i, rep) in family.representatives.iter().enumerate() {
+                    writeln!(&mut fasta, ">{class}|{}|rep{i}\n{}", family.id, rep.sequence)?;
+                }
+            }
+            Some(Panel::parse(&fasta, 6, &[])?.with_code(primary_code)?)
+        } else {
+            None
+        };
+        Ok((Self { index, export_bins, guard_only }, panel))
+    }
+
+    pub(crate) fn signal<'a>(
+        &self, organelle: &str, segments: impl Iterator<Item = (&'a str, &'a [u8])>,
+    ) -> ComponentSignal {
+        let target = Source::from_target(self.index.host, organelle);
+        let mut loci = Vec::<(&str, Locus)>::new();
+        let mut conflict = false;
+        for (segment, seq) in segments {
+            let call = self.index.scan(seq);
+            conflict |= call.conflicts;
+            loci.extend(call.loci.into_iter().map(|locus| (segment, locus)));
+        }
+        let source = |hit: Locus| self.index.markers[hit.marker].source;
+        let host_marker = loci.iter().any(|&(_, hit)| source(hit).is_host(self.index.host));
+        let host_target_marker = loci.iter().any(|&(_, hit)| Some(source(hit)) == target);
+        let foreign: Vec<_> = loci.iter().copied().filter(|&(_, hit)| !source(hit).is_host(self.index.host)).collect();
+        let foreign_type = foreign.first().map(|&(_, hit)| source(hit));
+        conflict |= foreign.iter().any(|&(_, hit)| Some(source(hit)) != foreign_type);
+        let foreign_source = (!conflict && !host_marker).then_some(foreign_type).flatten().map(Source::label);
+        let independent_foreign_families = foreign_source.is_some() && foreign.iter().enumerate().any(|(i, &(seg, a))| {
+            foreign[..i].iter().any(|&(other, b)| (seg != other || a.disjoint(b))
+                && self.index.markers[a.marker].family != self.index.markers[b.marker].family)
+        });
+        let strongest_foreign_bp = foreign.iter().map(|&(_, hit)| hit)
+            .filter(|hit| 3 * hit.covered >= 2 * (hit.end - hit.start)).map(|hit| hit.covered).max().unwrap_or(0);
+        let anchors = loci.into_iter().map(|(segment, hit)| ComponentAnchor {
+            segment: segment.to_owned(),
+            source: source(hit).label(),
+            family: self.index.markers[hit.marker].family.clone(),
+            interval: [hit.start, hit.end],
+            covered_bp: hit.covered,
+        }).collect();
+        ComponentSignal { host_marker, host_target_marker, conflict, foreign_source,
+            independent_foreign_families, strongest_foreign_bp, anchors }
     }
 }
 
@@ -276,6 +418,7 @@ pub(super) struct Output {
     bins: BTreeMap<String, BufWriter<File>>,
     counts: BTreeMap<String, usize>,
     rejections: Vec<Rejection>,
+    short_vetoes: usize,
     export_bins: bool,
 }
 
@@ -284,7 +427,7 @@ impl Output {
         fs::create_dir(out)?;
         if export_bins { fs::create_dir(out.join("buckets"))?; }
         Ok(Self { decisions: BufWriter::new(File::create(out.join("guard-decisions.jsonl"))?),
-            bins: BTreeMap::new(), counts: BTreeMap::new(), rejections: Vec::new(), export_bins })
+            bins: BTreeMap::new(), counts: BTreeMap::new(), rejections: Vec::new(), short_vetoes: 0, export_bins })
     }
 
     pub(super) fn observe(&mut self, out: &Path, index: &Index, record: &Record, decision: &Decision) -> Result<()> {
@@ -310,12 +453,16 @@ impl Output {
         }))?;
         writeln!(self.decisions)?;
         if excluded { self.rejections.push(declaration); }
+        self.bin(out, &label, record)
+    }
+
+    fn bin(&mut self, out: &Path, label: &str, record: &Record) -> Result<()> {
         if self.export_bins {
-            if !self.bins.contains_key(&label) {
+            if !self.bins.contains_key(label) {
                 let file = out.join("buckets").join(format!("{label}.fasta"));
-                self.bins.insert(label.clone(), BufWriter::new(File::create(file)?));
+                self.bins.insert(label.to_owned(), BufWriter::new(File::create(file)?));
             }
-            let file = self.bins.get_mut(&label).expect("opened above");
+            let file = self.bins.get_mut(label).expect("opened above");
             file.write_all(b">")?;
             file.write_all(&record.raw_id)?;
             file.write_all(b"\n")?;
@@ -325,9 +472,43 @@ impl Output {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, out: &Path, targets: &[&str]) -> Result<()> {
+    pub(super) fn observe_short(
+        &mut self, out: &Path, index: &Index, first: (&Record, &Decision), second: Option<(&Record, &Decision)>,
+    ) -> Result<bool> {
+        let records = [Some(first), second];
+        let calls: Vec<_> = records.iter().flatten().map(|(_, call)| *call).collect();
+        let (winner, conflicts) = index.short_fragment(&calls);
+        let label = winner.map(Source::label).unwrap_or_else(||
+            if conflicts { "ambiguous".into() } else { "unassigned".into() });
+        *self.counts.entry(label.clone()).or_default() += 1;
+        let Some(source) = winner else { return Ok(false); };
+        let excluded_from_primary = !source.is_host(index.host);
+        self.short_vetoes += usize::from(excluded_from_primary);
+        let mates: Vec<_> = records.iter().flatten().map(|(record, call)| json!({
+            "read_id": record.id, "file_index": record.file_index, "ordinal": record.ordinal,
+            "loci": index.evidence(call),
+        })).collect();
+        serde_json::to_writer(&mut self.decisions, &json!({
+            "fragment_id": first.0.id, "winner": label, "excluded_from_primary": excluded_from_primary,
+            "mates": mates,
+        }))?;
+        writeln!(self.decisions)?;
+        for (record, _) in records.into_iter().flatten() { self.bin(out, &label, record)?; }
+        Ok(excluded_from_primary)
+    }
+
+    pub(super) fn finish(mut self, out: &Path, targets: &[&str], profile: Profile) -> Result<()> {
         self.decisions.flush()?;
         for file in self.bins.values_mut() { file.flush()?; }
+        if matches!(profile, Profile::Short) {
+            serde_json::to_writer_pretty(BufWriter::new(File::create(out.join("guard-report.json"))?), &json!({
+                "counts": self.counts, "bait_vetoed_fragments": self.short_vetoes, "excluded_reads": 0,
+                "bins_exported": self.bins.keys().collect::<Vec<_>>(),
+                "comparison": "mate-aware exact protein evidence; foreign fragments vetoed only as initial bait",
+            }))?;
+            return Ok(());
+        }
+        let ont = matches!(profile, Profile::Ont);
         if !self.rejections.is_empty() {
             let mut audit = std::io::BufReader::new(File::open(out.join("guard-decisions.jsonl"))?);
             use sha2::{Digest, Sha256};
@@ -339,16 +520,21 @@ impl Output {
                 "quality_sha256": record.quality_sha256, "provenance": proof,
             }))).collect();
             serde_json::to_writer(BufWriter::new(File::create(out.join(EXCLUSIONS))?), &json!({
-                "schema": crate::read_admission::GUARD_EXCLUSION_SCHEMA,
+                "schema": if ont { crate::read_admission::GUARD_EXCLUSION_ONT_SCHEMA } else { crate::read_admission::GUARD_EXCLUSION_SCHEMA },
                 "scope": "cross-kingdom first-round veto with mitochondrial flank review", "records": manifest,
             }))?;
         }
-        serde_json::to_writer_pretty(BufWriter::new(File::create(out.join("guard-report.json"))?), &json!({
+        let mut report = json!({
             "counts": self.counts, "excluded_reads": self.rejections.len(), "bins_exported": self.bins.keys().collect::<Vec<_>>(),
             "protected_host_rule": "two independent host protein loci preserve the original read",
             "excluded_reads_scope": "prescan and bait expansion; mitochondrial recruitment may admit rooted flanks",
             "comparison": "locally competing exact protein words across lineage profiles and bacterial decoys",
-        }))?;
+        });
+        if ont {
+            report["comparison"] = json!("collinear six-residue anchors across frames on the same strand and representative");
+            report["validated_use"] = json!("intended for R10 simplex; unresolved noisy loci create no veto");
+        }
+        serde_json::to_writer_pretty(BufWriter::new(File::create(out.join("guard-report.json"))?), &report)?;
         Ok(())
     }
 }
@@ -360,7 +546,7 @@ mod tests {
     fn index() -> Index {
         let plants = Source::Organelle { lineage: Lineage::Landplants, plastid: false };
         let fungi = Source::Organelle { lineage: Lineage::Fungi, plastid: false };
-        Index { host: Lineage::Landplants, translations: Vec::new(), words: FxHashMap::default(),
+        Index { host: Lineage::Landplants, translations: Vec::new(), words: FxHashMap::default(), collinear: None,
             markers: [(plants, "cox1"), (plants, "cob"), (Source::Bacteria, "cox1"),
                 (fungi, "cox1"), (fungi, "atp6"), (Source::Bacteria, "nuo")]
                 .into_iter().map(|(source, family)| Marker { source, family: family.into(), codes: 1 }).collect() }
@@ -368,6 +554,15 @@ mod tests {
 
     fn hit(marker: usize, start: usize, width: usize) -> Locus {
         Locus { marker, start, end: start + width, covered: width }
+    }
+
+    fn to_dna(protein: &str) -> Vec<u8> {
+        let acids = genetic_code(11).unwrap();
+        let bases = b"ACGT";
+        protein.bytes().flat_map(|a| {
+            let i = acids.iter().position(|&aa| aa == a).unwrap();
+            [bases[i / 16], bases[i / 4 % 4], bases[i % 4]]
+        }).collect()
     }
 
     #[test]
@@ -406,19 +601,12 @@ mod tests {
             host: Lineage::Landplants,
             markers: Vec::new(),
             words: FxHashMap::default(),
+            collinear: None,
             translations: vec![Translation { codons: Codons::new(genetic_code(11).unwrap()), mask: 1 }],
         };
         let pattern = "ARNDCEQGHILKMFPSTWYV".repeat(6);
         let second = "VYWTSPFMKLIHGQECDNRA".repeat(6);
         let outside = "MCTRVHSQKFDILNGEYWPA".repeat(6);
-        let to_dna = |protein: &str| -> Vec<u8> {
-            let acids = genetic_code(11).unwrap();
-            let bases = b"ACGT";
-            protein.bytes().flat_map(|a| {
-                let i = acids.iter().position(|&aa| aa == a).unwrap();
-                [bases[i / 16], bases[i / 4 % 4], bases[i % 4]]
-            }).collect()
-        };
         idx.add_marker(plant, "cox1", 1, [&pattern[..]].into_iter()).unwrap();
         idx.add_marker(plant, "nad1", 1, [&second[..]].into_iter()).unwrap();
         idx.add_marker(fungus, "cox1", 1, [&outside[..]].into_iter()).unwrap();
@@ -437,6 +625,46 @@ mod tests {
             let start = if read == combined { first.len() + 4 } else { second.len() + 3 };
             assert_eq!((counterpart.start, counterpart.end), (start, start + foreign_bases.len()));
         }
+    }
+
+    #[test]
+    fn ordered_short_anchors_bridge_ont_frameshifts_on_either_strand() {
+        let mut idx = Index { host: Lineage::Landplants, markers: Vec::new(), words: FxHashMap::default(),
+            collinear: Some(collinear::WordIndex::default()),
+            translations: vec![Translation { codons: Codons::new(genetic_code(11).unwrap()), mask: 1 }] };
+        let mut state = 13u64;
+        let protein: String = (0..186).map(|_| {
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+            char::from(b"ARNDCEQGHILKMFPSTWYV"[(state % 19) as usize])
+        }).collect();
+        idx.add_marker(Source::Bacteria, "cox1", 1, [protein.as_str()].into_iter()).unwrap();
+        idx.collinear.as_mut().unwrap().finish();
+        let coding = to_dna(&protein);
+        let mut query = Vec::new();
+        for (i, chunk) in coding.chunks(30).enumerate() {
+            if i > 0 { query.push(b'A'); }
+            query.extend_from_slice(chunk);
+        }
+        assert!(!idx.scan(&query).excludes(idx.host));
+        for read in [query.clone(), crate::evidence::revcomp(&query)] {
+            let call = idx.scan_ont(&read);
+            assert!(call.excludes(idx.host));
+            assert_eq!(call.loci.len(), 1);
+            assert!(call.loci[0].covered > 420 && call.loci[0].end <= read.len());
+        }
+    }
+
+    #[test]
+    fn both_mates_vote_and_any_host_or_unresolved_conflict_protects_the_fragment() {
+        let idx = index();
+        let weak_fungus = idx.decide_with(vec![hit(3, 0, 87)], STRONG_SHORT_LOCUS_BP);
+        let second_fungus = idx.decide_with(vec![hit(4, 0, 87)], STRONG_SHORT_LOCUS_BP);
+        let host = idx.decide_with(vec![hit(1, 0, 90)], STRONG_SHORT_LOCUS_BP);
+        let tie = idx.decide_with(vec![hit(1, 0, 90), hit(5, 0, 90)], STRONG_SHORT_LOCUS_BP);
+        assert_eq!(idx.short_fragment(&[&weak_fungus]), (None, false));
+        assert_eq!(idx.short_fragment(&[&weak_fungus, &second_fungus]).0.map(Source::label).as_deref(), Some("fungi.mitochondrion"));
+        assert_eq!(idx.short_fragment(&[&weak_fungus, &host]), (None, true));
+        assert_eq!(idx.short_fragment(&[&weak_fungus, &tie]), (None, true));
     }
 
 }

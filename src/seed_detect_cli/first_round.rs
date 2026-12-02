@@ -2,7 +2,7 @@
 
 pub(crate) use super::protein::first_round::{
     prepare as prepare_protein, prepare_paired as prepare_paired_protein, GUARD_EXCLUSIONS,
-    run as inspect_protein, Options as ProteinOptions, PrepareArgs,
+    run as inspect_protein, ComponentSignal, Options as ProteinOptions, PrepareArgs, ShortGuard,
 };
 
 use std::cmp::Reverse;

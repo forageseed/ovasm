@@ -3,7 +3,7 @@
 mod competition;
 mod evidence;
 
-pub(crate) use competition::EXCLUSIONS as GUARD_EXCLUSIONS;
+pub(crate) use competition::{ComponentSignal, ShortGuard, EXCLUSIONS as GUARD_EXCLUSIONS};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,7 +40,7 @@ pub(crate) struct Options {
     /// Read two short FASTQ inputs as synchronized original mate files.
     #[arg(long, requires = "ovseed")]
     pub(crate) ovseed_paired: bool,
-    /// Compare original HiFi reads across kingdoms and the bacterial decoy panel.
+    /// Compare original HiFi, ONT or short reads across kingdoms and the bacterial decoy panel.
     #[arg(long, requires = "ovseed")]
     pub(crate) ovseed_compete_kingdoms: bool,
     /// Save the winning lineage/target bait pools from the same competition scan.
@@ -339,8 +339,8 @@ fn prepare_inputs(
     );
     ensure!((1..=crate::kmer::MAX_K).contains(&recruit_k), "invalid .ovseed recruitment k");
     let compete = options.ovseed_compete_kingdoms;
-    ensure!(!compete || (matches!(profile, Profile::Hifi) && matches!(input, ScanInputs::Separate(_))),
-        "cross-kingdom competition currently uses unpaired HiFi FASTA or FASTQ reads");
+    ensure!(!compete || !matches!(profile, Profile::Clr),
+        "cross-kingdom competition uses HiFi, ONT or short FASTA or FASTQ reads");
     let scope = (!compete).then_some(lineage);
     let library_contents = load_library_with_decoys(library, scope, compete)?;
     let library_timing = library_contents.timing;
@@ -362,7 +362,7 @@ fn prepare_inputs(
         Some(competition::Index::new(
             library_contents.protein_profiles.as_ref().context("cross-kingdom competition needs lineage profiles")?,
             library_contents.bacterial_decoys.as_ref().context("missing bacterial decoys")?,
-            lineage, code.context("missing genetic code for the main lineage")?,
+            lineage, code.context("missing genetic code for the main lineage")?, matches!(profile, Profile::Ont),
         )?)
     } else { None };
     let (pack, mut core_by_target) = library_contents.into_protein(lineage, options.ovseed_genetic_code)?;
@@ -417,24 +417,46 @@ fn prepare_inputs(
     phase = Instant::now();
     let early = if let Some(index) = &competition {
         let mut output = competition::Output::new(out, options.ovseed_bins)?;
-        scan_inputs_until(input, true, |bases| {
-            let call = index.scan(bases);
-            let primary = (!call.excludes(lineage)).then(|| scanner.detect(bases));
-            (call, primary)
-        }, |records, decisions| {
-            for (record, (call, primary)) in records.drain(..).zip(decisions) {
-                output.observe(out, index, &record, &call)?;
-                if let Some(evidence) = primary {
-                    selection.observe([(record, evidence)]);
-                } else {
-                    selection.counts.reads_scanned += 1;
-                    selection.counts.bases_scanned += record.bases.len() as u64;
-                    selection.counts.fragments_scanned += 1;
+        if short {
+            scan_inputs_until(input, false, |bases| (index.scan_short(bases), scanner.detect(bases)),
+                |records, decisions| {
+                    let mut observations = records.drain(..).zip(decisions);
+                    while let Some((first, (first_call, first_evidence))) = observations.next() {
+                        let second = paired.then(|| observations.next().expect("paired batch"));
+                        let veto = output.observe_short(out, index, (&first, &first_call),
+                            second.as_ref().map(|(record, (call, _))| (record, call)))?;
+                        if veto {
+                            selection.counts.fragments_scanned += 1;
+                            selection.counts.reads_scanned += 1 + usize::from(second.is_some());
+                            selection.counts.bases_scanned += first.bases.len() as u64
+                                + second.as_ref().map_or(0, |(mate, _)| mate.bases.len() as u64);
+                        } else {
+                            let mate = second.map(|(record, (_, evidence))| (record, evidence));
+                            selection.observe([Some((first, first_evidence)), mate].into_iter().flatten());
+                        }
+                    }
+                    Ok(false)
+                })?;
+        } else {
+            scan_inputs_until(input, true, |bases| {
+                let call = if matches!(profile, Profile::Ont) { index.scan_ont(bases) } else { index.scan(bases) };
+                let primary = (!call.excludes(lineage)).then(|| scanner.detect(bases));
+                (call, primary)
+            }, |records, decisions| {
+                for (record, (call, primary)) in records.drain(..).zip(decisions) {
+                    output.observe(out, index, &record, &call)?;
+                    if let Some(evidence) = primary {
+                        selection.observe([(record, evidence)]);
+                    } else {
+                        selection.counts.reads_scanned += 1;
+                        selection.counts.bases_scanned += record.bases.len() as u64;
+                        selection.counts.fragments_scanned += 1;
+                    }
                 }
-            }
-            Ok(false)
-        })?;
-        output.finish(out, allowed)?;
+                Ok(false)
+            })?;
+        }
+        output.finish(out, allowed, profile)?;
         false
     } else {
         scan_inputs_until(input, false, |bases| scanner.detect(bases), |records, detections| {

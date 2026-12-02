@@ -2010,6 +2010,7 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
             );
         }
         ReadSet::WholeGenome => {
+            let mut guard_manifest = None;
             let first_round_baits = if let Some(pack) = &o.ovseed {
                 let directory = o.out.join("ovseed-first-round");
                 let targets: Vec<_> = organelles.iter().copied()
@@ -2022,6 +2023,11 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                 let profile = crate::seed_detect_cli::first_round::long_profile(
                     long, short.is_some(), explicit,
                 )?;
+                if o.ovseed_protein.ovseed_compete_kingdoms {
+                    anyhow::ensure!(matches!(profile, Profile::Ont) && short.is_none() && high_error.is_none(),
+                        "cross-kingdom competition requires pure ONT reads at the ordinary ONT quality threshold; CLR/hybrid and higher-error reads are unsupported");
+                    log("ONT cross-kingdom guard is intended for R10 simplex; unresolved noisy loci do not veto reads");
+                }
                 let baits = if matches!(profile, Profile::Ont) && short.is_none() {
                     log("preparing .ovseed whole-read protein bait for the first ONT round");
                     crate::seed_detect_cli::first_round::prepare_protein(
@@ -2037,6 +2043,14 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     )?
                 };
                 files.insert("ovseed_first_round".into(), path_str(&directory.join("report.json")));
+                if o.ovseed_protein.ovseed_compete_kingdoms {
+                    let path = directory.join(crate::seed_detect_cli::first_round::GUARD_EXCLUSIONS);
+                    if path.is_file() {
+                        files.insert("ovseed_guard_exclusions".into(), path_str(&path));
+                        guard_manifest = Some(path);
+                    }
+                    files.insert("ovseed_guard_report".into(), path_str(&directory.join("guard-report.json")));
+                }
                 baits
             } else {
                 Vec::new()
@@ -2072,6 +2086,9 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     .arg("--report-seed-coverage")
                     .opt("--salt", o.salt.to_string())
                     .each("--reads", long);
+                if let Some(guard) = &guard_manifest {
+                    argv = argv.opt("--read-source-exclusions", guard);
+                }
                 let max_bases = o.effective_recruit_max_bases(high_error.is_some());
                 if max_bases > 0 {
                     argv = argv.opt("--max-bases", max_bases.to_string());
@@ -2327,6 +2344,35 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     }
                 }
             }
+            let mut guarded_correction = false;
+            if let (Some(manifest), Some(Ok(mito))) = (&guard_manifest, reads.get_mut("mitochondrion")) {
+                if let Some(pool) = mito.raw.first() {
+                    // Review the last used round, which can precede the last attempted
+                    // round. Never use rescued originals to train later bait.
+                    let stage = crate::metrics::StageGuard::start("guard_ont_final_pool");
+                    let selected = pool.parent().expect("round outputs have a parent");
+                    let output = selected.join("mitochondrion.guard.fastq");
+                    let mut bait_shape = BaitSet::new(o.recruit_k);
+                    for name in seeds.keys() { bait_shape.target(name)?; }
+                    let mut guard = crate::read_admission::Exclusions::load(manifest, &bait_shape)?;
+                    let (before_reads, before_bases) = mito.kept.unwrap_or_default();
+                    let cap = o.effective_recruit_max_bases(false);
+                    let added = guard.admit_selected_ont_flanks(long, pool, &selected.join("numt_candidates.fastq"),
+                        &output, (cap > 0).then(|| cap.saturating_sub(before_bases)))?;
+                    let receipt = selected.join("mitochondrion.guard-flanks.json");
+                    write_json(&receipt, &json!(guard.report(&bait_shape, false)))?;
+                    files.insert("ovseed_ont_guard_flanks".into(), path_str(&receipt));
+                    if added.reads > 0 {
+                        log(&format!("read-backed ONT mitochondrial flank review admitted {} originals ({} bp) after all baiting", added.reads, added.bases));
+                        files.insert("ovseed_ont_guard_pool".into(), path_str(&output));
+                        mito.raw = vec![output];
+                        mito.kept = Some((before_reads + added.reads, before_bases + added.bases));
+                        mito.corrected = PathBuf::new();
+                        guarded_correction = true;
+                    }
+                    recruitment_stages.push(stage.finish_with(json!({"admitted_reads": added.reads, "admitted_bp": added.bases})));
+                }
+            }
             for (&organelle, entry) in reads.iter_mut() {
                 let Ok(r) = entry else { continue };
                 let bases = r.kept.map_or(0, |k| k.1);
@@ -2343,7 +2389,11 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
                     continue;
                 }
                 log(&format!("self-correcting the {organelle} long reads to assemble"));
-                let fasta = o.out.join(format!("correct/{organelle}.fasta"));
+                let fasta = if guarded_correction && organelle == "mitochondrion" {
+                    o.out.join("correct/mitochondrion.guard.fasta")
+                } else {
+                    o.out.join(format!("correct/{organelle}.fasta"))
+                };
                 match correct(&r.raw, None, self_chemistry, correct_ks, high_error.is_some(), None, true, &fasta, o.salt) {
                     Ok(mut c) => { c["purpose"] = "assembly".into(); r.corrected = fasta; r.corrections.push(c); }
                     Err(e) => { *entry = Err(e.context("self correction for assembly")); }
