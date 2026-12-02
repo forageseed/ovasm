@@ -350,7 +350,10 @@ fn unlinked_end_bp(
     };
     let context = &site.contexts[allele];
     let overlap = *g.overlaps.get(&(outer, arm))?;
-    let omitted = g.lengths[outer.0].saturating_sub(overlap.checked_add(SITE_FLANK_BP)?);
+    // unitig_prefix keeps the complete last k-mer, so a sparse syncmer
+    // step can spell more bases than requested. Use the same captured flank.
+    let captured = g.seq(flip(outer), overlap.checked_add(SITE_FLANK_BP)?).len();
+    let omitted = g.lengths[outer.0].checked_sub(captured)?;
     let inner = omitted.checked_add(context.len())?;
     let observed = if at_start {
         path.get(omitted..inner)?
@@ -533,24 +536,34 @@ pub(super) fn inspect(g: &View<'_>, dense: bool, input: PhaseInput<'_>) -> Resul
 mod tests {
     use super::*;
 
+    const FIRST_ANCHOR: usize = 196;
+    const LAST_ANCHOR: usize = 308;
+
     fn fixture(f: impl FnOnce(&View<'_>, &[u8], &[u8])) {
         let mut state = 11_u64;
-        let a: Vec<_> = (0..285).map(|_| {
+        let a: Vec<_> = (0..505).map(|_| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             b"ACGT"[(state >> 62) as usize]
         }).collect();
         let mut b = a.clone();
-        // B's true bases at 33 and 251 differ too, but those terminal areas
+        // B's true bases at 33 and 472 differ too, but those terminal areas
         // collapsed into common A unitigs in the graph and cannot be phased.
-        for i in [33, 86, 198, 251] {
+        for i in [33, FIRST_ANCHOR, LAST_ANCHOR, 472] {
             b[i] = b"ACGT".iter().copied().find(|&base| !a[i-1..=i+1].contains(&base)).unwrap();
         }
         let kmers: Vec<&[u8]> = vec![
-            &a[0..61], &a[56..117], &b[56..117], &a[112..173],
-            &b[168..229], &a[168..229], &a[224..285],
+            &a[0..61], &a[166..227], &b[166..227], &a[222..283],
+            &b[278..339], &a[278..339], &a[334..395],
+            &a[55..116], &a[110..171], &a[389..450], &a[444..505],
         ];
-        let unitigs: Vec<_> = (0..kmers.len()).map(|i| Unitig {
-            nodes: vec![((i, true), 0)], circular: false, close: 0,
+        let unitigs: Vec<_> = (0..7).map(|i| {
+            let mut nodes = vec![((i, true), 0)];
+            if i == 0 {
+                nodes.extend([((7, true), 55), ((8, true), 55)]);
+            } else if i == 6 {
+                nodes.extend([((9, true), 55), ((10, true), 55)]);
+            }
+            Unitig { nodes, circular: false, close: 0 }
         }).collect();
         let mut edges = FxHashMap::<OEnd, Vec<OEnd>>::default();
         let mut overlaps = FxHashMap::default();
@@ -562,7 +575,8 @@ mod tests {
         }
         let view = View {
             unitigs: &unitigs, kmers: &kmers, k: 61,
-            lengths: &[61; 7], depths: &[100.0, 85.0, 15.0, 100.0, 85.0, 15.0, 100.0],
+            lengths: &[171, 61, 61, 61, 61, 61, 171],
+            depths: &[100.0, 85.0, 15.0, 100.0, 85.0, 15.0, 100.0],
             genome_depth: 100.0, edges: &edges, overlaps: &overlaps,
         };
         f(&view, &a, &b);
@@ -607,8 +621,8 @@ mod tests {
             let (blocks, choices, phased) = phase(view, &sites, &bridges);
             assert_eq!(phased.len(), 2);
             assert_eq!(blocks[0]["closed_graph"], false);
-            assert_eq!(blocks[0]["primary"]["sequence"], String::from_utf8_lossy(&a[86..=198]).as_ref());
-            assert_eq!(blocks[0]["secondary"]["sequence"], String::from_utf8_lossy(&b[86..=198]).as_ref());
+            assert_eq!(blocks[0]["primary"]["sequence"], String::from_utf8_lossy(&a[FIRST_ANCHOR..=LAST_ANCHOR]).as_ref());
+            assert_eq!(blocks[0]["secondary"]["sequence"], String::from_utf8_lossy(&b[FIRST_ANCHOR..=LAST_ANCHOR]).as_ref());
             assert!(choices[&1] && choices[&5] && !choices[&2] && !choices[&4]);
         });
     }
@@ -616,6 +630,8 @@ mod tests {
     #[test]
     fn reversed_open_phase_excludes_unlinked_flanks_of_both_parents() {
         fixture(|view, a, b| {
+            assert_eq!(view.seq((0, false), 5 + SITE_FLANK_BP).len(), 116);
+            assert_eq!(view.seq((6, true), 5 + SITE_FLANK_BP).len(), 116);
             let sites = sites(view, MIN_DEPTH);
             let bridges = bridges(view, &sites);
             let edge = &bridges[0];
@@ -623,7 +639,7 @@ mod tests {
             let reversed = [(0, false)];
             for (expected, alleles) in [(a, [1, 0]), (b, [0, 1])] {
                 let seq = materialize(view, &sites, &bridges, &order, &reversed, &alleles, false).unwrap();
-                let expected = crate::evidence::revcomp(&expected[86..=198]);
+                let expected = crate::evidence::revcomp(&expected[FIRST_ANCHOR..=LAST_ANCHOR]);
                 assert_eq!(seq.as_bytes(), expected.as_slice());
             }
         });
