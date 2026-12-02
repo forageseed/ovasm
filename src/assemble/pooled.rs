@@ -13,6 +13,7 @@ const MIN_DEPTH: f64 = 32.0;
 // molecule-scale depth rather than applying the sparse long-read cutoff.
 const MIN_DENSE_DEPTH: f64 = 16.0;
 const MAX_BRIDGE_BP: usize = 100_000;
+const SITE_FLANK_BP: usize = 96;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) enum PhaseInput<'a> {
@@ -51,9 +52,9 @@ impl View<'_> {
     fn context(&self, from: OEnd, arm: OEnd, to: OEnd) -> Option<Vec<u8>> {
         let enter = *self.overlaps.get(&(from, arm))?;
         let leave = *self.overlaps.get(&(arm, to))?;
-        let mut left = crate::evidence::revcomp(&self.seq(flip(from), enter + 96));
+        let mut left = crate::evidence::revcomp(&self.seq(flip(from), enter + SITE_FLANK_BP));
         let middle = self.seq(arm, usize::MAX);
-        let right = self.seq(to, leave + 96);
+        let right = self.seq(to, leave + SITE_FLANK_BP);
         if !left.ends_with(middle.get(..enter)?) || !middle.ends_with(right.get(..leave)?) {
             return None;
         }
@@ -95,6 +96,7 @@ struct Site {
     to: OEnd,
     contexts: [Vec<u8>; 2],
     offset: usize,
+    shared_suffix: usize,
     variant_span: usize,
     minor_fraction: f64,
     observation: Value,
@@ -160,7 +162,7 @@ fn sites(g: &View<'_>, local_depth_floor: f64) -> Vec<Site> {
         });
         let span = alleles[0].len().max(alleles[1].len());
         sites.push(Site {
-            from, arms: [a, b], to, contexts: [aa, bb], offset: prefix,
+            from, arms: [a, b], to, contexts: [aa, bb], offset: prefix, shared_suffix: suffix,
             variant_span: span, minor_fraction: fraction,
             observation: json!({
                 "entrance": label(from), "exit": label(to), "alleles": alleles,
@@ -337,6 +339,37 @@ fn tally(sites: &[Site], bridges: &mut [Bridge], input: PhaseInput<'_>) -> Resul
     Ok(())
 }
 
+/// Number of unlinked bases outside the anchor at one end of an open phase.
+fn unlinked_end_bp(
+    g: &View<'_>, site: &Site, allele: usize, forward_inward: bool, path: &[u8], at_start: bool,
+) -> Option<usize> {
+    let (outer, arm, shared) = if forward_inward {
+        (site.from, site.arms[allele], site.offset)
+    } else {
+        (flip(site.to), flip(site.arms[allele]), site.shared_suffix)
+    };
+    let context = &site.contexts[allele];
+    let overlap = *g.overlaps.get(&(outer, arm))?;
+    let omitted = g.lengths[outer.0].saturating_sub(overlap.checked_add(SITE_FLANK_BP)?);
+    let inner = omitted.checked_add(context.len())?;
+    let observed = if at_start {
+        path.get(omitted..inner)?
+    } else {
+        path.get(path.len().checked_sub(inner)?..path.len().checked_sub(omitted)?)?
+    };
+    // Compare the exact endpoint context in the direction of the spelled path.
+    // This also verifies the endpoint when its chosen allele is a deletion.
+    let matches = if forward_inward == at_start {
+        observed == context.as_slice()
+    } else {
+        observed == crate::evidence::revcomp(context).as_slice()
+    };
+    if !matches {
+        return None;
+    }
+    omitted.checked_add(shared)
+}
+
 fn materialize(
     g: &View<'_>, sites: &[Site], bridges: &[Bridge], order: &[Directed], path: &[(usize, bool)], alleles: &[usize], circular: bool,
 ) -> Option<String> {
@@ -357,7 +390,16 @@ fn materialize(
         }
     }
     let seq = g.spell(&walk, circular)?;
-    Some(String::from_utf8_lossy(&seq).into_owned())
+    let phase_sequence = if circular {
+        seq.as_slice()
+    } else {
+        let &(last, last_forward) = order.last()?;
+        let start = unlinked_end_bp(g, first, alleles[0], order[0].1, &seq, true)?;
+        let end_flank = unlinked_end_bp(g, &sites[last], *alleles.last()?, !last_forward, &seq, false)?;
+        let end = seq.len().checked_sub(end_flank)?;
+        seq.get(start..end).filter(|s| !s.is_empty())?
+    };
+    Some(String::from_utf8_lossy(phase_sequence).into_owned())
 }
 
 fn phase(g: &View<'_>, sites: &[Site], bridges: &[Bridge]) -> (Vec<Value>, FxHashMap<usize, bool>, FxHashSet<usize>) {
@@ -444,6 +486,7 @@ fn phase(g: &View<'_>, sites: &[Site], bridges: &[Bridge]) -> (Vec<Value>, FxHas
         }).collect();
         blocks.push(json!({
             "bubbles": order.iter().map(|d| d.0 + 1).collect::<Vec<_>>(), "closed_graph": closed, "links": evidence,
+            "sequence_boundary": if closed { "linked_cycle" } else { "first_to_last_linked_variant" },
             "primary": {"alleles": alleles, "sequence": a}, "secondary": {"alleles": secondary, "sequence": b}
         }));
     }
@@ -497,7 +540,9 @@ mod tests {
             b"ACGT"[(state >> 62) as usize]
         }).collect();
         let mut b = a.clone();
-        for i in [86, 198] {
+        // B's true bases at 33 and 251 differ too, but those terminal areas
+        // collapsed into common A unitigs in the graph and cannot be phased.
+        for i in [33, 86, 198, 251] {
             b[i] = b"ACGT".iter().copied().find(|&base| !a[i-1..=i+1].contains(&base)).unwrap();
         }
         let kmers: Vec<&[u8]> = vec![
@@ -562,9 +607,25 @@ mod tests {
             let (blocks, choices, phased) = phase(view, &sites, &bridges);
             assert_eq!(phased.len(), 2);
             assert_eq!(blocks[0]["closed_graph"], false);
-            assert_eq!(blocks[0]["primary"]["sequence"], String::from_utf8_lossy(a).as_ref());
-            assert_eq!(blocks[0]["secondary"]["sequence"], String::from_utf8_lossy(b).as_ref());
+            assert_eq!(blocks[0]["primary"]["sequence"], String::from_utf8_lossy(&a[86..=198]).as_ref());
+            assert_eq!(blocks[0]["secondary"]["sequence"], String::from_utf8_lossy(&b[86..=198]).as_ref());
             assert!(choices[&1] && choices[&5] && !choices[&2] && !choices[&4]);
+        });
+    }
+
+    #[test]
+    fn reversed_open_phase_excludes_unlinked_flanks_of_both_parents() {
+        fixture(|view, a, b| {
+            let sites = sites(view, MIN_DEPTH);
+            let bridges = bridges(view, &sites);
+            let edge = &bridges[0];
+            let order = [reverse(edge.b), reverse(edge.a)];
+            let reversed = [(0, false)];
+            for (expected, alleles) in [(a, [1, 0]), (b, [0, 1])] {
+                let seq = materialize(view, &sites, &bridges, &order, &reversed, &alleles, false).unwrap();
+                let expected = crate::evidence::revcomp(&expected[86..=198]);
+                assert_eq!(seq.as_bytes(), expected.as_slice());
+            }
         });
     }
 
