@@ -9,6 +9,9 @@ use super::{flip, unitig_prefix, OEnd, Unitig};
 use crate::{kmer::CanonicalKmers, recruit::read_batches};
 
 const MIN_DEPTH: f64 = 32.0;
+// At k=127 a PE150 read contributes to only 24 start positions. Require
+// molecule-scale depth rather than applying the sparse long-read cutoff.
+const MIN_DENSE_DEPTH: f64 = 16.0;
 const MAX_BRIDGE_BP: usize = 100_000;
 
 #[derive(Clone, Copy, Default)]
@@ -119,7 +122,7 @@ fn variant_bounds(a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
         .then_some((prefix, suffix))
 }
 
-fn sites(g: &View<'_>) -> Vec<Site> {
+fn sites(g: &View<'_>, local_depth_floor: f64) -> Vec<Site> {
     let mut sites = Vec::new();
     for (&from, next) in g.edges {
         let &[a, b] = next.as_slice() else { continue };
@@ -141,7 +144,7 @@ fn sites(g: &View<'_>) -> Vec<Site> {
         let minor = dp[0].min(dp[1]);
         let local = (g.depths[from.0] + g.depths[to.0]) / 2.0;
         let fraction = minor / total;
-        if total < MIN_DEPTH || minor < 5.0 || fraction < 0.13
+        if total < local_depth_floor || minor < 5.0 || fraction < 0.13
             || !(0.68..=1.40).contains(&(total / local))
             || !(0.60..=2.25).contains(&(local / g.genome_depth))
             || !(0.65..=1.55).contains(&(g.depths[from.0] / g.depths[to.0]))
@@ -448,8 +451,9 @@ fn phase(g: &View<'_>, sites: &[Site], bridges: &[Bridge]) -> (Vec<Value>, FxHas
 }
 
 pub(super) fn inspect(g: &View<'_>, dense: bool, input: PhaseInput<'_>) -> Result<Option<Assessment>> {
-    if g.genome_depth < MIN_DEPTH * 0.60 { return Ok(None); }
-    let sites = sites(g);
+    let local_depth_floor = if dense { MIN_DENSE_DEPTH } else { MIN_DEPTH };
+    if g.genome_depth < local_depth_floor * 0.60 { return Ok(None); }
+    let sites = sites(g, local_depth_floor);
     if sites.is_empty() { return Ok(None); }
     let bp = g.lengths.iter().sum::<usize>();
     let range = sites.iter().fold([0.5_f64, 0.0_f64], |[lo, hi], s| [lo.min(s.minor_fraction), hi.max(s.minor_fraction)]);
@@ -459,6 +463,7 @@ pub(super) fn inspect(g: &View<'_>, dense: bool, input: PhaseInput<'_>) -> Resul
                        else if input.enabled() { "Independent original reads phase each block; no linkage inferred between blocks." }
                        else { "Pre-clean graph diagnosis. Enable resolve-pooled-haplotypes to test long-read linkage." },
         "allele_bubble_count": sites.len(), "preclean_unitig_bp": bp, "bubbles_per_100kb": 100_000.0 * sites.len() as f64 / bp as f64,
+        "min_local_kmer_depth": local_depth_floor,
         "total_variant_span_bp": sites.iter().map(|s| s.variant_span).sum::<usize>(), "minor_fraction_range": range,
         "bubbles": sites.iter().map(|s| &s.observation).collect::<Vec<_>>(),
     });
@@ -530,9 +535,22 @@ mod tests {
     }
 
     #[test]
+    fn dense_graph_detects_bubbles_at_short_read_kmer_occupancy() {
+        fixture(|view, _, _| {
+            let view = View {
+                depths: &[20.0, 10.0, 10.0, 20.0, 10.0, 10.0, 20.0],
+                genome_depth: 20.0,
+                ..*view
+            };
+            assert!(inspect(&view, false, PhaseInput::Off).unwrap().is_none());
+            assert_eq!(inspect(&view, true, PhaseInput::Off).unwrap().unwrap().report["allele_bubble_count"], 2);
+        });
+    }
+
+    #[test]
     fn orthogonal_read_pairing_overrides_local_depth_and_keeps_blocks_separate() {
         fixture(|view, a, b| {
-            let sites = sites(view);
+            let sites = sites(view, MIN_DEPTH);
             let mut bridges = bridges(view, &sites);
             assert_eq!(bridges.len(), 1);
             assert!(phase(view, &sites, &bridges).0.is_empty());
