@@ -29,6 +29,9 @@ use crate::graph_end_addback::{diagnostic_markers, mostly_plastid, MtptReadSuppo
 use crate::kmer::CanonicalKmers;
 use crate::recruit::{peak_rss_mb, read_batches};
 
+mod pooled;
+pub(crate) use pooled::PhaseInput as PooledPhaseInput;
+
 /// Oriented node: (node index, forward?).
 type ONode = (usize, bool);
 /// Canonical edge between two oriented k-mer hashes, with the distance between their starts.
@@ -219,6 +222,9 @@ fn sample_dense(seq: &[u8], k: usize) -> Vec<Sample> {
 #[derive(Default, Serialize)]
 pub struct AssembleReport {
     pub cleaning_audit_only: bool,
+    /// Conditional pre-clean allele diagnosis, and original-read phases for opt-in runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pooled_or_heteroplasmic: Option<serde_json::Value>,
     /// Experimental dense-read bubble protection; threshold relative to graph node depth.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub experimental_deep_bubble_fraction: Option<f64>,
@@ -1313,6 +1319,7 @@ fn clean(
     deep_bubble_fraction: Option<f64>,
     high_error: bool,
     mtpt: Option<&MtptReadSupport<'_>>,
+    pooled: Option<(bool, PooledPhaseInput<'_>, &mut Option<serde_json::Value>)>,
 ) -> Result<usize> {
     let n = unitigs.len();
     let len: Vec<usize> = unitigs
@@ -1342,6 +1349,22 @@ fn clean(
     for &(((a, af), (b, bf)), _) in links {
         out.entry((a, af)).or_default().push((b, bf));
         out.entry((b, !bf)).or_default().push((a, !af));
+    }
+    let mut ov: FxHashMap<(OEnd, OEnd), usize> = FxHashMap::default();
+    for &(((a, af), (b, bf)), o) in links {
+        ov.insert(((a, af), (b, bf)), o);
+        ov.insert(((b, !bf), (a, !af)), o);
+    }
+    let mut phased_branches = FxHashMap::default();
+    if let Some((dense, input, report)) = pooled {
+        let view = pooled::View {
+            unitigs, kmers, k, lengths: &len, depths: &dp, genome_depth: depth,
+            edges: &out, overlaps: &ov,
+        };
+        if let Some(assessment) = pooled::inspect(&view, dense, input)? {
+            *report = Some(assessment.report);
+            phased_branches = assessment.branches;
+        }
     }
     let short = 4 * k;
     // reference depth never below half the genome's depth
@@ -1376,6 +1399,14 @@ fn clean(
     let mut remove = vec![false; n];
     let mut why = vec![""; n];
     for u in 0..n {
+        if let Some(&keep) = phased_branches.get(&u) {
+            if !keep {
+                remove[u] = true;
+                why[u] = "pooled_secondary_allele";
+                stats.bubbles_popped += 1;
+            }
+            continue;
+        }
         let [l, r] = &nb[u];
         // Joined only to itself (a hairpin or self-loop, e.g. a (CG)n run that is its own
         // reverse complement): as isolated as a unitig with no links. A circle closed on itself
@@ -1465,11 +1496,6 @@ fn clean(
     // error's 4k; a real alternative, such as a recombining repeat's other exit, leads into
     // different flanking sequence. It goes whatever its length, and is counted. An arm as deep
     // as the molecule's own sequence is no near copy, whatever the deeper way (`VARIANT_OWN_DEPTH`).
-    let mut ov: FxHashMap<(OEnd, OEnd), usize> = FxHashMap::default();
-    for &(((a, af), (b, bf)), o) in links {
-        ov.insert(((a, af), (b, bf)), o);
-        ov.insert(((b, !bf), (a, !af)), o);
-    }
     let deepest_of = |succ: &[(usize, bool)], skip: usize| {
         succ.iter()
             .filter(|o| o.0 != skip)
@@ -1509,6 +1535,7 @@ fn clean(
             if u == best.0
                 || remove[u]
                 || strongest_at[u]
+                || phased_branches.contains_key(&u)
                 || unitigs[u].circular
                 || dp[u] >= 0.5 * dp[best.0]
                 || (dp[u] >= VARIANT_OWN_DEPTH * depth && returns_to(best, from))
@@ -1840,6 +1867,7 @@ pub fn run_auto_k_with_context(
         None,
         false,
         None,
+        PooledPhaseInput::Off,
     )
 }
 
@@ -1857,9 +1885,10 @@ fn run_auto_k_cleaning(
     depth_reference: Option<&'static Path>,
     high_error: bool,
     mtpt: Option<&MtptReadSupport<'_>>,
+    phase: PooledPhaseInput<'_>,
 ) -> Result<AssembleReport> {
     let run_backbone = |reads, params, out, report| {
-        run_backbone_layout_guard(reads, params, out, report, Coordinates::Bases, None, mtpt)
+        run_backbone_layout_guard(reads, params, out, report, Coordinates::Bases, None, mtpt, phase)
     };
     let ladder = |reads: &[PathBuf],
                   tried: &mut Vec<(usize, f64, Option<f64>)>|
@@ -2073,14 +2102,15 @@ pub fn run_with_context(
     out_json: &Path,
     context: Option<&Path>,
 ) -> Result<AssembleReport> {
-    run_with_context_guard(inputs, p, out_gfa, out_json, context, None, None)
+    run_with_context_guard(inputs, p, out_gfa, out_json, context, None, None, PooledPhaseInput::Off)
 }
 
 fn run_with_context_guard(
     inputs: Vec<PathBuf>, p: AssembleParams, out_gfa: &Path, out_json: &Path,
     context: Option<&Path>, deep_bubble_fraction: Option<f64>, mtpt: Option<&MtptReadSupport<'_>>,
+    phase: PooledPhaseInput<'_>,
 ) -> Result<AssembleReport> {
-    let mut r = run_backbone_layout_guard(inputs.clone(), p, out_gfa, out_json, Coordinates::Bases, deep_bubble_fraction, mtpt)?;
+    let mut r = run_backbone_layout_guard(inputs.clone(), p, out_gfa, out_json, Coordinates::Bases, deep_bubble_fraction, mtpt, phase)?;
     add_junctions(&mut r, &inputs, out_gfa, context)?;
     if p.cleaning_audit_only {
         bind_cleaning_audit(out_gfa, &out_gfa.with_extension("cleaning.json"))?;
@@ -2259,6 +2289,19 @@ pub fn run_engine(
     out_gfa: &Path,
     out_json: &Path,
 ) -> Result<EngineReport> {
+    run_engine_with_pooled(inputs, p, out_gfa, out_json, PooledPhaseInput::Off)
+}
+
+pub(crate) fn run_engine_with_pooled(
+    inputs: Vec<PathBuf>,
+    p: EngineParams,
+    out_gfa: &Path,
+    out_json: &Path,
+    phase: PooledPhaseInput<'_>,
+) -> Result<EngineReport> {
+    if phase.enabled() && p.s != 0 && (p.cleaning_audit_only || p.coordinates != Coordinates::Bases) {
+        bail!("pooled phasing requires active cleaning and a base-coordinate graph");
+    }
     if let Some(fraction) = p.experimental_deep_bubble_fraction {
         if !matches!(p.coordinates, Coordinates::Bases) || p.s != 0 || p.cleaning_audit_only {
             bail!("experimental deep-bubble protection requires base coordinates, --s 0 and active cleaning");
@@ -2272,7 +2315,7 @@ pub fn run_engine(
         };
         let params = AssembleParams { cleaning_audit_only: false, k, s: p.s,
             min_count: p.min_count, min_count_fraction: p.min_count_fraction, nuclear_share: p.nuclear_share , depth_reference: p.depth_reference, high_error: p.high_error,};
-        return run_with_context_guard(inputs, params, out_gfa, out_json, p.context, Some(fraction), p.mtpt).map(EngineReport::Bases);
+        return run_with_context_guard(inputs, params, out_gfa, out_json, p.context, Some(fraction), p.mtpt, phase).map(EngineReport::Bases);
     }
     match p.coordinates {
         Coordinates::HomopolymerRuns => {
@@ -2308,6 +2351,7 @@ pub fn run_engine(
                 p.depth_reference,
                 p.high_error,
                 p.mtpt,
+                phase,
             )
             .map(EngineReport::Bases),
             k => {
@@ -2334,6 +2378,7 @@ pub fn run_engine(
                     p.context,
                     None,
                     p.mtpt,
+                    phase,
                 )
                 .map(EngineReport::Bases)
             }
@@ -2358,12 +2403,13 @@ fn run_backbone(
 pub(crate) fn run_backbone_layout(
     inputs: Vec<PathBuf>, p: AssembleParams, out_gfa: &Path, out_json: &Path, coordinates: Coordinates,
 ) -> Result<AssembleReport> {
-    run_backbone_layout_guard(inputs, p, out_gfa, out_json, coordinates, None, None)
+    run_backbone_layout_guard(inputs, p, out_gfa, out_json, coordinates, None, None, PooledPhaseInput::Off)
 }
 
 fn run_backbone_layout_guard(
     inputs: Vec<PathBuf>, p: AssembleParams, out_gfa: &Path, out_json: &Path,
     coordinates: Coordinates, deep_bubble_fraction: Option<f64>, mtpt: Option<&MtptReadSupport<'_>>,
+    phase: PooledPhaseInput<'_>,
 ) -> Result<AssembleReport> {
     let preserve_overlaps = coordinates == Coordinates::HomopolymerRuns;
     if let Some(f) = p.min_count_fraction {
@@ -2566,6 +2612,7 @@ fn run_backbone_layout_guard(
         .collect();
     let mut extra: Vec<EdgeKey> = Vec::new();
     let mut cleaning = CleanStats::default();
+    let mut pooled_or_heteroplasmic = None;
     let mut audit = Vec::new();
     let mut rescue = RescueStats::default();
     // The first cleaning keeps short isolated pieces so that gap rescue can see them: near a
@@ -2583,6 +2630,7 @@ fn run_backbone_layout_guard(
             let unitigs = compact(&adj, &alive);
             let links = unitig_links(&adj, &alive, &unitigs, p.k);
             let saved_alive = p.cleaning_audit_only.then(|| alive.clone());
+            let diagnose = cleaning.rounds == 0 && coordinates == Coordinates::Bases;
             let removed = clean(
                 &unitigs,
                 &links,
@@ -2599,6 +2647,7 @@ fn run_backbone_layout_guard(
                 deep_bubble_fraction,
                 p.high_error,
                 mtpt,
+                diagnose.then_some((dense, phase, &mut pooled_or_heteroplasmic)),
             )?;
             cleaning.rounds += 1;
             if let Some(saved) = saved_alive {
@@ -2759,6 +2808,7 @@ fn run_backbone_layout_guard(
         .unwrap_or(0);
     let report = AssembleReport {
         cleaning_audit_only: p.cleaning_audit_only,
+        pooled_or_heteroplasmic,
         experimental_deep_bubble_fraction: deep_bubble_fraction,
         junction_rescue: None,
         cleaning_audit: cleaning_audit.display().to_string(),
@@ -3487,7 +3537,7 @@ mod tests {
             let mut alive = vec![true; 2];
             let mut stats = CleanStats::default();
             clean(&units, &[(((0, true), (1, true)), 0)], &[100, 10], 1001, 100.0, &kmers,
-                &mut alive, &mut stats, &mut Vec::new(), false, None, None, None, false, Some(&support)).unwrap();
+                &mut alive, &mut stats, &mut Vec::new(), false, None, None, None, false, Some(&support), None).unwrap();
             (alive[1], stats.mtpt_protected_proposals)
         };
         write(4, false);
@@ -3516,7 +3566,7 @@ mod tests {
             let mut stats = CleanStats::default();
             let mut audit = Vec::new();
             clean(&unitigs, &links, &count, 3, 1000.0, &kmers, &mut alive,
-                  &mut stats, &mut audit, false, None, None, threshold, false, None).unwrap();
+                  &mut stats, &mut audit, false, None, None, threshold, false, None, None).unwrap();
             (alive[1], stats.bubbles_popped, stats.experimental_protected_bubble_proposals)
         };
         let baseline = run(None);
@@ -4183,6 +4233,7 @@ mod tests {
                 None,
                 None,
                 high_error,
+                None,
                 None,
             ).unwrap();
             (alive, stats)
