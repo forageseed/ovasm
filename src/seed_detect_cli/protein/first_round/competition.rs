@@ -92,6 +92,7 @@ impl Locus {
 pub(super) struct Decision {
     winner: Option<Source>,
     protected_host: bool,
+    host_mitochondrial_backbone: bool,
     conflicts: bool,
     loci: Vec<Locus>,
 }
@@ -234,8 +235,14 @@ impl Index {
             .any(|other| source(other) == source(h) && independent(h, other)));
         let foreign = |h: Locus| !source(h).is_host(self.host);
         if let Some(anchor) = host_backbone {
-            return Decision { winner: Some(source(anchor)), protected_host: winners.iter().copied().any(foreign),
-                conflicts: false, loci: winners };
+            let host = source(anchor);
+            return Decision {
+                winner: Some(host),
+                protected_host: winners.iter().copied().any(foreign),
+                host_mitochondrial_backbone: matches!(host, Source::Organelle { plastid: false, .. }),
+                conflicts: false,
+                loci: winners,
+            };
         }
         let Some(&best) = winners.first() else {
             return Decision { conflicts: !loci.is_empty(), ..Decision::default() };
@@ -245,7 +252,7 @@ impl Index {
         let two = winners.iter().copied().any(|other| source(other) == candidate && independent(best, other));
         let strong = best.covered >= STRONG_SINGLE_BP && 3 * best.covered >= 2 * (best.end - best.start);
         let winner = (!conflicts && (candidate.is_host(self.host) || two || strong)).then_some(candidate);
-        Decision { winner, protected_host: false, conflicts, loci: winners }
+        Decision { winner, conflicts, loci: winners, ..Decision::default() }
     }
 
     fn evidence(&self, decision: &Decision) -> Vec<serde_json::Value> {
@@ -297,6 +304,7 @@ impl Output {
         };
         serde_json::to_writer(&mut self.decisions, &json!({
             "read_id": record.id, "winner": label, "excluded_from_primary": excluded,
+            "host_mitochondrial_backbone": decision.host_mitochondrial_backbone,
             "retained_host_with_foreign_locus": decision.protected_host, "loci": index.evidence(decision),
             "original": declaration,
         }))?;
@@ -331,12 +339,14 @@ impl Output {
                 "quality_sha256": record.quality_sha256, "provenance": proof,
             }))).collect();
             serde_json::to_writer(BufWriter::new(File::create(out.join(EXCLUSIONS))?), &json!({
-                "schema": "ovasm.read-source-exclusions.v1", "scope": "cross-kingdom competition", "records": manifest,
+                "schema": crate::read_admission::GUARD_EXCLUSION_SCHEMA,
+                "scope": "cross-kingdom first-round veto with mitochondrial flank review", "records": manifest,
             }))?;
         }
         serde_json::to_writer_pretty(BufWriter::new(File::create(out.join("guard-report.json"))?), &json!({
             "counts": self.counts, "excluded_reads": self.rejections.len(), "bins_exported": self.bins.keys().collect::<Vec<_>>(),
             "protected_host_rule": "two independent host protein loci preserve the original read",
+            "excluded_reads_scope": "prescan and bait expansion; mitochondrial recruitment may admit rooted flanks",
             "comparison": "locally competing exact protein words across lineage profiles and bacterial decoys",
         }))?;
         Ok(())

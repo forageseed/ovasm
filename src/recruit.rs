@@ -5729,6 +5729,19 @@ pub(crate) fn run_with_options_and_gate(
         res = final_res;
     }
 
+    if let Some(plan) = exclusions.as_mut() {
+        if let Some(t) = plan.guard_target() {
+            let stage = crate::metrics::StageGuard::start("guard_host_flanks");
+            let path = pass_path(&cfg.out_dir, &bait.targets[t].name);
+            let added = plan.admit_guard_flanks(&cfg.inputs, &path, &numt_path)?;
+            res.recruited[t].reads += added.reads;
+            res.recruited[t].bases += added.bases;
+            eprintln!("[ovasm] {}: guarded host flanks admitted {} original reads ({} bp) after baiting",
+                bait.targets[t].name, added.reads, added.bases);
+            stages.push(stage.finish());
+        }
+    }
+
     let source_cand_guard = crate::metrics::StageGuard::start("source_candidates");
     let shallow_partials = crate::ovseed_recruit::retain_shallow_partials(
         &initial_seed_reads, &numt_path, &bait, &cfg.params, gate.as_ref(),

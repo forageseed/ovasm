@@ -1,7 +1,7 @@
 //! Exact record admission after ordinary bait recruitment.
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
@@ -11,6 +11,9 @@ use sha2::{Digest, Sha256};
 
 use crate::bait::BaitSet;
 use crate::recruit::{write_rec, Call, Rec, TargetCounts};
+
+#[path = "guard_flanks.rs"]
+mod guard_flanks;
 
 const SCHEMA: &str = "ovasm.read-admission.v1";
 
@@ -117,6 +120,7 @@ struct BoundManifest {
     provenance: Provenance,
     scope: String,
     records: Vec<(Vec<u8>, usize, Declaration)>,
+    guard: bool,
 }
 
 fn bind_manifest(path: &Path, bait: &BaitSet, schema: &str, label: &str) -> Result<BoundManifest> {
@@ -125,7 +129,8 @@ fn bind_manifest(path: &Path, bait: &BaitSet, schema: &str, label: &str) -> Resu
     let bytes = std::fs::read(&path)?;
     let manifest: Manifest = serde_json::from_slice(&bytes)
         .with_context(|| format!("invalid {label} manifest {}", path.display()))?;
-    ensure!(manifest.schema == schema, "unsupported {label} schema {:?}", manifest.schema);
+    let guard = schema == EXCLUSION_SCHEMA && manifest.schema == GUARD_EXCLUSION_SCHEMA;
+    ensure!(manifest.schema == schema || guard, "unsupported {label} schema {:?}", manifest.schema);
     ensure!(!manifest.scope.trim().is_empty(), "{label} requires a scope");
     ensure!(!manifest.records.is_empty(), "{label} manifest has no records");
 
@@ -155,7 +160,8 @@ fn bind_manifest(path: &Path, bait: &BaitSet, schema: &str, label: &str) -> Resu
         decl.provenance.path = proof;
         records.push((id, target, decl));
     }
-    Ok(BoundManifest { provenance: Provenance { path, sha256: digest(&bytes) }, scope: manifest.scope, records })
+    Ok(BoundManifest { provenance: Provenance { path, sha256: digest(&bytes) },
+        scope: manifest.scope, records, guard })
 }
 
 impl Admission {
@@ -278,6 +284,19 @@ impl Admission {
 
 
 const EXCLUSION_SCHEMA: &str = "ovasm.read-source-exclusions.v1";
+pub(crate) const GUARD_EXCLUSION_SCHEMA: &str = "ovasm.read-source-exclusions.guard.v1";
+
+struct GuardPlan {
+    mitochondrial_target: usize,
+    roots: FxHashMap<Vec<u8>, String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct GuardSummary {
+    mitochondrial_backbone_root_reads: usize,
+    mitochondrial_backbone_linked_reads: usize,
+    admitted_reads_before_output_caps: u64,
+}
 
 #[derive(Debug, Clone, Serialize)]
 struct ExcludedRecord {
@@ -287,6 +306,10 @@ struct ExcludedRecord {
     target: usize,
     organelle_match_passes: Vec<usize>,
     partial_match_passes: Vec<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flank_review: Option<guard_flanks::Assessment>,
+    #[serde(skip)]
+    foreign_intervals: Vec<[usize; 2]>,
 }
 
 #[derive(Default)]
@@ -303,6 +326,8 @@ pub(crate) struct ExclusionReport {
     scope: String,
     policy: &'static str,
     library_walk_skipped_targets: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guard_flanks: Option<GuardSummary>,
     records: Vec<ExcludedRecord>,
 }
 
@@ -312,6 +337,8 @@ pub(crate) struct Exclusions {
     originals: FxHashMap<Vec<u8>, ExcludedOriginal>,
     records: Vec<ExcludedRecord>,
     targets: u8,
+    guard: Option<GuardPlan>,
+    guard_summary: Option<GuardSummary>,
 }
 
 impl Exclusions {
@@ -334,9 +361,147 @@ impl Exclusions {
             entry.rows.push(records.len());
             entry.mask |= bit;
             targets |= bit;
-            records.push(ExcludedRecord { declaration, target, organelle_match_passes: Vec::new(), partial_match_passes: Vec::new() });
+            records.push(ExcludedRecord {
+                declaration, target, organelle_match_passes: Vec::new(), partial_match_passes: Vec::new(),
+                flank_review: None, foreign_intervals: Vec::new(),
+            });
         }
-        Ok(Self { manifest: bound.provenance, scope: bound.scope, originals, records, targets })
+        let guard = if bound.guard {
+            let mitochondrial_target = bait.targets.iter().position(|target| target.name == "mitochondrion");
+            mitochondrial_target.filter(|&t| targets & (1 << t) != 0)
+                .map(|t| Self::bind_guard(t, &originals, &mut records)).transpose()?
+        } else {
+            None
+        };
+        Ok(Self { manifest: bound.provenance, scope: bound.scope, originals, records, targets,
+            guard, guard_summary: None })
+    }
+
+    fn bind_guard(
+        target: usize, originals: &FxHashMap<Vec<u8>, ExcludedOriginal>, records: &mut [ExcludedRecord],
+    ) -> Result<GuardPlan> {
+        let first = &records[0].declaration.provenance;
+        let file = first.path.clone();
+        let proof_sha = first.sha256.clone();
+        ensure!(records.iter().all(|row| row.declaration.provenance.path == file),
+            "guard records must refer to one competition audit");
+        let mut roots = FxHashMap::default();
+        let mut input = BufReader::new(File::open(&file)?);
+        let mut audited_sha = Sha256::new();
+        let mut line = Vec::new();
+        while input.read_until(b'\n', &mut line)? != 0 {
+            audited_sha.update(&line);
+            let decision: guard_flanks::Decision = serde_json::from_slice(&line)
+                .with_context(|| format!("reading guarded source evidence {}", file.display()))?;
+            line.clear();
+            if !decision.host_mitochondrial_backbone && !decision.excluded_from_primary {
+                continue;
+            }
+            let id = decode_id(&decision.original.read_id_hex).context("invalid guarded original header")?;
+            if decision.host_mitochondrial_backbone {
+                ensure!(!decision.excluded_from_primary && !originals.contains_key(id.as_slice())
+                    && valid_hash(&decision.original.sequence_sha256),
+                    "invalid mitochondrial backbone root");
+                ensure!(roots.insert(id, decision.original.sequence_sha256).is_none(),
+                    "duplicate mitochondrial backbone root");
+                continue;
+            }
+            let Some(entry) = originals.get(id.as_slice()) else { continue };
+            for &i in &entry.rows {
+                let row = &mut records[i];
+                if row.target != target {
+                    continue;
+                }
+                ensure!(row.foreign_intervals.is_empty() && !decision.loci.is_empty()
+                    && row.declaration.sequence_sha256 == decision.original.sequence_sha256
+                    && row.declaration.quality_sha256 == decision.original.quality_sha256,
+                    "guard exclusion lacks matching original locus evidence");
+                row.foreign_intervals = decision.loci.iter().map(|locus| locus.read_interval).collect();
+                ensure!(row.foreign_intervals.iter().all(|[start, end]| start < end),
+                    "invalid guard foreign interval");
+            }
+        }
+        ensure!(format!("{:x}", audited_sha.finalize()) == proof_sha,
+            "competition audit changed after guard manifest validation");
+        ensure!(records.iter().filter(|row| row.target == target).all(|row| !row.foreign_intervals.is_empty()),
+            "a mitochondrial guard exclusion is missing its original foreign intervals");
+        Ok(GuardPlan { mitochondrial_target: target, roots })
+    }
+
+    pub(crate) fn guard_target(&self) -> Option<usize> {
+        self.guard.as_ref().map(|guard| guard.mitochondrial_target)
+    }
+
+    /// Apply after the last ordinary recruitment pass, before output caps. The
+    /// source mask remains in effect for bait growth and all other rescue paths.
+    pub(crate) fn admit_guard_flanks(
+        &mut self, inputs: &[PathBuf], pool: &Path, partial: &Path,
+    ) -> Result<TargetCounts> {
+        let Some(guard) = &self.guard else { return Ok(TargetCounts::default()) };
+        let target = guard.mitochondrial_target;
+        let mut review = FxHashMap::default();
+        for (id, entry) in &self.originals {
+            for &i in &entry.rows {
+                let row = &mut self.records[i];
+                if row.target != target { continue; }
+                if row.organelle_match_passes.is_empty() && row.partial_match_passes.is_empty() {
+                    row.flank_review = Some(guard_flanks::Assessment {
+                        decision: "no_ordinary_mitochondrial_match", strongest: None,
+                    });
+                } else {
+                    review.insert(id.as_slice(), i);
+                }
+            }
+        }
+        let mut counts = TargetCounts::default();
+        let mut summary = GuardSummary { mitochondrial_backbone_root_reads: 0,
+            mitochondrial_backbone_linked_reads: 0, admitted_reads_before_output_caps: 0 };
+        if !review.is_empty() {
+            let backbone = guard_flanks::Backbone::from_pools(&guard.roots, pool, partial,
+                |id| self.originals.get(id).is_some_and(|entry| entry.mask & (1 << target) != 0))?;
+            summary.mitochondrial_backbone_root_reads = backbone.root_reads;
+            summary.mitochondrial_backbone_linked_reads = backbone.linked_reads;
+            if backbone.root_reads < 2 {
+                for i in review.into_values() {
+                    self.records[i].flank_review = Some(guard_flanks::Assessment {
+                        decision: "no_independent_host_backbone_roots", strongest: None,
+                    });
+                }
+            } else {
+                let mut writer = BufWriter::new(OpenOptions::new().append(true).open(pool)?);
+                let (batches, reader) = crate::replay::source_batches(inputs);
+                let reviewed = (|| -> Result<()> {
+                    for batch in &batches {
+                        for mut entry in batch {
+                            let Some(i) = review.remove(entry.rec.id.as_slice()) else { continue };
+                            entry.ensure_seq();
+                            let read = &entry.rec;
+                            let row = &mut self.records[i];
+                            ensure!(digest(&read.seq) == row.declaration.sequence_sha256
+                                && read.qual.as_deref().map(digest) == row.declaration.quality_sha256,
+                                "guard flank review original bytes or qualities changed");
+                            let assessment = backbone.evaluate(&read.seq, &row.foreign_intervals);
+                            if assessment.admitted() {
+                                write_rec(&mut writer, read)?;
+                                counts.reads += 1;
+                                counts.bases += read.seq.len() as u64;
+                            }
+                            row.flank_review = Some(assessment);
+                        }
+                    }
+                    ensure!(review.is_empty(), "a guarded original is missing from the flank review input");
+                    writer.flush()?;
+                    Ok(())
+                })();
+                drop(batches);
+                let read_result = reader.join().map_err(|_| anyhow::anyhow!("guard flank input reader panicked"))?;
+                reviewed?;
+                read_result?;
+            }
+        }
+        summary.admitted_reads_before_output_caps = counts.reads;
+        self.guard_summary = Some(summary);
+        Ok(counts)
     }
 
     pub(crate) fn mask(&self, id: &[u8]) -> u8 {
@@ -395,8 +560,12 @@ impl Exclusions {
         let library_walk_skipped_targets = bait.targets.iter().enumerate()
             .filter(|(i, _)| kmer_gate && self.protects(*i))
             .map(|(_, t)| t.name.clone()).collect();
+        let policy = if self.guard.is_some() {
+            "guarded originals are prohibited from bait growth; only mitochondrial originals backed by host flanks may join the final target pool"
+        } else {
+            "prohibited target membership and read-derived bait after initial seed loading; original diagnostics remain available"
+        };
         ExclusionReport { schema: EXCLUSION_SCHEMA, manifest: self.manifest, scope: self.scope,
-            policy: "prohibited target membership and read-derived bait after initial seed loading; original diagnostics remain available",
-            library_walk_skipped_targets, records: self.records }
+            policy, library_walk_skipped_targets, guard_flanks: self.guard_summary, records: self.records }
     }
 }
