@@ -1534,6 +1534,24 @@ fn plastid_graph_words(path: &Path) -> Result<crate::graph_end_addback::Words> {
     Ok(crate::graph_end_addback::plastid_words(&unitigs))
 }
 
+fn resolve_max_read_methylation(cfg: &RunConfig, log_auto: bool) -> Option<f64> {
+    cfg.max_read_methylation.or_else(|| {
+        if !cfg.methylation {
+            return None;
+        }
+        crate::methylation::auto_ingest_max_cg_methylation(&cfg.reads, cfg.seed_lineage).map(
+            |(cutoff, regime)| {
+                if log_auto {
+                    log(&format!(
+                        "methylation pre-recruitment filter: regime={regime}, auto max-read-methylation={cutoff:.2}"
+                    ));
+                }
+                cutoff
+            },
+        )
+    })
+}
+
 fn recruit_all(
     cfg: &RunConfig,
     organelles: &[&'static str],
@@ -1637,19 +1655,7 @@ fn recruit_all(
         if let Some(d) = cfg.recruit_depth {
             argv = argv.opt("--target-depth", d.to_string());
         }
-        let effective_max_meth = cfg.max_read_methylation.or_else(|| {
-            if !cfg.methylation {
-                return None;
-            }
-            crate::methylation::auto_ingest_max_cg_methylation(&cfg.reads, cfg.seed_lineage).map(
-                |(cutoff, regime)| {
-                    log(&format!(
-                        "methylation pre-recruitment filter: regime={regime}, auto max-read-methylation={cutoff:.2}"
-                    ));
-                    cutoff
-                },
-            )
-        });
+        let effective_max_meth = resolve_max_read_methylation(cfg, true);
         if let Some(m) = effective_max_meth {
             argv = argv.opt("--max-read-methylation", m.to_string());
         }
@@ -3251,6 +3257,8 @@ fn rescue_autonomous_closed_circles(
         }
         reader.join().expect("replay cache reader panicked")?;
     } else {
+        let auto_meth = resolve_max_read_methylation(cfg, false);
+        let _bam_meth_guard = crate::methylation::activate_bam_ingest_filter(auto_meth, 5);
         let (rx, reader) = crate::recruit::read_batches(&cfg.reads);
         for batch in rx {
             let classified: Vec<(u8, &crate::recruit::Rec)> = batch
@@ -3262,6 +3270,14 @@ fn rescue_autonomous_closed_circles(
             }
         }
         reader.join().expect("reader thread panicked")?;
+        if auto_meth.is_some() {
+            let (f_reads, f_bases) = crate::methylation::bam_ingest_filtered_counts();
+            if f_reads > 0 {
+                log(&format!(
+                    "tri-seed autonomous rescue: filtered {f_reads} hypermethylated BAM reads ({f_bases} bp)"
+                ));
+            }
+        }
     }
     w.flush()?;
     pw.flush()?;

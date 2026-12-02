@@ -3319,8 +3319,16 @@ fn build_gate(
     sketch: Option<crate::seedfree::GateSketch>,
     warnings: &mut Vec<String>,
 ) -> Result<DepthGate> {
+    let bam_meth_active = crate::methylation::bam_ingest_filter_active()
+        && cfg.inputs.iter().any(|p| crate::methylation::is_bam_path(p));
     let mut gate = if let Some(pre) = cfg.precomputed_gate.take() {
         pre
+    } else if bam_meth_active {
+        // When BAM methylation pre-filtering is active without a precomputed gate (e.g. --seeds
+        // or standalone `find recruit`), suspend the filter while sketching so depleted nuclear
+        // reads do not collapse `nuclear_peak_depth` (e.g. 21x -> 3x).
+        let _suspend = crate::methylation::suspend_bam_ingest_filter();
+        DepthGate::long_reads(&cfg.inputs)?
     } else {
         match (replay.filter(|r| r.ready), sketch) {
             (Some(cache), Some(s)) => {
@@ -4212,7 +4220,10 @@ pub(crate) fn run_with_options_and_gate(
     // The gate's first sketch pass, counted during the first pass over the inputs instead of in
     // a pass of its own (129-181 s for the two passes on 13-15 GB of DToL HiFi): whenever a gate
     // may be built, by the condition after the first pass or by a bootstrap.
+    let bam_meth_active = crate::methylation::bam_ingest_filter_active()
+        && cfg.inputs.iter().any(|p| crate::methylation::is_bam_path(p));
     let mut gate_sketch = (cfg.precomputed_gate.is_none()
+        && !bam_meth_active
         && (wants_gate || cfg.bootstrap)
         && (cfg.iterations.max(1) > 1 || cfg.max_read_depth.is_some()))
     .then(crate::seedfree::GateSketch::default);
