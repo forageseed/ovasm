@@ -37,6 +37,7 @@ use crate::recruit::peak_rss_mb;
 use crate::replicate::{self, Reproduced};
 
 mod supported_repeat_context;
+mod graph_placement;
 
 /// Fewest recruited bases that can hold an organelle genome at all (the smallest are tens of
 /// kb). Luzula sylvatica's mitochondrion (v3 holdout) recruited 4 reads, 4 kb, from distant
@@ -6344,6 +6345,25 @@ fn assemble_organelle(
                 ));
                 report["read_supported_repeat_fragments"] = json!(supported);
             }
+        }
+    }
+    if cfg.recover_mito_paths && cfg.read_type == ReadType::Hifi
+        && cfg.seed_lineage == crate::seeddb::Lineage::Landplants
+        && organelle == "mitochondrion" && status == "assembled"
+    {
+        let started = Instant::now();
+        if let Some(placement) = graph_placement::partition(dir, &graph, &fasta, &cfg.sample, &evidence, &linear)? {
+            for (key, file) in [
+                ("unpartitioned_organelle_graph", graph_placement::ORIGINAL),
+                ("unresolved_organelle_graph", graph_placement::SIDE),
+                ("graph_placement", graph_placement::PLACEMENT),
+            ] {
+                report["files"][key] = json!(path_str(&dir.join(file)));
+            }
+            log(&format!("retained {} unresolved mitochondrial graph segment(s) in {} ({:.2}s)",
+                placement["unresolved_segments"].as_array().map_or(0, Vec::len),
+                graph_placement::SIDE, started.elapsed().as_secs_f64()));
+            report["graph_placement"] = placement;
         }
     }
     report["status"] = json!(status);
