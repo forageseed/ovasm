@@ -1082,7 +1082,7 @@ const ADAPTERS: [&[u8]; 2] = [b"AGATCGGAAGAGC", b"CTGTCTCTTATACACATCT"];
 const ADAPTER_TAIL_MIN: usize = 10;
 /// A read cut shorter than this is left out: shorter than the bait's k-mers (k 21), it could neither
 /// be recruited nor counted.
-const ADAPTER_KEEP_MIN: usize = 21;
+pub(crate) const ADAPTER_KEEP_MIN: usize = 21;
 
 /// Where adapter read-through starts in a short read (`ADAPTERS`): the first whole adapter start, or
 /// at least `ADAPTER_TAIL_MIN` bases of one at the read's end. `None` for a clean or a long read.
@@ -6005,6 +6005,19 @@ pub(crate) fn run_with_options_and_gate(
             "source": if use_cached_quals { "qual_cache" } else if restore_qualities { "inputs" } else { "cache" }
         })));
         res = final_res;
+    }
+
+    if let Some(plan) = exclusions.as_mut() {
+        if let Some(t) = plan.guard_target() {
+            let stage = crate::metrics::StageGuard::start("guard_host_flanks");
+            let path = pass_path(&cfg.out_dir, &bait.targets[t].name);
+            let added = plan.admit_guard_flanks(&cfg.inputs, &path, &numt_path)?;
+            res.recruited[t].reads += added.reads;
+            res.recruited[t].bases += added.bases;
+            eprintln!("[ovasm] {}: guarded host flanks admitted {} original reads ({} bp) after baiting",
+                bait.targets[t].name, added.reads, added.bases);
+            stages.push(stage.finish());
+        }
     }
 
     let source_cand_guard = crate::metrics::StageGuard::start("source_candidates");

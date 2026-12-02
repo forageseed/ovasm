@@ -1,6 +1,9 @@
 //! Streaming whole-read or paired-fragment bait from sample protein evidence.
 
+mod competition;
 mod evidence;
+
+pub(crate) use competition::EXCLUSIONS as GUARD_EXCLUSIONS;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,7 +22,7 @@ use crate::pipeline::OrganelleChoice;
 use crate::seed_detect::Profile;
 use crate::seeddb::Lineage;
 
-use super::super::{dual_alphabet, load_library, scan_inputs_until, Record, ScanInputs};
+use super::super::{dual_alphabet, load_library_with_decoys, scan_inputs_until, Record, ScanInputs};
 use super::{cross_frame, staged, Detector};
 use evidence::{Call, Evidence, Scanner, SupportedRead};
 
@@ -37,6 +40,12 @@ pub(crate) struct Options {
     /// Read two short FASTQ inputs as synchronized original mate files.
     #[arg(long, requires = "ovseed")]
     pub(crate) ovseed_paired: bool,
+    /// Compare original HiFi reads across kingdoms and the bacterial decoy panel.
+    #[arg(long, requires = "ovseed")]
+    pub(crate) ovseed_compete_kingdoms: bool,
+    /// Save the winning lineage/target bait pools from the same competition scan.
+    #[arg(long, requires_all = ["ovseed", "ovseed_compete_kingdoms"])]
+    pub(crate) ovseed_bins: bool,
 }
 
 #[derive(Args)]
@@ -329,7 +338,11 @@ fn prepare_inputs(
         "invalid organelle target for .ovseed protein bait"
     );
     ensure!((1..=crate::kmer::MAX_K).contains(&recruit_k), "invalid .ovseed recruitment k");
-    let library_contents = load_library(library, Some(lineage))?;
+    let compete = options.ovseed_compete_kingdoms;
+    ensure!(!compete || (matches!(profile, Profile::Hifi) && matches!(input, ScanInputs::Separate(_))),
+        "cross-kingdom competition currently uses unpaired HiFi FASTA or FASTQ reads");
+    let scope = (!compete).then_some(lineage);
+    let library_contents = load_library_with_decoys(library, scope, compete)?;
     let library_timing = library_contents.timing;
     let mut phase = Instant::now();
     let library_name = library_contents.name.clone();
@@ -345,6 +358,13 @@ fn prepare_inputs(
         ".ovseed protein bait for short or CLR reads needs a format 4 or 5 profile with motif pairs");
     ensure!(!short || !pairs.is_empty(), "the selected .ovseed lineage has no short motif pairs");
     let mut indexed_targets: BTreeSet<_> = pairs.iter().map(|pair| pair.target.clone()).collect();
+    let competition = if compete {
+        Some(competition::Index::new(
+            library_contents.protein_profiles.as_ref().context("cross-kingdom competition needs lineage profiles")?,
+            library_contents.bacterial_decoys.as_ref().context("missing bacterial decoys")?,
+            lineage, code.context("missing genetic code for the main lineage")?,
+        )?)
+    } else { None };
     let (pack, mut core_by_target) = library_contents.into_protein(lineage, options.ovseed_genetic_code)?;
     let code = pack.genetic_code;
     let lineage_seconds = phase.elapsed().as_secs_f64();
@@ -395,18 +415,43 @@ fn prepare_inputs(
         && !selection.targets.is_empty()
         && selection.targets.values().all(|target| !target.core.is_empty());
     phase = Instant::now();
-    let early = scan_inputs_until(input, |bases| scanner.detect(bases), |records, detections| {
-        let mut observations = records.drain(..).zip(detections);
-        while let Some(first) = observations.next() {
-            let second = if paired { Some(observations.next().expect("paired batch")) } else { None };
-            selection.observe([Some(first), second].into_iter().flatten());
-        }
-        Ok(can_stop && selection.targets.values().all(|target| target.ready_to_stop(recruit_k)))
-    })?;
+    let early = if let Some(index) = &competition {
+        let mut output = competition::Output::new(out, options.ovseed_bins)?;
+        scan_inputs_until(input, true, |bases| {
+            let call = index.scan(bases);
+            let primary = (!call.excludes(lineage)).then(|| scanner.detect(bases));
+            (call, primary)
+        }, |records, decisions| {
+            for (record, (call, primary)) in records.drain(..).zip(decisions) {
+                output.observe(out, index, &record, &call)?;
+                if let Some(evidence) = primary {
+                    selection.observe([(record, evidence)]);
+                } else {
+                    selection.counts.reads_scanned += 1;
+                    selection.counts.bases_scanned += record.bases.len() as u64;
+                    selection.counts.fragments_scanned += 1;
+                }
+            }
+            Ok(false)
+        })?;
+        output.finish(out, allowed)?;
+        false
+    } else {
+        scan_inputs_until(input, false, |bases| scanner.detect(bases), |records, detections| {
+            let mut observations = records.drain(..).zip(detections);
+            while let Some(first) = observations.next() {
+                let second = if paired { Some(observations.next().expect("paired batch")) } else { None };
+                selection.observe([Some(first), second].into_iter().flatten());
+            }
+            Ok(can_stop && selection.targets.values().all(|target| target.ready_to_stop(recruit_k)))
+        })?
+    };
 
     let scan_seconds = phase.elapsed().as_secs_f64();
     phase = Instant::now();
-    fs::create_dir(out).with_context(|| format!("creating {}", out.display()))?;
+    if !compete {
+        fs::create_dir(out).with_context(|| format!("creating {}", out.display()))?;
+    }
     let mut sources = BufWriter::new(File::create(out.join("bait-sources.jsonl"))?);
     let mut baits = Vec::new();
     let mut targets = BTreeMap::new();
@@ -460,8 +505,16 @@ fn prepare_inputs(
         }));
     }
     sources.flush()?;
+    #[derive(Serialize)]
+    struct PrescanReport {
+        #[serde(flatten)]
+        fields: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cross_kingdom_competition: Option<PathBuf>,
+    }
+
     let mut report = BufWriter::new(File::create(out.join("report.json"))?);
-    serde_json::to_writer_pretty(&mut report, &json!({
+    let fields = json!({
         "library": library, "library_name": library_name, "library_sha256": library_sha,
         "inputs": reads, "profile": profile, "lineage": lineage.name(), "genetic_code": code,
         "detector": "protein", "methods": methods, "indexed_targets": indexed_targets,
@@ -472,7 +525,7 @@ fn prepare_inputs(
         "paired": paired, "requires_corroborated_core": v4,
         "recruit_k": recruit_k, "minimum_distinct_reads_per_core_family": MIN_READS,
         "max_retained_reads_per_family": MAX_RECORDS_PER_FAMILY,
-        "early_stop_enabled": can_stop, "stopped_early": early,
+        "early_stop_enabled": can_stop && !compete, "stopped_early": early,
         "plant_mitochondrial_full_scan": scan_plant_mitochondria,
         "fungal_mitochondrial_full_scan": scan_fungal_mitochondria,
         "stop_reason": if early { "core_threshold_reached" } else { "input_exhausted" },
@@ -487,7 +540,14 @@ fn prepare_inputs(
             "motif_index_seconds": motif_index_seconds, "scan_seconds": scan_seconds,
             "bait_export_seconds": phase.elapsed().as_secs_f64(),
         },
-    }))?;
+    });
+    serde_json::to_writer_pretty(
+        &mut report,
+        &PrescanReport {
+            fields,
+            cross_kingdom_competition: compete.then(|| out.join("guard-report.json")),
+        },
+    )?;
     writeln!(report)?;
     report.flush()?;
     Ok(baits)
@@ -554,7 +614,7 @@ mod tests {
         let mut hit = anchor("mitochondrion", 300, [10, 60]);
         hit.family = family.into();
         SupportedRead {
-            source: Record { file_index: 0, ordinal: index, id: format!("read{index}"), raw_id: Vec::new(), bases: vec![b'A'; 120] },
+            source: Record { file_index: 0, ordinal: index, id: format!("read{index}"), raw_id: Vec::new(), bases: vec![b'A'; 120], quality: None },
             anchors: vec![Anchor::Full(hit)],
             reliable_families: reliable.then(|| family.to_owned()).into_iter().collect(),
             distributed_support: false,
