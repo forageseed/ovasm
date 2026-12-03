@@ -233,11 +233,15 @@ fn anchor_read_to_mol(
     Some(AlignedRead { forward, seq, anchors })
 }
 
-fn alignment_identity(aligned: &AlignedRead, mol: &MoleculeRecord, k: usize) -> (usize, usize) {
+fn alignment_identity(aligned: &AlignedRead, mol: &MoleculeRecord, k: usize) -> (usize, usize, usize) {
     let mol_len = mol.seq.len();
     if mol_len == 0 {
-        return (0, 0);
+        return (0, 0, 0);
     }
+    let span = match (aligned.anchors.first(), aligned.anchors.last()) {
+        (Some(first), Some(last)) => (last.mol_pos + k).saturating_sub(first.mol_pos),
+        _ => 0,
+    };
     let mut last_m = 0usize;
     let mut mm = 0usize;
     let mut cmp = 0usize;
@@ -263,23 +267,66 @@ fn alignment_identity(aligned: &AlignedRead, mol: &MoleculeRecord, k: usize) -> 
             last_m = end_m;
         }
     }
-    (mm, cmp)
+    (mm, cmp, span)
+}
+
+fn build_mol_kmer_sets(mols: &[MoleculeRecord], k: usize) -> Vec<FxHashSet<u64>> {
+    if mols.len() <= 1 {
+        return Vec::new();
+    }
+    mols.iter()
+        .map(|mol| {
+            let mut set = FxHashSet::default();
+            if mol.seq.len() >= k {
+                let mut kmers = CanonicalKmers::new(&mol.seq, k);
+                while let Some((_, word, _)) = kmers.next_oriented() {
+                    set.insert(word);
+                }
+            }
+            set
+        })
+        .collect()
 }
 
 fn select_read_alignments(
     raw_seq: &[u8],
     mols: &[MoleculeRecord],
     indices: &[FxHashMap<u64, (usize, bool)>],
+    mol_kmer_sets: &[FxHashSet<u64>],
     cfg: PhaseConfig,
 ) -> Vec<(usize, AlignedRead)> {
+    let mut allowed = vec![true; mols.len()];
+    if mols.len() > 1 && mol_kmer_sets.len() == mols.len() && raw_seq.len() >= cfg.k {
+        let mut hits = vec![0usize; mols.len()];
+        let mut kmers = CanonicalKmers::new(raw_seq, cfg.k);
+        while let Some((_, word, _)) = kmers.next_oriented() {
+            for (j, set) in mol_kmer_sets.iter().enumerate() {
+                if set.contains(&word) {
+                    hits[j] += 1;
+                }
+            }
+        }
+        let max_hits = hits.iter().copied().max().unwrap_or(0);
+        if max_hits > 0 {
+            for (j, &h) in hits.iter().enumerate() {
+                if h * 100 < max_hits * 75 {
+                    allowed[j] = false;
+                }
+            }
+        }
+    }
     let max_mm_permille = if cfg.r10 { 45 } else { 25 };
+    let min_cmp_tenths = if cfg.r10 { 4 } else { 6 };
     let mut candidates: Vec<(usize, AlignedRead, usize, usize)> = Vec::new();
     for (mol_idx, (mol, idx)) in mols.iter().zip(indices).enumerate() {
+        if !allowed[mol_idx] {
+            continue;
+        }
         let Some(aligned) = anchor_read_to_mol(raw_seq, mol, idx, cfg) else {
             continue;
         };
-        let (mm, cmp) = alignment_identity(&aligned, mol, cfg.k);
-        if cmp < 200 || mm * 1000 > cmp * max_mm_permille {
+        let (mm, cmp, span) = alignment_identity(&aligned, mol, cfg.k);
+        if cmp < 200 || mm * 1000 > cmp * max_mm_permille || cmp * 10 < span * min_cmp_tenths {
             continue;
         }
         candidates.push((mol_idx, aligned, mm, cmp));
@@ -311,7 +358,7 @@ fn select_read_alignments(
 fn align_gap_bases(read_sub: &[u8], ref_sub: &[u8]) -> Option<Vec<(usize, usize)>> {
     let n = read_sub.len();
     let m = ref_sub.len();
-    if n == 0 || m == 0 || n > 120 || m > 120 || n.abs_diff(m) > 12 {
+    if n == 0 || m == 0 || n > 200 || m > 200 || n.abs_diff(m) > 12 {
         return None;
     }
     let w = m + 1;
@@ -391,7 +438,7 @@ fn tally_read_pileup(
                 }
                 last_m = end_m;
             }
-        } else if dr.abs_diff(dm) <= 12 && dm <= 120 && dr <= 120 {
+        } else if dr.abs_diff(dm) <= 12 && dm <= 200 && dr <= 200 {
             let ref_slice: Vec<u8> = (start_m..end_m).map(|p| mol_seq[p % mol_len]).collect();
             if let Some(pairs) = align_gap_bases(&aligned.seq[start_r..end_r], &ref_slice) {
                 for (ri, rj) in pairs {
@@ -510,8 +557,8 @@ fn call_het_sites(mol: &MoleculeRecord, pileup: &[[[u32; 4]; 2]], cfg: PhaseConf
         if !strand_ok {
             continue;
         }
-        if near_homopolymer(&mol.seq, pos, mol.circular, cfg.max_hp_run)
-            && (!cfg.r10 || c1 * 4 < biallelic)
+        if cfg.r10 && near_homopolymer(&mol.seq, pos, mol.circular, cfg.max_hp_run)
+            && c1 * 4 < biallelic
         {
             continue;
         }
@@ -574,7 +621,7 @@ fn call_read_sites(
                 }
             }
             (flank_mm <= cfg.max_flank_mm).then(|| aligned.seq[r_pos]).and_then(encode_base)
-        } else if dr.abs_diff(dm) <= 12 && dm <= 120 && dr <= 120 {
+        } else if dr.abs_diff(dm) <= 12 && dm <= 200 && dr <= 200 {
             let ref_slice: Vec<u8> = (a.mol_pos..a.mol_pos + dm).map(|p| mol.seq[p % mol_len]).collect();
             let rel_j = target_m - a.mol_pos;
             align_gap_bases(&aligned.seq[a.read_pos..end_r], &ref_slice).and_then(|pairs| {
@@ -853,7 +900,8 @@ pub(crate) fn resolve_molecules(
     let indices: Vec<_> = mols.iter()
         .map(|m| build_single_molecule_index(m, cfg.k))
         .collect();
-    if indices.iter().all(FxHashMap::is_empty) {
+    let mol_kmer_sets = build_mol_kmer_sets(&mols, cfg.k);
+    if indices.iter().all(FxHashMap::is_empty) && mol_kmer_sets.is_empty() {
         return Ok(());
     }
 
@@ -872,7 +920,7 @@ pub(crate) fn resolve_molecules(
             }
             reads_scanned += 1;
             let mut any_aligned = false;
-            for (mol_idx, aligned) in select_read_alignments(&read.seq, &mols, &indices, cfg) {
+            for (mol_idx, aligned) in select_read_alignments(&read.seq, &mols, &indices, &mol_kmer_sets, cfg) {
                 any_aligned = true;
                 tally_read_pileup(&aligned, &mols[mol_idx].seq, &mut pileups[mol_idx], cfg.k);
             }
@@ -915,7 +963,7 @@ pub(crate) fn resolve_molecules(
             if !seen2.insert(read.id.clone()) {
                 continue;
             }
-            for (mol_idx, aligned) in select_read_alignments(&read.seq, &mols, &indices, cfg) {
+            for (mol_idx, aligned) in select_read_alignments(&read.seq, &mols, &indices, &mol_kmer_sets, cfg) {
                 let sites = &sites_by_mol[mol_idx];
                 if sites.len() < 2 {
                     continue;
@@ -1380,6 +1428,51 @@ mod tests {
         let phased = read_fasta(&dir.join("molecules.phased.fasta")).unwrap();
         assert_eq!(phased.len(), 2);
         assert!(phased.iter().any(|r| r.seq == p1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tandem_duplicated_main_molecule_still_blocks_numt_cross_mapping() {
+        let dir = std::env::temp_dir().join(format!("ovasm-pooled-tandem-numt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (unit, _) = synthetic_parents(8_000, 654321, &[]);
+        // 2x tandem-duplicated main molecule (16 kb): single-molecule unique index is empty!
+        let mut tandem_main = Vec::with_capacity(16_000);
+        tandem_main.extend_from_slice(&unit);
+        tandem_main.extend_from_slice(&unit);
+        // 8 kb 90%-identical NUMT fragment matching unit.
+        let mut numt = unit.clone();
+        for i in (5..numt.len()).step_by(10) {
+            numt[i] = match numt[i] { b'A' => b'C', b'C' => b'G', b'G' => b'T', _ => b'A' };
+        }
+        let mol_fa = dir.join("molecules.fasta");
+        write_fasta_records(
+            &mol_fa,
+            [
+                ("linear.1 circular=false length=16000", tandem_main.as_slice()),
+                ("linear.2 circular=false length=8000", numt.as_slice()),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        let before = fs::read(&mol_fa).unwrap();
+        let mut reads = Vec::new();
+        for i in 0..80 {
+            let start = (i * 120) % 13_000;
+            let mut r = tandem_main[start..start + 3_000].to_vec();
+            if i % 2 == 1 {
+                r = revcomp(&r);
+            }
+            reads.push((format!("tm{i}"), r));
+        }
+        let fq = dir.join("tandem_numt.fastq");
+        write_fq(&fq, &reads);
+        let mut report = json!({});
+        resolve_molecules(&dir, &mol_fa, &[fq], true, &mut report).unwrap();
+        assert_eq!(report["pooled_or_heteroplasmic"]["het_sites"], json!(0));
+        assert_eq!(fs::read(&mol_fa).unwrap(), before);
+        assert!(!dir.join("molecules.phased.fasta").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
