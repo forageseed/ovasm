@@ -1,9 +1,10 @@
-Bootstrap: docker
+Bootstrap: {{ ovasm_bootstrap }}
 From: {{ ovasm_base }}
 
 # Run from the OVASM source root with a Linux release executable.
 # apptainer build --fakeroot --build-arg ovasm_binary=/absolute/path/to/ovasm output.sif ovasm.def
 %arguments
+    ovasm_bootstrap=docker
     ovasm_base=ubuntu:24.04
 
 %files
