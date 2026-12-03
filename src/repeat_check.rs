@@ -11,6 +11,10 @@ use crate::junction_support::{self as junction, Molecule, K};
 use crate::kmer::CanonicalKmers;
 
 const FLANK: usize = 160;
+const MAX_SEED_GAP: usize = 512;
+const MAX_SUBSTITUTION_PERCENT: usize = 3;
+const EDGE_SUBSTITUTION_COST: i32 = 7;
+const EDGE_SCORE_DROP: i32 = 32;
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -20,7 +24,7 @@ pub(crate) struct Args {
     /// Original long reads for this sample (FASTA or FASTQ, including .gz).
     #[arg(long = "reads", required = true)]
     reads: Vec<PathBuf>,
-    /// Minimum length of an exact repeat, independently of the assembly k.
+    /// Minimum length of a two-copy repeat, independently of the assembly k.
     #[arg(long, default_value_t = 100)]
     min_repeat_bp: usize,
     /// Output JSON with observed and expected repeat crossings.
@@ -32,16 +36,81 @@ pub(crate) fn check(args: Args) -> Result<()> {
     run(&args.assembly, &args.reads, args.min_repeat_bp, &args.out)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Position {
     record: usize,
     start: usize,
 }
 
+#[derive(Clone, Copy)]
+struct Seed {
+    position: Position,
+    canonical_forward: bool,
+}
+
 struct Occurrences {
-    first: Position,
-    second: Option<Position>,
+    first: Seed,
+    second: Option<Seed>,
     count: usize,
+}
+
+/// The two genomic k-mer starts at the beginning of an ungapped alignment.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MatchStart {
+    first: Position,
+    second: Position,
+    reverse: bool,
+}
+
+impl MatchStart {
+    fn aligned_positions(self, offset: i64) -> (i64, i64) {
+        let x = self.first.start as i64 + offset;
+        let y = self.second.start as i64;
+        (x, if self.reverse { y + K as i64 - 1 - offset } else { y + offset })
+    }
+
+    fn equal_at(self, molecules: &[Molecule], offset: i64) -> Option<bool> {
+        let (x, y) = self.aligned_positions(offset);
+        let a = base(&molecules[self.first.record], x)?;
+        let b = base(&molecules[self.second.record], y)?;
+        let b = if self.reverse {
+            match b {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                _ => b'A',
+            }
+        } else {
+            b
+        };
+        Some(a == b)
+    }
+
+    fn shifted(self, molecules: &[Molecule], offset: i64) -> Option<Self> {
+        let (x, y) = self.aligned_positions(offset);
+        let y = if self.reverse { y - (K as i64 - 1) } else { y };
+        Some(Self {
+            first: Position { start: base_index(&molecules[self.first.record], x)?, ..self.first },
+            second: Position { start: base_index(&molecules[self.second.record], y)?, ..self.second },
+            ..self
+        })
+    }
+
+    fn max_len(self, molecules: &[Molecule]) -> usize {
+        molecules[self.first.record].sequence.len().min(molecules[self.second.record].sequence.len())
+    }
+}
+
+struct ExactBlock {
+    start: MatchStart,
+    len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Link {
+    next: usize,
+    gap: usize,
+    substitutions: usize,
 }
 
 #[derive(Serialize)]
@@ -53,13 +122,14 @@ struct Copy {
 
 struct Locus {
     copies: [Copy; 2],
-    repeat: Vec<u8>,
+    repeats: [Vec<u8>; 2],
+    substitutions: usize,
     left: [Vec<u8>; 2],
     right: [Vec<u8>; 2],
     unique: bool,
 }
 
-type LocusKey = (Vec<u8>, [Vec<u8>; 2], [Vec<u8>; 2]);
+type LocusKey = ([Vec<u8>; 2], [Vec<u8>; 2], [Vec<u8>; 2]);
 
 impl Locus {
     fn key(&self) -> LocusKey {
@@ -67,9 +137,9 @@ impl Locus {
             pair.sort();
             pair
         };
-        let forward = (self.repeat.clone(), sorted(self.left.clone()), sorted(self.right.clone()));
+        let forward = (sorted(self.repeats.clone()), sorted(self.left.clone()), sorted(self.right.clone()));
         let reverse = (
-            revcomp(&self.repeat),
+            sorted(self.repeats.each_ref().map(|s| revcomp(s))),
             sorted(self.right.each_ref().map(|s| revcomp(s))),
             sorted(self.left.each_ref().map(|s| revcomp(s))),
         );
@@ -77,13 +147,17 @@ impl Locus {
     }
 }
 
-fn base(m: &Molecule, position: i64) -> Option<u8> {
+fn base_index(m: &Molecule, position: i64) -> Option<usize> {
     let i = if m.circular && !m.sequence.is_empty() {
         position.rem_euclid(m.sequence.len() as i64) as usize
     } else {
         usize::try_from(position).ok()?
     };
-    m.sequence.get(i).copied().filter(|b| b"ACGT".contains(b))
+    (i < m.sequence.len()).then_some(i)
+}
+
+fn base(m: &Molecule, position: i64) -> Option<u8> {
+    Some(m.sequence[base_index(m, position)?]).filter(|b| b"ACGT".contains(b))
 }
 
 fn window(m: &Molecule, start: i64, len: usize) -> Option<Vec<u8>> {
@@ -114,17 +188,18 @@ fn occurrences(molecules: &[Molecule]) -> FxHashMap<u64, Occurrences> {
         if m.circular {
             seq.extend_from_slice(&m.sequence[..K - 1]);
         }
-        for (start, key) in CanonicalKmers::new(&seq, K) {
-            let position = Position { record, start };
+        let mut kmers = CanonicalKmers::new(&seq, K);
+        while let Some((start, key, canonical_forward)) = kmers.next_oriented() {
+            let seed = Seed { position: Position { record, start }, canonical_forward };
             words
                 .entry(key)
                 .and_modify(|o: &mut Occurrences| {
                     o.count += 1;
                     if o.count == 2 {
-                        o.second = Some(position);
+                        o.second = Some(seed);
                     }
                 })
-                .or_insert(Occurrences { first: position, second: None, count: 1 });
+                .or_insert(Occurrences { first: seed, second: None, count: 1 });
         }
     }
     words
@@ -132,13 +207,72 @@ fn occurrences(molecules: &[Molecule]) -> FxHashMap<u64, Occurrences> {
 
 fn discover(molecules: &[Molecule], min_bp: usize) -> Vec<Locus> {
     let words = occurrences(molecules);
-    let mut loci = BTreeMap::new();
+    let mut blocks = Vec::new();
     for word in words.values().filter(|w| w.count == 2) {
         let first = word.first;
         let second = word.second.expect("two occurrences");
         // Position order can change within an inverted copy that crosses a circular origin.
         for (a, b) in [(first, second), (second, first)] {
-            if let Some(locus) = extend_repeat(molecules, &words, a, b, min_bp) {
+            let start = MatchStart {
+                first: a.position,
+                second: b.position,
+                reverse: a.canonical_forward != b.canonical_forward,
+            };
+            if start.equal_at(molecules, -1) == Some(true) {
+                continue;
+            }
+            let mut len = K;
+            let limit = start.max_len(molecules);
+            while len < limit && start.equal_at(molecules, len as i64) == Some(true) {
+                len += 1;
+            }
+            blocks.push(ExactBlock { start, len });
+        }
+    }
+
+    let index: FxHashMap<_, _> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let mut has_previous = vec![false; blocks.len()];
+    let links: Vec<_> = blocks.iter().map(|b| {
+        let link = next_block(b, molecules, &index);
+        if let Some(link) = link {
+            has_previous[link.next] = true;
+        }
+        link
+    }).collect();
+
+    let mut loci = BTreeMap::new();
+    let mut merged = vec![false; blocks.len()];
+    for (i, block) in blocks.iter().enumerate() {
+        if has_previous[i] || links[i].is_none() {
+            continue;
+        }
+        let mut chain = vec![i];
+        let mut len = block.len;
+        let mut substitutions = 0;
+        let limit = block.start.max_len(molecules);
+        let mut last = i;
+        while let Some(link) = links[last] {
+            let extension = link.gap + blocks[link.next].len;
+            if extension > limit - len {
+                break;
+            }
+            len += extension;
+            substitutions += link.substitutions;
+            last = link.next;
+            chain.push(last);
+        }
+        if chain.len() > 1 {
+            if let Some(locus) = near_exact_locus(molecules, &words, block.start, len, substitutions, min_bp) {
+                loci.entry(locus.key()).or_insert(locus);
+                for i in chain {
+                    merged[i] = true;
+                }
+            }
+        }
+    }
+    for (i, block) in blocks.into_iter().enumerate() {
+        if !merged[i] {
+            if let Some(locus) = make_locus(molecules, &words, block.start, block.len, 0, min_bp) {
                 loci.entry(locus.key()).or_insert(locus);
             }
         }
@@ -146,45 +280,113 @@ fn discover(molecules: &[Molecule], min_bp: usize) -> Vec<Locus> {
     loci.into_values().collect()
 }
 
-fn extend_repeat(
+/// Link only the next exact block on the same strand and diagonal. A bounded gap
+/// admits clustered substitutions without chaining distant islands of homology.
+fn next_block(
+    block: &ExactBlock,
+    molecules: &[Molecule],
+    index: &FxHashMap<MatchStart, usize>,
+) -> Option<Link> {
+    let gap_budget = |gap| 4 + gap / 10;
+    let mut equal_run = 0;
+    let mut substitutions = 0;
+    let end = (block.len + MAX_SEED_GAP + K).min(block.start.max_len(molecules));
+    for offset in block.len..end {
+        if block.start.equal_at(molecules, offset as i64)? {
+            equal_run += 1;
+            if equal_run == K {
+                let next_start = offset + 1 - K;
+                let gap = next_start - block.len;
+                let seed = block.start.shifted(molecules, next_start as i64)?;
+                let &next = index.get(&seed)?;
+                return (gap > 0 && substitutions <= gap_budget(gap))
+                    .then_some(Link { next, gap, substitutions });
+            }
+        } else {
+            equal_run = 0;
+            substitutions += 1;
+            if substitutions > gap_budget(end - block.len) {
+                break;
+            }
+        }
+    }
+    None
+}
+
+/// Reclaim homologous ends that contain substitutions too close together to seed.
+/// This runs only for a stitched repeat. Pure exact matches keep their endpoints.
+fn extend_edge(
+    start: MatchStart,
+    molecules: &[Molecule],
+    offset: i64,
+    direction: i64,
+) -> (usize, usize) {
+    let (mut score, mut best_score) = (0, 0);
+    let mut substitutions = 0;
+    let mut best = (0, 0);
+    for i in 0..FLANK {
+        let Some(equal) = start.equal_at(molecules, offset + direction * i as i64) else {
+            break;
+        };
+        if equal {
+            score += 1;
+        } else {
+            score -= EDGE_SUBSTITUTION_COST;
+            substitutions += 1;
+        }
+        if score > best_score {
+            best = (i + 1, substitutions);
+            best_score = score;
+        }
+        if best_score - score >= EDGE_SCORE_DROP {
+            break;
+        }
+    }
+    best
+}
+
+fn near_exact_locus(
     molecules: &[Molecule],
     words: &FxHashMap<u64, Occurrences>,
-    a: Position,
-    b: Position,
+    start: MatchStart,
+    len: usize,
+    substitutions: usize,
     min_bp: usize,
 ) -> Option<Locus> {
-    let (ma, mb) = (&molecules[a.record], &molecules[b.record]);
-    let (x, y) = (a.start as i64, b.start as i64);
-    let reverse = window(ma, x, K) != window(mb, y, K);
-    let paired_base = |offset: i64| {
-        if reverse {
-            base(mb, y + K as i64 - 1 - offset).map(|b| match b {
-                b'A' => b'T',
-                b'C' => b'G',
-                b'G' => b'C',
-                _ => b'A',
-            })
-        } else {
-            base(mb, y + offset)
+    let (left, left_errors) = extend_edge(start, molecules, -1, -1);
+    let (right, right_errors) = extend_edge(start, molecules, len as i64, 1);
+    let extended_len = len + left + right;
+    let extended_errors = substitutions + left_errors + right_errors;
+    let within_limit = |bp, errors| errors * 100 <= bp * MAX_SUBSTITUTION_PERCENT;
+    if left + right > 0 && within_limit(extended_len, extended_errors) {
+        if let Some(locus) = start.shifted(molecules, -(left as i64)).and_then(|shifted| {
+            make_locus(molecules, words, shifted, extended_len, extended_errors, min_bp)
+        }) {
+            return Some(locus);
         }
-    };
-    let equal = |offset| matches!(
-        (base(ma, x + offset), paired_base(offset)), (Some(a), Some(b)) if a == b
-    );
-    // Only the first seed of a maximal match extends the repeat.
-    if equal(-1) {
+    }
+    if within_limit(len, substitutions) {
+        return make_locus(molecules, words, start, len, substitutions, min_bp);
+    }
+    None
+}
+
+fn make_locus(
+    molecules: &[Molecule],
+    words: &FxHashMap<u64, Occurrences>,
+    start: MatchStart,
+    len: usize,
+    substitutions: usize,
+    min_bp: usize,
+) -> Option<Locus> {
+    let MatchStart { first: a, second: b, reverse } = start;
+    let (ma, mb) = (&molecules[a.record], &molecules[b.record]);
+    if len < min_bp || len.saturating_add(2 * FLANK) > start.max_len(molecules) {
         return None;
     }
-    let mut len = K;
-    let limit = ma.sequence.len().min(mb.sequence.len());
-    while len < limit && equal(len as i64) {
-        len += 1;
-    }
-    if len < min_bp || len.saturating_add(2 * FLANK) > limit {
-        return None;
-    }
-    let y = if reverse { y + K as i64 - len as i64 } else { y };
-    let y = if mb.circular { y.rem_euclid(mb.sequence.len() as i64) } else { y };
+    let (x, y) = start.aligned_positions(0);
+    let y = if reverse { y + 1 - len as i64 } else { y };
+    let y = base_index(mb, y)? as i64;
     let distance = x.abs_diff(y) as usize;
     if a.record == b.record
         && (distance < len || (ma.circular && ma.sequence.len() - distance < len))
@@ -201,12 +403,14 @@ fn extend_repeat(
         hits.len() == FLANK - K + 1
             && hits.iter().all(|(_, key)| words.get(key).is_some_and(|w| w.count == 1))
     });
+    let second = window(mb, y, len)?;
     Some(Locus {
         copies: [
             Copy { record: ma.name.clone(), start_0based: a.start, reverse: false },
             Copy { record: mb.name.clone(), start_0based: y as usize, reverse },
         ],
-        repeat: window(ma, x, len)?,
+        repeats: [window(ma, x, len)?, if reverse { revcomp(&second) } else { second }],
+        substitutions,
         left: [la, lb],
         right: [ra, rb],
         unique,
@@ -242,6 +446,7 @@ struct Pairing {
 struct Measurement {
     copies: [Copy; 2],
     repeat_bp: usize,
+    substitutions: usize,
     status: &'static str,
     pairings: Vec<Pairing>,
     original_reads: u64,
@@ -305,7 +510,7 @@ pub(crate) fn run(
             continue;
         }
         let mut names = Vec::new();
-        for seq in locus.left.iter().chain(&locus.right).chain([&locus.repeat]) {
+        for seq in locus.left.iter().chain(&locus.right).chain(&locus.repeats) {
             let reverse = revcomp(seq);
             let forward = seq <= &reverse;
             let key = if forward { seq.clone() } else { reverse };
@@ -317,7 +522,9 @@ pub(crate) fn run(
             names.push((name.clone(), forward));
         }
         for (left, right) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-            groups.push([left, 4, right + 2].map(|i| names[i].clone()).to_vec());
+            // The two copies have the same length. Crossing evidence uses the
+            // outer anchors and span, so the inner sequence need not match a read.
+            groups.push([left, left + 4, right + 2].map(|i| names[i].clone()).to_vec());
         }
     }
     let mut hits = FxHashMap::<(usize, usize), u8>::default();
@@ -395,7 +602,8 @@ pub(crate) fn run(
         };
         measured.push(Measurement {
             copies: locus.copies,
-            repeat_bp: locus.repeat.len(),
+            repeat_bp: locus.repeats[0].len(),
+            substitutions: locus.substitutions,
             status,
             pairings: contexts,
             original_reads: n[0],
@@ -408,10 +616,11 @@ pub(crate) fn run(
     }
     let data = serde_json::json!({
         "schema": "ovasm.repeat-check.v1",
-        "scope": "local two-copy exact repeats; single reads spanning both anchors",
+        "scope": "local two-copy ungapped repeats with single reads spanning both anchors",
         "assembly": assembly,
         "reads": reads,
         "min_repeat_bp": min_bp,
+        "max_substitution_fraction": MAX_SUBSTITUTION_PERCENT as f64 / 100.0,
         "library_span_median": molecules_with_library.span_median,
         "library_span_max": molecules_with_library.span_max,
         "repeats": measured,
@@ -440,6 +649,25 @@ mod tests {
         Molecule { name: "mt".into(), sequence: seq, circular: true, path: None }
     }
 
+    fn imperfect_molecule(reverse: bool) -> (Molecule, usize) {
+        let first = dna(5, 2000);
+        let mut second = first.clone();
+        // The ends have no exact 31-mer and one internal 35-bp gap has six substitutions.
+        let substitutions = [9, 20, 31, 43].into_iter().chain((93..=1793).step_by(50)).chain([
+            1863, 1868, 1874, 1881, 1894, 1897, 1941, 1952, 1963, 1974, 1985,
+        ]);
+        let count = substitutions.clone().count();
+        for i in substitutions {
+            second[i] = if second[i] == b'A' { b'C' } else { b'A' };
+        }
+        if reverse {
+            second = revcomp(&second);
+        }
+        let mut sequence = [dna(1, 449), first, dna(2, 467), second, dna(3, 487)].concat();
+        sequence.rotate_left(850);
+        (Molecule { name: "mt".into(), sequence, circular: true, path: None }, count)
+    }
+
     #[test]
     fn discovers_inverted_repeat_even_when_one_copy_crosses_the_origin() {
         let m = inverted_molecule();
@@ -447,18 +675,48 @@ mod tests {
         let r = discover(&[m], 100);
         assert_eq!(r.len(), 1);
         assert!(r[0].unique && r[0].copies[1].reverse);
-        assert!(r[0].repeat.len() >= 137);
-        assert!(r[0].copies.iter().any(|c| c.start_0based + r[0].repeat.len() > n));
+        assert!(r[0].repeats[0].len() >= 137);
+        assert!(r[0].copies.iter().any(|c| c.start_0based + r[0].repeats[0].len() > n));
+    }
+
+    #[test]
+    fn joins_substituted_copies_in_both_orientations_across_the_origin() {
+        for reverse in [false, true] {
+            let (m, substitutions) = imperfect_molecule(reverse);
+            let n = m.sequence.len();
+            let loci = discover(&[m], 100);
+            assert_eq!(loci.len(), 1);
+            let locus = &loci[0];
+            assert!(locus.unique);
+            assert_eq!(locus.copies[1].reverse, reverse);
+            assert_eq!(locus.substitutions, substitutions);
+            assert!(locus.repeats[0].len() >= 2000);
+            assert!(locus.copies.iter().any(|c| c.start_0based + locus.repeats[0].len() > n));
+        }
+    }
+
+    #[test]
+    fn does_not_join_collinear_blocks_across_unrelated_sequence() {
+        let first = dna(4, 121);
+        let second = dna(5, 143);
+        let sequence = [
+            dna(1, 300), first.clone(), dna(6, 230), second.clone(), dna(2, 300),
+            first, dna(7, 230), second, dna(3, 300),
+        ].concat();
+        let m = Molecule { name: "mt".into(), sequence, circular: false, path: None };
+        let loci = discover(&[m], 100);
+        assert_eq!(loci.len(), 2);
+        assert!(loci.iter().all(|l| l.substitutions == 0 && l.repeats[0].len() < 150));
     }
 
     #[test]
     fn reads_count_once_and_conflicting_pairings_are_ambiguous() -> Result<()> {
-        let m = inverted_molecule();
+        let (m, substitutions) = imperfect_molecule(true);
         let seq = String::from_utf8(m.sequence.clone())?;
         let records = discover(&[m], 100);
         let r = &records[0];
         let read = |left: usize, right: usize| -> Result<String> {
-            Ok(String::from_utf8([&r.left[left][..], &r.repeat, &r.right[right][..]].concat())?)
+            Ok(String::from_utf8([&r.left[left][..], &r.repeats[left], &r.right[right][..]].concat())?)
         };
         let dir = std::env::temp_dir().join(format!(
             "ovasm-repeat-check-{}-{}",
@@ -482,6 +740,7 @@ mod tests {
         }
         fs::remove_dir(dir)?;
         let result = &data["repeats"][0];
+        assert_eq!(result["substitutions"], substitutions);
         assert_eq!(result["status"], "both_pairings_observed");
         assert_eq!(result["original_reads"], 1);
         assert_eq!(result["alternate_reads"], 1);

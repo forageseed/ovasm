@@ -61,8 +61,17 @@ fn sampled(seq: &[u8], k: usize, threshold: u64) -> impl Iterator<Item = u64> + 
         .filter(move |&km| mix64(km) < threshold)
 }
 
-fn sampled_packed(packed: &[u8], len: usize, k: usize, threshold: u64) -> impl Iterator<Item = u64> + '_ {
-    crate::kmer::PackedKmers::new(packed, len, k).filter(move |&km| mix64(km) < threshold)
+/// The sampled k-mers of a packed read, in order: `sampled` of its unpacked sequence. Every pass
+/// of the depth gate and of the protein seeds over the cached reads asks this of every read.
+fn sampled_packed(packed: &[u8], len: usize, k: usize, threshold: u64) -> Vec<u64> {
+    // one k-mer in `scale` (64) is sampled
+    let mut out = Vec::with_capacity(len / 48 + 4);
+    crate::kmer::for_each_packed_kmer(packed, len, k, |km| {
+        if mix64(km) < threshold {
+            out.push(km);
+        }
+    });
+    out
 }
 
 /// Fewest distinct sampled k-mers `DepthGate::copy_depth` judges a read by. A read inside a
@@ -283,6 +292,11 @@ impl GateSketch {
         sampled(seq, k, threshold).collect()
     }
 
+    /// `sample` of a read from its packed form (`replay::Entry::packed`): the same k-mers.
+    pub fn sample_packed(k: usize, threshold: u64, packed: &[u8], len: usize) -> Vec<u64> {
+        sampled_packed(packed, len, k, threshold)
+    }
+
     /// `k` and `threshold` for `sample`.
     pub fn sampling(&self) -> (usize, u64) {
         (self.k, self.threshold)
@@ -474,6 +488,43 @@ fn features(
 
 /// `features` of a read's sampled k-mers.
 fn features_of(kmers: &[u64], sketch: &Sketch, organelle_min: f64) -> Option<Features> {
+    features_and_depths(kmers, sketch, organelle_min).map(|(f, _)| f)
+}
+
+/// A read the nuclear pass found organelle-like but for its share of deep k-mers, which depends
+/// on the organelle threshold the pass is run to find: `DepthGate::organelle_like_candidates`
+/// then says what `DepthGate::profile_entry` would of every read, without another pass over them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GateCandidate {
+    /// The read's place in the input order.
+    pub read: u32,
+    /// Its median sampled depth (`ReadDepth::median`).
+    pub median: u32,
+    /// The read is organelle-like at every organelle threshold up to this depth: the depth that
+    /// `min_high_frac` of its counted k-mers reach.
+    pub deep_from: u32,
+}
+
+/// Most reads the nuclear pass keeps candidates of (`GateCandidate::read` is a u32); a library of
+/// more is read again by the protein seeds' pass 3.
+#[cfg(not(test))]
+const MAX_CANDIDATE_READS: usize = u32::MAX as usize;
+#[cfg(test)]
+const MAX_CANDIDATE_READS: usize = 5_000;
+
+/// The deepest threshold at which a read's share of deep k-mers is `min_high_frac`, from its
+/// counted depths in ascending order: `features_of` counts `high` k-mers at `organelle_min` or
+/// deeper and `passes` asks `high / n >= min_high_frac`; the least such `high` is `need` (the
+/// quotient only grows with it), and `need` k-mers are that deep exactly when the `need`-th
+/// deepest is. `None` when no k-mer is needed (`min_high_frac` not positive).
+fn deep_from(depths: &[u32], min_high_frac: f64) -> Option<u32> {
+    let n = depths.len();
+    let need = (0..=n).find(|&high| high as f64 / n as f64 >= min_high_frac)?;
+    (need > 0).then(|| depths[n - need])
+}
+
+/// `features_of`, and the depths it counted (2 and over) in ascending order.
+fn features_and_depths(kmers: &[u64], sketch: &Sketch, organelle_min: f64) -> Option<(Features, Vec<u32>)> {
     if kmers.is_empty() {
         return None;
     }
@@ -496,7 +547,7 @@ fn features_of(kmers: &[u64], sketch: &Sketch, organelle_min: f64) -> Option<Fea
     depths.sort_unstable();
     let q = |f: f64| depths[((depths.len() - 1) as f64 * f).round() as usize] as f64;
     let (q1, median, q3) = (q(0.25), q(0.5), q(0.75));
-    Some(Features {
+    let features = Features {
         sampled: kmers.len(),
         distinct_frac: distinct.len() as f64 / kmers.len() as f64,
         high_frac: high as f64 / depths.len() as f64,
@@ -506,7 +557,8 @@ fn features_of(kmers: &[u64], sketch: &Sketch, organelle_min: f64) -> Option<Fea
             f64::INFINITY
         },
         median,
-    })
+    };
+    Some((features, depths))
 }
 
 fn passes(f: &Features, p: &DiscoverParams) -> bool {
@@ -571,7 +623,8 @@ pub struct GateReport {
     pub organelle_min_depth: f64,
     /// The organelle threshold over the nuclear peak (3, or `find recruit --gate-fold`).
     pub depth_fold: f64,
-    /// "reads" (`nuclear_read_depth`), or "kmers" where no read-depth peak stands for a nuclear
+    /// "reads" (`nuclear_read_depth`), "low-depth read boundary" at its censoring floor and
+    /// "low-depth k-mer ratio" below it (`censored_nuclear_depth`), or "kmers" where no read-depth peak stands for a nuclear
     /// genome (the mode of the read-context k-mer histogram); "given" (`find recruit
     /// --nuclear-depth`) or "genome size" (`--genome-size`) where it was not judged.
     pub nuclear_source: &'static str,
@@ -588,6 +641,10 @@ pub struct GateReport {
     pub peak_window_bases: u64,
     /// The mode of the read-context k-mer histogram, the nuclear peak up to 0.2.1.
     pub kmer_peak_depth: u32,
+    /// At the censoring floor: the count-2 and count-3 k-mers and the depth they gave
+    /// (`censored_nuclear_depth`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub censored_depth: Option<CensoredDepth>,
     /// Candidate single-copy peak in a resolved two-population spectrum.
     /// The read-median peak still sets the global depth gate.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -682,6 +739,60 @@ fn nuclear_read_depth(
         }
     }
     (None, histogram)
+}
+
+/// Context-supported k-mers at count 2 a censored library must hold for `censored_nuclear_depth`
+/// (times the sampling scale of 64: 0.64 Mb of twice-seen sequence).
+const MIN_CENSORED_PAIRS: u64 = 10_000;
+
+/// The nuclear depth of a library whose read-depth estimate stands at the censoring floor
+/// (`MIN_JUDGED_DEPTH`, source "low-depth read boundary"), from the context-supported k-mer
+/// histogram of the nuclear pass (`context_supported_keys`): a sequence read at Poisson depth L
+/// leaves L^2/2 e^-L of its k-mers at count 2 and L^3/6 e^-L at count 3, so L = 3 n3 / n2 whatever
+/// the genome's size. Supported counts, not the raw sketch's: a k-mer counts only where its count
+/// lies in the middle half of a carrier read's depths, so a sequencing error that recurs twice
+/// in the reads of a deep organelle (count 2 among reads at 100x or more) is left out; in the raw
+/// counts such errors add to n2 and lower L, the direction that loosens the gate. Errors seen once
+/// do not enter either way; repeats and organelles add more to count 3 than to count 2 and can
+/// only raise it.
+/// Rounded, at least 1, and returned only below the floor: the read estimate is kept wherever
+/// the nucleus is at 3x or deeper, so nothing changes for a library whose nuclear peak is seen.
+///
+/// The read medians cannot tell 1x from 3x: they are taken over the k-mers seen twice or more
+/// (`features_of`), so the reads of a 1x nucleus stand at 2-3 and the estimate at the floor, the
+/// organelle threshold at 9x. ld1 depth ladder, nuclear tier 1x (2026-11-26): Potentilla
+/// anserina, mitochondrion at 8x, 11 of its ~175 reads passed the gate and the run failed;
+/// Carex laevigata, mitochondrion at 12x, 0.33 of 2.77 Mb. Their supported count-2 and count-3
+/// k-mers (741,462 and 248,884; 551,751 and 194,202) give 1.01 and 1.06.
+fn censored_nuclear_depth(supported: &FxHashMap<u32, u64>) -> CensoredDepth {
+    let at = |c| supported.get(&c).copied().unwrap_or(0);
+    let (n2, n3) = (at(2), at(3));
+    CensoredDepth {
+        n2,
+        n3,
+        ratio_depth: (n2 > 0).then(|| 3.0 * n3 as f64 / n2 as f64),
+        depth: poisson_depth_from_pairs(n2, n3),
+    }
+}
+
+/// The counts `censored_nuclear_depth` judged a censored library by, for `recruit.json`.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct CensoredDepth {
+    /// Context-supported distinct sketch k-mers at count 2 and 3.
+    pub n2: u64,
+    pub n3: u64,
+    /// 3 n3 / n2, the Poisson depth they stand for.
+    pub ratio_depth: Option<f64>,
+    /// The nuclear depth taken (rounded, under the floor), or None: the read estimate stays.
+    pub depth: Option<u32>,
+}
+
+fn poisson_depth_from_pairs(n2: u64, n3: u64) -> Option<u32> {
+    if n2 < MIN_CENSORED_PAIRS {
+        return None;
+    }
+    let depth = ((3.0 * n3 as f64 / n2 as f64).round() as u32).max(1);
+    (depth < MIN_JUDGED_DEPTH).then_some(depth)
 }
 
 /// Diagnostic only: do not replace an uncertain read peak with the often spurious 2x
@@ -856,29 +967,50 @@ fn nuclear_pass(batches: Batches, sketch: &Sketch, p: &DiscoverParams, threshold
     Ok((histogram, medians))
 }
 
+/// `nuclear_pass` over cached reads, and with `candidates` the reads that are organelle-like at
+/// some organelle threshold (`GateCandidate`), in input order: the pass has each read's sampled
+/// depths in hand, and the protein seeds' next pass over every read asked for them again only to
+/// compare them with the threshold this pass finds.
 fn nuclear_pass_entries(
     batches: EntryBatches,
     sketch: &Sketch,
     p: &DiscoverParams,
     threshold: u64,
+    mut candidates: Option<&mut Vec<GateCandidate>>,
+    kept_candidates: Option<&mut bool>,
 ) -> Result<NuclearPass> {
     let (rx, reader) = batches;
     let mut supported: Vec<MixHashSet<u64>> =
         (0..N_SHARDS).map(|_| MixHashSet::default()).collect();
     let mut medians: FxHashMap<u32, (u64, u64)> = FxHashMap::default();
+    let mut collect = candidates.is_some() && p.min_high_frac > 0.0;
+    let mut first = 0usize;
     for batch in rx.iter() {
+        // a candidate's read is numbered in a u32: past that many reads none is kept, and the
+        // caller reads the reads again instead (`organelle_like_candidates` is not offered)
+        if collect && first + batch.len() > MAX_CANDIDATE_READS {
+            collect = false;
+            if let Some(all) = candidates.as_deref_mut() {
+                *all = Vec::new();
+            }
+        }
         let chunk_sz = (batch.len() / (rayon::current_num_threads() * 2).max(1)).max(16);
-        let chunks: Vec<(Vec<Vec<u64>>, FxHashMap<u32, (u64, u64)>)> = batch
+        let chunks: Vec<(Vec<Vec<u64>>, FxHashMap<u32, (u64, u64)>, Vec<GateCandidate>)> = batch
             .par_chunks(chunk_sz)
-            .map(|recs| {
+            .enumerate()
+            .map(|(c, recs)| {
                 let mut local_keys = vec![Vec::new(); N_SHARDS];
                 let mut local_medians: FxHashMap<u32, (u64, u64)> = FxHashMap::default();
-                for r in recs {
+                let mut local_candidates = Vec::new();
+                for (j, r) in recs.iter().enumerate() {
                     let keys: Vec<u64> = match &r.packed {
-                        Some(packed) => sampled_packed(packed, r.len, p.k, threshold).collect(),
+                        Some(packed) => sampled_packed(packed, r.len, p.k, threshold),
                         None => sampled(&r.rec.seq, p.k, threshold).collect(),
                     };
-                    let median = features_of(&keys, sketch, 0.0)
+                    let profile = features_and_depths(&keys, sketch, 0.0);
+                    let median = profile
+                        .as_ref()
+                        .map(|(f, _)| f)
                         .filter(|f| f.sampled >= p.min_sampled)
                         .map(|f| f.median as u32);
                     if let Some(m) = median {
@@ -886,27 +1018,51 @@ fn nuclear_pass_entries(
                         e.0 += 1;
                         e.1 += r.len as u64;
                     }
+                    if let (true, Some((f, depths))) = (collect, &profile) {
+                        // `passes` but for `high_frac`, which `deep_from` stands for
+                        if f.sampled >= p.min_sampled
+                            && f.distinct_frac >= p.min_distinct
+                            && f.median > 0.0
+                            && f.spread <= p.max_spread
+                        {
+                            if let Some(deep_from) = deep_from(depths, p.min_high_frac) {
+                                local_candidates.push(GateCandidate {
+                                    read: (first + c * chunk_sz + j) as u32,
+                                    median: f.median as u32,
+                                    deep_from,
+                                });
+                            }
+                        }
+                    }
                     for km in context_supported_keys(keys, sketch) {
                         local_keys[shard_of(km)].push(km);
                     }
                 }
-                (local_keys, local_medians)
+                (local_keys, local_medians, local_candidates)
             })
             .collect();
-        for (_, local_medians) in &chunks {
+        first += batch.len();
+        for (_, local_medians, local_candidates) in &chunks {
             for (&m, &(reads, bases)) in local_medians {
                 let e = medians.entry(m).or_insert((0, 0));
                 e.0 += reads;
                 e.1 += bases;
             }
+            if let Some(all) = candidates.as_deref_mut() {
+                all.extend_from_slice(local_candidates);
+            }
         }
         supported.par_iter_mut().enumerate().for_each(|(s, set)| {
-            for (local_keys, _) in &chunks {
+            for (local_keys, _, _) in &chunks {
                 set.extend(local_keys[s].iter().copied());
             }
         });
     }
     reader.join().expect("reader thread panicked")?;
+    let kept = collect;
+    if let Some(flag) = kept_candidates {
+        *flag = kept;
+    }
     let histogram = finalize_nuclear_histogram(&supported, sketch);
     Ok((histogram, medians))
 }
@@ -1059,12 +1215,50 @@ impl DepthGate {
         Self::finish_with_nuclear(
             Instant::now(),
             sketch,
-            |sk, p| nuclear_pass_entries(source(), sk, p, threshold),
+            |sk, p| nuclear_pass_entries(source(), sk, p, threshold, None, None),
             params,
             threshold,
             label,
             MIN_NUCLEAR_GENOME,
         )
+    }
+
+    /// `long_reads_from_entries_sketch`, and the reads its nuclear pass found organelle-like at
+    /// some threshold (`organelle_like_candidates`); `None` when the gate's parameters do not let
+    /// a read's deep share be kept as one depth.
+    pub fn long_reads_from_entries_sketch_with_candidates(
+        sketch: GateSketch,
+        source: impl Fn() -> EntryBatches,
+        label: &'static str,
+    ) -> Result<(Self, Option<Vec<GateCandidate>>)> {
+        let params = long_read_gate_params();
+        let threshold = u64::MAX / params.scale;
+        let sketch = sketch.sketch;
+        let mut kept = false;
+        let mut candidates = Vec::new();
+        let gate = Self::finish_with_nuclear(
+            Instant::now(),
+            sketch,
+            |sk, p| nuclear_pass_entries(source(), sk, p, threshold, Some(&mut candidates), Some(&mut kept)),
+            params,
+            threshold,
+            label,
+            MIN_NUCLEAR_GENOME,
+        )?;
+        Ok((gate, kept.then_some(candidates)))
+    }
+
+    /// The reads `profile_entry` calls organelle-like at the gate's organelle threshold as it now
+    /// stands (`set_nuclear_depth`, `set_depth_fold`), with their median depths, in input order:
+    /// of the candidates this gate's nuclear pass kept.
+    pub fn organelle_like_candidates<'a>(
+        &'a self,
+        candidates: &'a [GateCandidate],
+    ) -> impl Iterator<Item = (u32, f64)> + 'a {
+        candidates
+            .iter()
+            .filter(move |c| f64::from(c.deep_from) >= self.organelle_min_depth)
+            .map(|c| (c.read, f64::from(c.median)))
     }
 
     fn long_reads_with(
@@ -1132,6 +1326,13 @@ impl DepthGate {
             }
         },
         };
+        // At the censoring floor the read medians say only "3x or less": take the depth from
+        // the count-2 and count-3 k-mers instead (`censored_nuclear_depth`).
+        let censored = (nuclear_source == "low-depth read boundary").then(|| censored_nuclear_depth(&kmers));
+        let (nuclear, nuclear_source) = match censored.and_then(|c| c.depth) {
+            Some(depth) => (depth, "low-depth k-mer ratio"),
+            None => (nuclear, nuclear_source),
+        };
         let single_copy_peak_depth = if nuclear_source == "reads" {
             candidate_single_copy_peak(&kmers, kmer_peak, nuclear, params.scale, min_genome)
         } else {
@@ -1142,6 +1343,8 @@ impl DepthGate {
             .then(|| read_peak_shape_supported(nuclear, &read_depth_histogram));
         let nuclear_depth_warning = if nuclear_source == "low-depth read boundary" {
             Some("automatic nuclear depth lies at the minimum judged read depth; lower depths are censored, so this boundary estimate is uncertain; use --nuclear-depth or --genome-size when independently known")
+        } else if nuclear_source == "low-depth k-mer ratio" {
+            Some("automatic nuclear depth is below the minimum judged read depth and was taken from the ratio of k-mers seen three times to those seen twice; the organelle threshold follows it; use --nuclear-depth or --genome-size when independently known")
         } else if low_peak.is_some() {
             Some("automatic nuclear depth uses a separate low-depth integer read peak because the original read estimate was an unsupported shoulder; this candidate is uncertain, inspect recruitment and use --nuclear-depth or --genome-size when independently known")
         } else { (nuclear_peak_shape_supported == Some(false)).then_some(
@@ -1170,6 +1373,7 @@ impl DepthGate {
             judged_reads:read_depth_histogram.iter().map(|h| h.1).sum(),
             peak_window_bases: window_bases,
             kmer_peak_depth: kmer_peak,
+            censored_depth: censored,
             single_copy_peak_depth,
             read_depth_histogram,
             integer_read_depth_histogram,
@@ -1259,7 +1463,7 @@ impl DepthGate {
     /// `profile` directly from a cached `Entry`, using 2-bit packed k-mers without unpacking ASCII.
     pub fn profile_entry(&self, entry: &crate::replay::Entry) -> Option<ReadDepth> {
         let kmers: Vec<u64> = match &entry.packed {
-            Some(packed) => sampled_packed(packed, entry.len, self.params.k, self.threshold).collect(),
+            Some(packed) => sampled_packed(packed, entry.len, self.params.k, self.threshold),
             None => sampled(&entry.rec.seq, self.params.k, self.threshold).collect(),
         };
         features_of(&kmers, &self.sketch, self.organelle_min_depth).map(|f| ReadDepth {
@@ -1634,6 +1838,156 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packed_sampling_gives_the_sampled_kmers_of_the_sequence() {
+        let mut s = 99u64;
+        for len in [0usize, 5, 20, 21, 22, 64, 1000, 20_000] {
+            let seq: Vec<u8> = (0..len)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    b"ACGT"[((s >> 60) & 3) as usize]
+                })
+                .collect();
+            let mut packed = vec![0u8; len.div_ceil(4)];
+            for (i, &b) in seq.iter().enumerate() {
+                let code = match b {
+                    b'A' => 0u8,
+                    b'C' => 1,
+                    b'G' => 2,
+                    _ => 3,
+                };
+                packed[i / 4] |= code << (2 * (i % 4));
+            }
+            for scale in [1u64, 4, 64] {
+                let threshold = u64::MAX / scale;
+                let want: Vec<u64> = sampled(&seq, 21, threshold).collect();
+                assert_eq!(sampled_packed(&packed, len, 21, threshold), want, "len {len} scale {scale}");
+                assert_eq!(GateSketch::sample_packed(21, threshold, &packed, len), GateSketch::sample(21, threshold, &seq));
+                if len >= 1000 && scale == 64 {
+                    assert!(!want.is_empty(), "the test samples k-mers");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nuclear_pass_candidates_are_the_organelle_like_reads_at_any_threshold() {
+        let dir = std::env::temp_dir().join(format!("ovasm-gate-candidates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fq = dir.join("reads.fq");
+        let mut s = 0x5eed_5eed_5eed_5eedu64;
+        let mut dna = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    b"ACGT"[((s >> 60) & 3) as usize]
+                })
+                .collect()
+        };
+        // a shallow genome, two deeper ones, reads across a deep and a shallow stretch (deep in
+        // part), a tandem array (its k-mers repeat in the read), reads too short to judge, and a
+        // read with a letter the cache does not pack
+        let (shallow, deep, deeper) = (dna(150_000), dna(6_000), dna(4_000));
+        let unit = dna(60);
+        let mut reads: Vec<Vec<u8>> = Vec::new();
+        for start in (0..shallow.len() - 3_000).step_by(500) {
+            reads.push(shallow[start..start + 3_000].to_vec());
+        }
+        for i in 0..200 {
+            let start = (i * 97) % (deep.len() - 2_500);
+            reads.push(deep[start..start + 2_500].to_vec());
+        }
+        for i in 0..400 {
+            let start = (i * 53) % (deeper.len() - 2_000);
+            reads.push(deeper[start..start + 2_000].to_vec());
+        }
+        for i in 0..60 {
+            let (a, b) = ((i * 71) % 3_000, (i * 911) % 140_000);
+            for share in [300usize, 1_000, 1_800, 2_300] {
+                reads.push([&deep[a..a + share], &shallow[b..b + 2_500 - share]].concat());
+            }
+        }
+        for _ in 0..30 {
+            reads.push(unit.iter().cycle().take(3_000).copied().collect());
+        }
+        for i in 0..40 {
+            reads.push(deep[i * 100..i * 100 + 300 + 30 * i].to_vec());
+        }
+        let mut odd = deep[1_000..3_500].to_vec();
+        odd[1_200] = b'N';
+        reads.push(odd);
+        let mut fastq = String::new();
+        for (i, read) in reads.iter().enumerate() {
+            fastq.push_str(&format!("@r{i}\n{}\n+\n{}\n", std::str::from_utf8(read).unwrap(), "I".repeat(read.len())));
+        }
+        std::fs::write(&fq, fastq).unwrap();
+        let (replay, sketch, _) =
+            crate::replay::Replay::build_with_gate_sketch(&dir.join("cache"), std::slice::from_ref(&fq)).unwrap();
+        let (mut gate, candidates) =
+            DepthGate::long_reads_from_entries_sketch_with_candidates(sketch, || replay.batches_lazy(), "test").unwrap();
+        let candidates = candidates.expect("the long-read gate keeps candidates");
+        assert!(reads.len() <= MAX_CANDIDATE_READS, "the test library is under the candidates' limit");
+        let mut sizes = Vec::new();
+        for fold in [0.5, 1.5, 3.0, 8.0, 20.0, 60.0, 500.0] {
+            gate.set_depth_fold(fold);
+            let (rx, reader) = replay.batches_lazy();
+            let want: Vec<(u32, f64)> = rx
+                .iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(i, entry)| {
+                    let d = gate.profile_entry(&entry)?;
+                    d.organelle_like.then_some((i as u32, d.median))
+                })
+                .collect();
+            reader.join().unwrap().unwrap();
+            let got: Vec<(u32, f64)> = gate.organelle_like_candidates(&candidates).collect();
+            assert_eq!(got, want, "depth fold {fold}");
+            sizes.push(want.len());
+        }
+        sizes.dedup();
+        assert!(sizes.len() >= 3, "the thresholds tell different sets of reads apart: {sizes:?}");
+        assert!(sizes[0] > 0 && *sizes.last().unwrap() == 0);
+        replay.remove().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_library_past_the_candidates_limit_keeps_none_and_its_gate_is_the_same() {
+        let dir = std::env::temp_dir().join(format!("ovasm-gate-candidates-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fq = dir.join("reads.fq");
+        let mut s = 0xfeed_beef_u64;
+        let genome: Vec<u8> = (0..30_000)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                b"ACGT"[((s >> 60) & 3) as usize]
+            })
+            .collect();
+        let mut fastq = String::new();
+        for i in 0..(MAX_CANDIDATE_READS + 500) {
+            let start = (i * 37) % (genome.len() - 1_500);
+            let read = std::str::from_utf8(&genome[start..start + 1_500]).unwrap();
+            fastq.push_str(&format!("@x{i}\n{read}\n+\n{}\n", "I".repeat(1_500)));
+        }
+        std::fs::write(&fq, fastq).unwrap();
+        let (replay, sketch, _) =
+            crate::replay::Replay::build_with_gate_sketch(&dir.join("cache"), std::slice::from_ref(&fq)).unwrap();
+        assert!(replay.total_reads() > MAX_CANDIDATE_READS);
+        let (with, candidates) =
+            DepthGate::long_reads_from_entries_sketch_with_candidates(sketch, || replay.batches_lazy(), "test").unwrap();
+        assert!(candidates.is_none(), "past the limit no candidates are offered");
+        let (_, sketch2, _) =
+            crate::replay::Replay::build_with_gate_sketch(&dir.join("cache2"), std::slice::from_ref(&fq)).unwrap();
+        let without = DepthGate::long_reads_from_entries_sketch(sketch2, || replay.batches_lazy(), "test").unwrap();
+        assert_eq!(with.nuclear_peak_depth, without.nuclear_peak_depth);
+        assert_eq!(with.organelle_min_depth, without.organelle_min_depth);
+        assert_eq!(with.report.read_depth_histogram, without.report.read_depth_histogram);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn nuclear_peak_skips_the_error_spike() {
         let mut raw = Vec::new();
         for i in 0..1000u64 {
@@ -1888,6 +2242,71 @@ mod tests {
             (small.nuclear_peak_depth, small.report.nuclear_source),
             (2, "kmers")
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn censored_depth_comes_from_the_count_two_and_three_kmers() {
+        // ld1 nuclear tier 1x: Potentilla anserina and Carex laevigata (context-supported counts)
+        assert_eq!(poisson_depth_from_pairs(741_462, 248_884), Some(1));
+        assert_eq!(poisson_depth_from_pairs(551_751, 194_202), Some(1));
+        // 2x: n3 / n2 = 2 / 3
+        assert_eq!(poisson_depth_from_pairs(300_000, 200_000), Some(2));
+        // at the floor or deeper the read estimate stays
+        assert_eq!(poisson_depth_from_pairs(300_000, 300_000), None);
+        assert_eq!(poisson_depth_from_pairs(300_000, 900_000), None);
+        // never 0, and not from a handful of k-mers
+        assert_eq!(poisson_depth_from_pairs(300_000, 10), Some(1));
+        assert_eq!(poisson_depth_from_pairs(MIN_CENSORED_PAIRS - 1, 3_000), None);
+    }
+
+    /// A 1x nucleus beside a 12x organelle: the read medians stand at the floor, the gate takes
+    /// 1x from the k-mer counts and the threshold follows; with the nucleus at 6x nothing changes.
+    #[test]
+    fn a_censored_library_gets_its_nuclear_depth_from_kmer_counts() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let nuclear: Vec<u8> = (0..6_000_000).map(|_| b"ACGT"[(next() % 4) as usize]).collect();
+        let organelle: Vec<u8> = (0..100_000).map(|_| b"ACGT"[(next() % 4) as usize]).collect();
+        let dir = std::env::temp_dir().join(format!("ovasm-gate-censored-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut library = |depth: usize, name: &str| {
+            let mut text = String::new();
+            for (tag, g, d) in [("n", &nuclear, depth), ("o", &organelle, 12)] {
+                for i in 0..g.len() * d / 10_000 {
+                    let st = (next() % (g.len() - 10_000) as u64) as usize;
+                    text.push_str(&format!(">{tag}{i}\n{}\n", std::str::from_utf8(&g[st..st + 10_000]).unwrap()));
+                }
+            }
+            let fa = dir.join(name);
+            std::fs::write(&fa, text).unwrap();
+            fa
+        };
+        let (shallow, resolved) = (library(1, "shallow.fa"), library(6, "resolved.fa"));
+        // a 6 Mb genome stands in for a nuclear one here
+        let gate = DepthGate::long_reads_with(|| read_batches(&[shallow.clone()]), "inputs", 150_000).unwrap();
+        assert_eq!(
+            (gate.report.nuclear_source, gate.nuclear_peak_depth, gate.organelle_min_depth),
+            ("low-depth k-mer ratio", 1, 3.0),
+            "{:?}", gate.report.integer_read_depth_histogram
+        );
+        assert_eq!(gate.report.nuclear_peak_depth, 1);
+        assert!(gate.report.nuclear_depth_warning.is_some_and(|w| w.contains("ratio of k-mers")));
+        assert_eq!(gate.report.judged_peak_depth, MIN_JUDGED_DEPTH, "the read estimate, kept for the report");
+        let c = gate.report.censored_depth.expect("the counts are reported");
+        assert_eq!(c.depth, Some(1));
+        assert!(c.n2 >= MIN_CENSORED_PAIRS && c.ratio_depth.is_some_and(|r| r < 1.5), "{c:?}");
+        let gate = DepthGate::long_reads_with(|| read_batches(&[resolved.clone()]), "inputs", 150_000).unwrap();
+        assert_eq!(gate.report.nuclear_source, "reads");
+        assert!((6..=8).contains(&gate.nuclear_peak_depth), "{}", gate.nuclear_peak_depth);
+        assert_eq!(gate.organelle_min_depth, 3.0 * f64::from(gate.nuclear_peak_depth));
+        assert!(gate.report.nuclear_depth_warning.is_none());
+        assert!(gate.report.censored_depth.is_none(), "not judged away from the floor");
         std::fs::remove_dir_all(&dir).ok();
     }
 

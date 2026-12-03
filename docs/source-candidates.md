@@ -1,7 +1,12 @@
 # Retained source and cross-organelle candidates
 
-Seed recruitment preserves its original `recruit/numt_candidates.fastq` unchanged.
-It also exports `recruit/source_candidates/`:
+Seed recruitment writes its original pool of partial reads, `recruit/numt_candidates.fastq`,
+and `recruit/source_candidates/` below. The read pools among them (`numt_candidates.fastq` and
+the `.fastq` files of `source_candidates/`) are intermediates: a run whose status is `complete`
+or `partial` removes them at its end and lists them in `summary.json` under
+`intermediates_removed` (the reports still name the paths they had). Run with
+`--keep-intermediates` to keep them; a `failed` or `no_molecule` run keeps them.
+The `.jsonl` and `.json` files stay.
 
 - `mitochondrion.fastq`: NUMT candidates compatible with mitochondrial bait.
 - `plastid.fastq`: NUPT candidates compatible with plastid bait.

@@ -745,6 +745,9 @@ struct GraphAttempts<'a> {
     /// plastid-copy rule needs most of a component to be plastid (`components::run_with_other`).
     finished_plastid_words: Option<&'a crate::graph_end_addback::Words>,
     profiles: &'a std::cell::RefCell<Vec<AttemptProfile>>,
+    /// A graph of more unitigs than this is not evaluated: the attempt returns its counts with no
+    /// molecule (the caller judges them). None: every graph is evaluated.
+    unitig_cap: Option<usize>,
 }
 
 /// The plant mitochondrion output rule (`master` module, `linearize::promote_master_circle`):
@@ -947,6 +950,32 @@ impl Attempts for GraphAttempts<'_> {
         };
         let filter_seconds = t_flt.elapsed().as_secs_f64();
         let open_ends = crate::assemble::open_ends(&graph);
+        if over_unitig_cap(unitigs, self.unitig_cap) {
+            // Potentilla anserina at nuclear 1x: 45 reads at k=1001 gave 2,759 unitigs, and
+            // evaluating them (1,420 molecules, search truncated) took 15.5 GB of 0.6 GB's run.
+            let k = assembly["k"].as_u64().context("assembly.json has no k")? as usize;
+            let rec = attempt_guard.finish();
+            self.profiles.borrow_mut().push(AttemptProfile {
+                k,
+                elapsed_seconds: rec.elapsed_seconds,
+                assemble_seconds,
+                filter_seconds,
+                evidence_seconds: 0.0,
+                linearize_seconds: 0.0,
+                stage_peak_rss_mb: rec.stage_peak_rss_mb,
+            });
+            log(&format!("k={k} gave {unitigs} unitigs, over the {} the caller evaluates", self.unitig_cap.unwrap_or(0)));
+            return Ok(Outcome {
+                k,
+                molecules: 0,
+                molecule_bases: 0,
+                circular_bases: 0,
+                pieces: 0,
+                total_length,
+                unitigs,
+                open_ends,
+            });
+        }
         if total_length == 0 {
             // nothing over the node threshold at this k: no molecule, and the ladder goes on
             // (`solve linearize` refuses an empty graph)
@@ -1377,6 +1406,35 @@ fn recruitment_summary(report: &Value, index: usize, organelle: &str, gated: boo
     Value::Object(out)
 }
 
+/// Recruited bases under `min_recruited_bases` still assembled, as a partial result
+/// (`below_minimum`): two animal mitogenomes' worth, enough for contigs. ld1 depth ladder, nuclear
+/// tier 1x (2026-11-26): the Potentilla anserina mitochondrion (295 kb) recruited 11 reads, 78 kb,
+/// and the run stopped with nothing; under the 100 kb land-plant floor the reads are too few for
+/// the genome but not for its pieces, and contigs say where recruitment stopped.
+const PARTIAL_MIN_RECRUITED_BASES: u64 = 30_000;
+
+/// `require_enough`, failing soft: under `min` but at `PARTIAL_MIN_RECRUITED_BASES` or more the
+/// reads are assembled and the result can only be partial (`result::organelle`); the note says
+/// so in `summary.json` (`seed_database.below_minimum`). Under both floors, the error as before.
+fn below_minimum(organelle: &str, reads: u64, bases: u64, source: &str, min: u64) -> Result<Option<Value>> {
+    match require_enough(organelle, reads, bases, source, min) {
+        Ok(()) => Ok(None),
+        // the refusal is for runs under both floors; this one is assembled, and says so
+        Err(_) if bases >= PARTIAL_MIN_RECRUITED_BASES.min(min) => {
+            log(&format!(
+                "{organelle}: {reads} reads ({bases} bp) recruited, under the {min} bp a genome \
+                 needs: assembling them anyway, as a partial result"
+            ));
+            Ok(Some(json!({"recruited_bases": bases, "recruited_reads": reads, "min_bases": min,
+                "note": format!("assembled from {reads} reads ({bases} bp) for the {organelle} from \
+                    {source}, fewer than the {min} bp a whole genome needs: the result is partial \
+                    (its contigs show where recruitment stopped); closer seeds (--seeds), seed-free \
+                    discovery (--recruit discover) or deeper reads may recruit the rest")})))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Stop before assembly when recruitment left too little to assemble anything.
 fn require_enough(organelle: &str, reads: u64, bases: u64, source: &str, min: u64) -> Result<()> {
     if bases >= min {
@@ -1580,6 +1638,24 @@ fn plastid_graph_words(path: &Path) -> Result<crate::graph_end_addback::Words> {
     Ok(crate::graph_end_addback::plastid_words(&unitigs))
 }
 
+fn resolve_max_read_methylation(cfg: &RunConfig, log_auto: bool) -> Option<f64> {
+    cfg.max_read_methylation.or_else(|| {
+        if !cfg.methylation {
+            return None;
+        }
+        crate::methylation::auto_ingest_max_cg_methylation(&cfg.reads, cfg.seed_lineage).map(
+            |(cutoff, regime)| {
+                if log_auto {
+                    log(&format!(
+                        "methylation pre-recruitment filter: regime={regime}, auto max-read-methylation={cutoff:.2}"
+                    ));
+                }
+                cutoff
+            },
+        )
+    })
+}
+
 fn recruit_all(
     cfg: &RunConfig,
     organelles: &[&'static str],
@@ -1683,19 +1759,7 @@ fn recruit_all(
         if let Some(d) = cfg.recruit_depth {
             argv = argv.opt("--target-depth", d.to_string());
         }
-        let effective_max_meth = cfg.max_read_methylation.or_else(|| {
-            if !cfg.methylation {
-                return None;
-            }
-            crate::methylation::auto_ingest_max_cg_methylation(&cfg.reads, cfg.seed_lineage).map(
-                |(cutoff, regime)| {
-                    log(&format!(
-                        "methylation pre-recruitment filter: regime={regime}, auto max-read-methylation={cutoff:.2}"
-                    ));
-                    cutoff
-                },
-            )
-        });
+        let effective_max_meth = resolve_max_read_methylation(cfg, true);
         if let Some(m) = effective_max_meth {
             argv = argv.opt("--max-read-methylation", m.to_string());
         }
@@ -1920,13 +1984,15 @@ fn recruit_all(
                 }
                 (None, None) => unreachable!("recruitment uses seeds, discovery or both"),
             };
-            require_enough(
+            if let Some(note) = below_minimum(
                 organelle,
                 n_reads,
                 n_bases,
                 &source,
                 min_recruited_bases(cfg.seed_lineage),
-            )?;
+            )? {
+                seed_info.insert("below_minimum".into(), note);
+            }
             Ok(Recruited {
                 reads: vec![reads],
                 kept: Some((n_reads, n_bases)),
@@ -3055,6 +3121,16 @@ fn pre_vet_open_component(
     None
 }
 
+/// Whether a graph of `unitigs` is over the cap, which is none when `cap` is None; a graph of
+/// exactly `cap` is evaluated.
+fn over_unitig_cap(unitigs: usize, cap: Option<usize>) -> bool {
+    cap.is_some_and(|cap| unitigs > cap)
+}
+
+/// Most unitigs a local closure's graph may have (`try_local_k_stepdown_close`): a graph of more
+/// is given up at once, without the evaluation that would find the same.
+const LOCAL_CLOSE_MAX_UNITIGS: usize = 150;
+
 fn try_local_k_stepdown_close(
     comp_reads: &[PathBuf],
     work_dir: &Path,
@@ -3084,13 +3160,14 @@ fn try_local_k_stepdown_close(
             rescued_repeat_copies: false,
             finished_plastid_words: None,
             profiles: &ga_profiles,
+            unitig_cap: Some(LOCAL_CLOSE_MAX_UNITIGS),
         };
         let Ok(o) = ga.attempt(Some(k_try)) else {
             continue;
         };
-        if o.unitigs > 150 || o.total_length > max_graph_bases {
+        if o.unitigs > LOCAL_CLOSE_MAX_UNITIGS || o.total_length > max_graph_bases {
             log(&format!(
-                "tri-seed local close aborted at k={k_try}: {} unitigs, {} bp (cap 150 / {max_graph_bases})",
+                "tri-seed local close aborted at k={k_try}: {} unitigs, {} bp (cap {LOCAL_CLOSE_MAX_UNITIGS} / {max_graph_bases})",
                 o.unitigs, o.total_length
             ));
             break;
@@ -3275,7 +3352,15 @@ fn rescue_autonomous_closed_circles(
         }
         Ok(())
     };
-    if let Some(replay) = retained_replay_dir.and_then(|dir| crate::replay::Replay::open_ready(dir.to_path_buf()).ok()) {
+    // a retained cache was written whole (`Replay::set_defer_remove`): one that cannot be read
+    // is an error, not a reason to read the inputs instead (their reads carry their qualities)
+    let retained = retained_replay_dir
+        .map(|dir| {
+            crate::replay::Replay::open_ready(dir.to_path_buf())
+                .with_context(|| format!("cannot read the retained recruitment cache {}", dir.display()))
+        })
+        .transpose()?;
+    if let Some(replay) = retained {
         let (rx, reader) = replay.batches_lazy();
         for batch in rx {
             let classified: Vec<Option<(u8, Vec<u8>)>> = batch
@@ -3298,6 +3383,8 @@ fn rescue_autonomous_closed_circles(
         }
         reader.join().expect("replay cache reader panicked")?;
     } else {
+        let auto_meth = resolve_max_read_methylation(cfg, false);
+        let _bam_meth_guard = crate::methylation::activate_bam_ingest_filter(auto_meth, 5);
         let (rx, reader) = crate::recruit::read_batches(&cfg.reads);
         for batch in rx {
             let classified: Vec<(u8, &crate::recruit::Rec)> = batch
@@ -3309,6 +3396,14 @@ fn rescue_autonomous_closed_circles(
             }
         }
         reader.join().expect("reader thread panicked")?;
+        if auto_meth.is_some() {
+            let (f_reads, f_bases) = crate::methylation::bam_ingest_filtered_counts();
+            if f_reads > 0 {
+                log(&format!(
+                    "tri-seed autonomous rescue: filtered {f_reads} hypermethylated BAM reads ({f_bases} bp)"
+                ));
+            }
+        }
     }
     w.flush()?;
     pw.flush()?;
@@ -3337,6 +3432,7 @@ fn rescue_autonomous_closed_circles(
         rescued_repeat_copies: false,
         finished_plastid_words: None,
         profiles: &sub_profiles,
+        unitig_cap: None,
     };
     let sub_ladder = k_ladder(&mut sub_attempts, true, None)?;
     let mol_path = asm_dir.join("molecules.fasta");
@@ -4081,6 +4177,223 @@ const SHALLOW_CORRECTED_MAX_DEPTH: f64 = 10.0;
 /// The depth gate's organelle threshold for `shallow_gate_retry`, in multiples of the nuclear
 /// peak: half the default 3, still above the nucleus.
 const SHALLOW_GATE_FOLD: f64 = 1.5;
+/// Remove the large recomputable intermediates this run recorded, and return them (paths as the
+/// run recorded them) with the bytes they took. Only the run's own recruitment folders are
+/// looked at: `<out>/recruit/` and its `round<N>/` folders, and the same under this process's
+/// staging folders (`<out>/.ovasm_run_<pid>[-n]/`, `RUN_DIR_PREFIX`; another process's are left
+/// alone). In each, the files its `recruit.json` names as `numt_output` and as the read pools of
+/// `source_candidates` (`mt_pt_shared_fastq`, `target_files[].fastq`), its targets' pass files
+/// (`.pass.<target>.fastq`) and its `input-cache/`, each only where it lies in that folder. Other
+/// runs under the same `--out` (another sample's folder, an old run's tree) are not walked. Links
+/// are removed, never followed.
+///
+/// Kept: each organelle's recruited reads (`recruit/<organelle>.fastq`, a round's too: the reads
+/// its assembly was built from, which `run` reports and `reconstruct --target-reads`,
+/// `pan sharing` and graph re-assembly read again), and every other file.
+///
+/// A 9.2 Gb Galium aparine run kept 117 MB of these besides 183 MB of recruited reads, Carpobrotus
+/// edulis (12.7 Gb of HiFi) 42 GB besides 2.1 GB, and the data disks filled with them.
+///
+/// What cannot be read or removed (a `recruit.json` that does not parse, a permission) is the
+/// third value, one message each, and the rest is still removed: the run's results are written
+/// by then, and the cleanup never fails it.
+pub(crate) fn remove_intermediates(out: &Path) -> (Vec<PathBuf>, u64, Vec<String>) {
+    remove_intermediates_of(out, std::process::id())
+}
+
+fn remove_intermediates_of(out: &Path, pid: u32) -> (Vec<PathBuf>, u64, Vec<String>) {
+    fn size(path: &Path) -> u64 {
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.is_dir() => fs::read_dir(path)
+                .map(|entries| entries.flatten().map(|e| size(&e.path())).sum())
+                .unwrap_or(0),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        }
+    }
+    /// `path` names a file of `dir` itself, or of its `sub` folder.
+    fn inside(dir: &Path, path: &Path, sub: Option<&str>) -> bool {
+        let (Some(parent), Ok(dir)) = (path.parent(), dir.canonicalize()) else {
+            return false;
+        };
+        let Ok(parent) = parent.canonicalize() else {
+            return false;
+        };
+        match sub {
+            None => parent == dir,
+            Some(s) => parent == dir.join(s),
+        }
+    }
+    fn recruit_dir(dir: &Path, removed: &mut Vec<PathBuf>, freed: &mut u64, errors: &mut Vec<String>) {
+        let mut files: Vec<PathBuf> = Vec::new();
+        if let Ok(text) = fs::read_to_string(dir.join("recruit.json")) {
+            let report: Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    errors.push(format!("cannot read {}: {e}", dir.join("recruit.json").display()));
+                    Value::Null
+                }
+            };
+            let named = |v: &Value| v.as_str().map(PathBuf::from);
+            if let Some(p) = named(&report["numt_output"]).filter(|p| inside(dir, p, None)) {
+                files.push(p);
+            }
+            let sc = &report["source_candidates"];
+            if let Some(p) = named(&sc["mt_pt_shared_fastq"]).filter(|p| inside(dir, p, Some("source_candidates"))) {
+                files.push(p);
+            }
+            for t in sc["target_files"].as_array().into_iter().flatten() {
+                if let Some(p) = named(&t["fastq"]).filter(|p| inside(dir, p, Some("source_candidates"))) {
+                    files.push(p);
+                }
+            }
+            for t in report["targets"].as_array().into_iter().flatten() {
+                if let Some(p) = t["name"].as_str().map(|name| crate::recruit::pass_path_of(dir, name)).filter(|p| inside(dir, p, None)) {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+        files.dedup();
+        for p in files {
+            if let Ok(m) = fs::symlink_metadata(&p) {
+                if !m.is_dir() {
+                    match fs::remove_file(&p) {
+                        Ok(()) => {
+                            *freed += m.len();
+                            removed.push(p);
+                        }
+                        Err(e) => errors.push(format!("cannot remove {}: {e}", p.display())),
+                    }
+                }
+            }
+        }
+        let cache = dir.join("input-cache");
+        if fs::symlink_metadata(&cache).is_ok_and(|m| m.is_dir()) {
+            let bytes = size(&cache);
+            match fs::remove_dir_all(&cache) {
+                Ok(()) => {
+                    *freed += bytes;
+                    removed.push(cache);
+                }
+                Err(e) => errors.push(format!("cannot remove {}: {e}", cache.display())),
+            }
+        }
+    }
+    fn run_tree(top: &Path, removed: &mut Vec<PathBuf>, freed: &mut u64, errors: &mut Vec<String>) {
+        let recruit = top.join("recruit");
+        if !fs::symlink_metadata(&recruit).is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+        recruit_dir(&recruit, removed, freed, errors);
+        let entries = match fs::read_dir(&recruit) {
+            Ok(entries) => entries,
+            Err(e) => {
+                errors.push(format!("cannot list {}: {e}", recruit.display()));
+                return;
+            }
+        };
+        let mut rounds: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.strip_prefix("round").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                    && e.file_type().is_ok_and(|t| t.is_dir())
+            })
+            .map(|e| e.path())
+            .collect();
+        rounds.sort();
+        for r in rounds {
+            recruit_dir(&r, removed, freed, errors);
+        }
+    }
+    let (mut removed, mut freed, mut errors) = (Vec::new(), 0u64, Vec::new());
+    if !out.is_dir() {
+        return (removed, freed, errors);
+    }
+    run_tree(out, &mut removed, &mut freed, &mut errors);
+    let own = format!("{RUN_DIR_PREFIX}{pid}");
+    let entries = match fs::read_dir(out) {
+        Ok(entries) => entries,
+        Err(e) => {
+            errors.push(format!("cannot list {}: {e}", out.display()));
+            return (removed, freed, errors);
+        }
+    };
+    let mut staged: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            (name == own.as_str()
+                || name.strip_prefix(own.as_str()).and_then(|r| r.strip_prefix('-')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+                && e.file_type().is_ok_and(|t| t.is_dir())
+        })
+        .map(|e| e.path())
+        .collect();
+    staged.sort();
+    for dir in staged {
+        // an attempt's folder: its own recruitment, and an organelle's folder in it
+        run_tree(&dir, &mut removed, &mut freed, &mut errors);
+        match fs::read_dir(&dir) {
+            Ok(entries) => {
+                for e in entries.flatten() {
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        run_tree(&e.path(), &mut removed, &mut freed, &mut errors);
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("cannot list {}: {e}", dir.display())),
+        }
+    }
+    (removed, freed, errors)
+}
+
+/// After a run: when its `result.json` status is `complete` or `partial` and intermediates are not
+/// kept, remove them (`remove_intermediates`) and list them in `summary.json` as
+/// `intermediates_removed` (the report still names the paths they had). A `failed` or
+/// `no_molecule` run keeps everything for debugging. Returns the bytes removed.
+///
+/// The run's results are written by then: what goes wrong here (a report that does not parse, a
+/// file that cannot be removed or rewritten) is a warning on stderr and, where summary.json can
+/// take it, an `errors` list beside the removed paths; the run still ends as it did.
+pub(crate) fn finish_intermediates(out: &Path, status: &str, keep: bool) -> u64 {
+    if keep || !matches!(status, "complete" | "partial") {
+        return 0;
+    }
+    let (removed, freed, mut errors) = remove_intermediates(out);
+    if removed.is_empty() && errors.is_empty() {
+        return 0;
+    }
+    let summary = out.join("summary.json");
+    if let Ok(text) = fs::read_to_string(&summary) {
+        match serde_json::from_str::<Value>(&text) {
+            Ok(mut report) => {
+                if let Some(map) = report.as_object_mut() {
+                    let mut entry = json!({
+                        "paths": removed.iter().map(|p| path_str(p)).collect::<Vec<_>>(),
+                        "bytes": freed,
+                        "kept_with": "--keep-intermediates",
+                    });
+                    if !errors.is_empty() {
+                        entry["errors"] = json!(errors);
+                    }
+                    map.insert("intermediates_removed".into(), entry);
+                    if let Err(e) = write_json(&summary, &report) {
+                        errors.push(format!("{e:#}"));
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("cannot read {}: {e}", summary.display())),
+        }
+    }
+    for e in &errors {
+        eprintln!("[ovasm] warning: removing the recruitment intermediates: {e}");
+    }
+    freed
+}
+
 /// Where a staged run (`staged_run`) makes its attempts: `<out>/.ovasm_run_<pid>[-n]/`, a folder
 /// the run creates itself (never one that was there before it) and removes when it is done.
 const RUN_DIR_PREFIX: &str = ".ovasm_run_";
@@ -4833,6 +5146,7 @@ fn assemble_organelle(
         rescued_repeat_copies: false,
         finished_plastid_words: finished_plastid.map(|pt| &pt.words).or(recruited_plastid_words.as_ref()),
         profiles: &attempt_profiles,
+        unitig_cap: None,
     };
     let k_ladder_guard = StageGuard::start("k_ladder");
     let mut ladder = match cfg.read_type {
@@ -5952,15 +6266,16 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
         && cfg.gated_recruit
         && cfg.placeholder_recruit_qualities
     {
-        cfg.shared_replay
-            .as_ref()
-            .and_then(|m| m.lock().ok())
-            .and_then(|mut g| {
-                g.as_mut().map(|r| {
-                    r.set_defer_remove(true);
-                    r.dir().to_path_buf()
-                })
-            })
+        match cfg.shared_replay.as_ref().and_then(|m| m.lock().ok()) {
+            Some(mut g) => match g.as_mut() {
+                Some(r) => {
+                    r.set_defer_remove(true)?;
+                    Some(r.dir().to_path_buf())
+                }
+                None => None,
+            },
+            None => None,
+        }
     } else {
         None
     };
@@ -6116,6 +6431,185 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_finished_run_loses_only_its_own_recorded_intermediates() {
+        let base = std::env::temp_dir().join(format!("ovasm-intermediates-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let out = base.join("run");
+        let write = |p: &Path, n: usize| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, vec![b'@'; n]).unwrap();
+        };
+        // a recruitment folder as recruit writes it, its recruit.json naming its files
+        let recruit_tree = |dir: &Path| {
+            let sc = dir.join("source_candidates");
+            for (f, n) in [
+                ("numt_candidates.fastq", 1000),
+                (".pass.mitochondrion.fastq", 300),
+                ("mitochondrion.fastq", 500),
+                ("plastid.fastq", 400),
+                ("recruit.json", 0),
+                ("source_candidates/mitochondrion.fastq", 200),
+                ("source_candidates/plastid.fastq", 100),
+                ("source_candidates/mt-pt-shared-reads.fastq", 50),
+                ("source_candidates/summary.json", 20),
+                ("source_candidates/nuclear-insertion-candidates.jsonl", 30),
+                ("input-cache/sequence.bin", 700),
+            ] {
+                write(&dir.join(f), n);
+            }
+            let report = json!({
+                "numt_output": dir.join("numt_candidates.fastq"),
+                "targets": [{"name": "mitochondrion"}, {"name": "plastid"}],
+                "outputs": [{"output": dir.join("mitochondrion.fastq")}, {"output": dir.join("plastid.fastq")}],
+                "source_candidates": {
+                    "mt_pt_shared_fastq": sc.join("mt-pt-shared-reads.fastq"),
+                    "original_merged_pool": dir.join("numt_candidates.fastq"),
+                    "target_files": [{"fastq": sc.join("mitochondrion.fastq")}, {"fastq": sc.join("plastid.fastq")}],
+                },
+            });
+            write_json(&dir.join("recruit.json"), &report).unwrap();
+        };
+        recruit_tree(&out.join("recruit"));
+        recruit_tree(&out.join("recruit/round2"));
+        let pid = 4242u32;
+        recruit_tree(&out.join(format!("{RUN_DIR_PREFIX}{pid}-1/recruit")));
+        // left alone: another process's staging folder, another sample's run, an old tree, and a
+        // recruit.json naming a file outside its folder
+        recruit_tree(&out.join(format!("{RUN_DIR_PREFIX}{}/recruit", pid + 1)));
+        recruit_tree(&out.join("other-sample/recruit"));
+        recruit_tree(&out.join("old/recruit/round1"));
+        write(&base.join("elsewhere.fastq"), 10);
+        let stray = out.join("recruit/round3");
+        write(&stray.join("x"), 1);
+        write_json(&stray.join("recruit.json"), &json!({"numt_output": base.join("elsewhere.fastq")})).unwrap();
+        let (removed, freed, errors) = remove_intermediates_of(&out, pid);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ours = |dir: &Path| {
+            vec![
+                dir.join("numt_candidates.fastq"),
+                dir.join(".pass.mitochondrion.fastq"),
+                dir.join("source_candidates/mitochondrion.fastq"),
+                dir.join("source_candidates/plastid.fastq"),
+                dir.join("source_candidates/mt-pt-shared-reads.fastq"),
+                dir.join("input-cache"),
+            ]
+        };
+        let mut want: Vec<PathBuf> = Vec::new();
+        for d in [out.join("recruit"), out.join("recruit/round2"), out.join(format!("{RUN_DIR_PREFIX}{pid}-1/recruit"))] {
+            want.extend(ours(&d));
+        }
+        let mut got = removed.clone();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(freed, 3 * (1000 + 300 + 200 + 100 + 50 + 700));
+        for p in &want {
+            assert!(fs::symlink_metadata(p).is_err(), "{} removed", p.display());
+        }
+        for d in [out.join("recruit"), out.join("recruit/round2")] {
+            for f in ["mitochondrion.fastq", "plastid.fastq", "recruit.json", "source_candidates/summary.json", "source_candidates/nuclear-insertion-candidates.jsonl"] {
+                assert!(d.join(f).exists(), "{} kept", d.join(f).display());
+            }
+        }
+        for d in [out.join(format!("{RUN_DIR_PREFIX}{}/recruit", pid + 1)), out.join("other-sample/recruit"), out.join("old/recruit/round1")] {
+            for f in ["numt_candidates.fastq", ".pass.mitochondrion.fastq", "source_candidates/plastid.fastq", "input-cache/sequence.bin"] {
+                assert!(d.join(f).exists(), "{} untouched", d.join(f).display());
+            }
+        }
+        assert!(base.join("elsewhere.fastq").exists(), "a path outside the folder is not removed");
+        // nothing left of ours a second time; a missing folder is no error
+        assert_eq!(remove_intermediates_of(&out, pid).1, 0);
+        assert_eq!(remove_intermediates_of(&base.join("absent"), pid).1, 0);
+        // a link is removed, not what it points at
+        #[cfg(unix)]
+        {
+            let target = base.join("target.fastq");
+            fs::write(&target, b"@x").unwrap();
+            std::os::unix::fs::symlink(&target, out.join("recruit/numt_candidates.fastq")).unwrap();
+            remove_intermediates_of(&out, pid);
+            assert!(target.exists() && fs::symlink_metadata(out.join("recruit/numt_candidates.fastq")).is_err());
+        }
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn only_this_pids_staging_folders_are_cleaned_and_a_bad_report_is_a_warning() {
+        let base = std::env::temp_dir().join(format!("ovasm-intermediates-pid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let out = base.join("run");
+        let numt = |name: &str| out.join(name).join("recruit/numt_candidates.fastq");
+        for name in [".ovasm_run_12", ".ovasm_run_12-3", ".ovasm_run_123", ".ovasm_run_12x", ".ovasm_run_12-", ".ovasm_run_12-3x"] {
+            let p = numt(name);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"@r\n").unwrap();
+            write_json(&p.parent().unwrap().join("recruit.json"), &json!({"numt_output": p, "targets": [{"name": "../escape"}]})).unwrap();
+        }
+        // a target name that would lead out of the folder is not followed
+        fs::write(out.join(".ovasm_run_12/escape.fastq"), b"x").unwrap();
+        fs::write(out.join(".ovasm_run_12/recruit/..escape.fastq"), b"x").unwrap();
+        let (removed, _, errors) = remove_intermediates_of(&out, 12);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut got = removed;
+        got.sort();
+        assert_eq!(got, vec![numt(".ovasm_run_12"), numt(".ovasm_run_12-3")]);
+        for name in [".ovasm_run_123", ".ovasm_run_12x", ".ovasm_run_12-", ".ovasm_run_12-3x"] {
+            assert!(numt(name).exists(), "{name} untouched");
+        }
+        assert!(out.join(".ovasm_run_12/escape.fastq").exists());
+        // a recruit.json that does not parse: a warning, the rest still removed, the run unharmed
+        let bad = out.join("recruit");
+        fs::create_dir_all(bad.join("input-cache")).unwrap();
+        fs::write(bad.join("input-cache/sequence.bin"), b"0123").unwrap();
+        fs::write(bad.join("recruit.json"), b"{ not json").unwrap();
+        fs::write(bad.join("numt_candidates.fastq"), b"@r\n").unwrap();
+        write_json(&out.join("summary.json"), &json!({"backend": "ovasm"})).unwrap();
+        let (removed, freed, errors) = remove_intermediates_of(&out, 99);
+        assert_eq!(removed, vec![bad.join("input-cache")]);
+        assert_eq!(freed, 4);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(bad.join("numt_candidates.fastq").exists(), "unnamed by a report, kept");
+        fs::create_dir_all(bad.join("input-cache")).unwrap();
+        let _ = finish_intermediates(&out, "complete", false);
+        let summary: Value = serde_json::from_str(&fs::read_to_string(out.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(summary["intermediates_removed"]["errors"].as_array().unwrap().len(), 1);
+        // a summary.json that does not parse is left as it is
+        fs::write(out.join("summary.json"), b"[broken").unwrap();
+        let _ = finish_intermediates(&out, "complete", false);
+        assert_eq!(fs::read(out.join("summary.json")).unwrap(), b"[broken");
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn only_a_complete_or_partial_run_removes_intermediates_and_says_so() {
+        let out = std::env::temp_dir().join(format!("ovasm-finish-intermediates-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out);
+        let numt = out.join("recruit/numt_candidates.fastq");
+        let make = || {
+            fs::create_dir_all(out.join("recruit")).unwrap();
+            fs::write(&numt, b"@r\nA\n+\nI\n").unwrap();
+            fs::write(out.join("recruit/mitochondrion.fastq"), b"@m\nA\n+\nI\n").unwrap();
+            write_json(&out.join("recruit/recruit.json"), &json!({"numt_output": numt})).unwrap();
+            write_json(&out.join("summary.json"), &json!({"backend": "ovasm"})).unwrap();
+        };
+        for status in ["failed", "no_molecule", "", "complete", "partial"] {
+            make();
+            assert_eq!(finish_intermediates(&out, status, true), 0, "--keep-intermediates keeps them ({status})");
+            assert!(numt.exists());
+            let freed = finish_intermediates(&out, status, false);
+            let summary: Value = serde_json::from_str(&fs::read_to_string(out.join("summary.json")).unwrap()).unwrap();
+            if matches!(status, "complete" | "partial") {
+                assert!(freed > 0 && !numt.exists(), "{status}: removed");
+                assert_eq!(summary["intermediates_removed"]["paths"][0], path_str(&numt));
+            } else {
+                assert!(freed == 0 && numt.exists(), "{status}: kept for debugging");
+                assert!(summary.get("intermediates_removed").is_none());
+            }
+            assert!(out.join("recruit/mitochondrion.fastq").exists());
+        }
+        fs::remove_dir_all(&out).ok();
+    }
+
     /// A test `--out` with an attempt writer: `write(dir, fasta)` writes what a single-organelle
     /// attempt leaves at the top of its folder (the FASTA, linearization, evidence, graph and a
     /// summary naming them by path) and returns the summary.
@@ -6151,6 +6645,7 @@ mod tests {
     /// linearization.json and evidence.json included, and every report names `--out`; when the
     /// second attempt fails after writing part of its files, the same. The second stays when it
     /// is preferred, whole.
+
     #[test]
     fn shallow_retry_runs_for_a_few_linear_molecules_only() {
         assert_eq!(shallow_retry_plan(0), RetryPlan::NotNeeded);
@@ -6738,7 +7233,7 @@ mod tests {
         let test_profiles = std::cell::RefCell::new(Vec::new());
         let mut attempts = GraphAttempts {reads: &reads, read_context: None, dir: &dir,
             read_type: ReadType::Hifi, filter: None, nuclear_share: None, depth_reference: None,
-            experimental_deep_bubble_fraction: None, master_circle: true, rescued_repeat_copies: false, high_error: false, finished_plastid_words: None, profiles: &test_profiles};
+            experimental_deep_bubble_fraction: None, master_circle: true, rescued_repeat_copies: false, high_error: false, finished_plastid_words: None, profiles: &test_profiles, unitig_cap: None};
         let mol = dir.join("molecules.fasta");
         let iso = crate::linearize::isoform_fasta_path(&mol);
         assert!(ATTEMPT_FILES.contains(&iso.file_name().unwrap().to_str().unwrap()));
@@ -6769,7 +7264,7 @@ mod tests {
         let reads=Vec::new();
         let test_profiles=std::cell::RefCell::new(Vec::new());
         let mut attempts=GraphAttempts {reads:&reads,read_context:None,dir:&dir,
-            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,master_circle:false,rescued_repeat_copies:false,high_error:false,finished_plastid_words:None,profiles:&test_profiles};
+            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,master_circle:false,rescued_repeat_copies:false,high_error:false,finished_plastid_words:None,profiles:&test_profiles,unitig_cap:None};
         // Restoring a retry must restore its family, including the absence of one.
         let family=dir.join("molecules.configurations.fasta");
         fs::write(&family,"best family").unwrap();
@@ -7212,6 +7707,15 @@ mod tests {
         assert!(e.contains("recruited 4 reads (4000 bp) for the mitochondrion from seed.fa"));
         assert!(e.contains("too little to assemble anything"));
         assert!(e.contains("closer reference seed") && e.contains("seed-free discovery"));
+        // under the floor but with enough for contigs: assembled, noted as below the minimum
+        assert!(below_minimum("plastid", 900, min, "seed.fa", min).unwrap().is_none());
+        let note = below_minimum("mitochondrion", 11, 77_606, "seed.fa", min).unwrap().unwrap();
+        assert_eq!((note["recruited_bases"].as_u64(), note["min_bases"].as_u64()), (Some(77_606), Some(min)));
+        let text = note["note"].as_str().unwrap();
+        assert!(text.contains("assembled from 11 reads (77606 bp)") && text.contains("partial"), "{text}");
+        assert!(!text.contains("too little to assemble anything"), "{text}");
+        assert!(below_minimum("mitochondrion", 4, 4000, "seed.fa", min).is_err());
+        assert!(below_minimum("mitochondrion", 4, 29_999, "seed.fa", 30_000).is_err());
     }
 
     #[test]
@@ -8170,4 +8674,16 @@ mod tests {
         assert_eq!(lin["components"][0]["molecules"], json!(1));
         assert_eq!(lin["components"][1]["molecules"], json!(1));
     }
+
+    #[test]
+    fn a_local_closure_graph_is_evaluated_up_to_its_cap_and_given_up_over_it() {
+        assert_eq!(LOCAL_CLOSE_MAX_UNITIGS, 150);
+        assert!(!over_unitig_cap(150, Some(LOCAL_CLOSE_MAX_UNITIGS)));
+        assert!(over_unitig_cap(151, Some(LOCAL_CLOSE_MAX_UNITIGS)));
+        assert!(!over_unitig_cap(1_000_000, None), "no cap, every graph is evaluated");
+        // the closure judges a graph the attempt gave up on as it judged an evaluated one over 150
+        let (unitigs, total, max_bases) = (151usize, 10u64, 1_500_000u64);
+        assert!(unitigs > LOCAL_CLOSE_MAX_UNITIGS || total > max_bases);
+    }
+
 }

@@ -43,7 +43,8 @@ fn organelle(out: &Path, dir: &Path, name: &str, summary: Option<&Value>, error:
     let mols = molecules(dir);
     let all_circular = !mols.is_empty() && mols.iter().all(|m| m["circular"] == true);
     let decisive = summary.and_then(|s| s["decisive"].as_bool()).unwrap_or(false);
-    let accepted = summary.map_or(true, |s| s["k_accepted"] != false);
+    // recruited under the genome's minimum and assembled anyway (`pipeline::below_minimum`)
+    let accepted = summary.map_or(true, |s| s["k_accepted"] != false && s["seed_database"]["below_minimum"].is_null());
     let status = if error.is_some() {
         "failed"
     } else if accepted && (all_circular || (mols.len() == 1 && decisive)) {
@@ -293,6 +294,9 @@ mod tests {
         assert!(text.contains("sample.u0\t4\t83.700"));
         assert!(!text.contains("stale\t"));
         assert!(text.contains("linear.1\t16014\tcircular"));
+        let short: Result<Value> = Ok(json!({"organelle": "mitochondrion", "k": 1001, "decisive": true,
+            "seed_database": {"below_minimum": {"recruited_bases": 77606}}}));
+        assert_eq!(write(&dir, &short, 1.0).unwrap()["status"], "partial");
         let failed: Result<Value> = Err(anyhow::anyhow!("no k gave the reads an assembly graph"));
         let r = write(&dir, &failed, 1.0).unwrap();
         assert_eq!(r["status"], "failed");

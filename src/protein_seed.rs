@@ -552,6 +552,35 @@ fn sample_reads(
     picked
 }
 
+/// The picked reads of the cache (`sample_reads`: a read's ordinal and its cluster), batch by batch
+/// in the cache's order. They alone are read from it: a few thousand reads of a library whose
+/// every batch was copied out for them before (8-28 s of the protein seeds).
+fn picked_from_cache(
+    cache: &crate::replay::Replay,
+    picked: &FxHashMap<u64, usize>,
+    reads: u64,
+    mut each: impl FnMut(Vec<(usize, Rec)>),
+) -> Result<()> {
+    let mut bits = vec![0u8; (reads as usize).div_ceil(8)];
+    for &ordinal in picked.keys() {
+        bits[(ordinal >> 3) as usize] |= 1 << (ordinal & 7);
+    }
+    let (rx, reader) = cache.batches_lazy_selected(std::sync::Arc::new(bits));
+    for batch in rx {
+        each(
+            batch
+                .items
+                .into_iter()
+                .map(|(rid, mut entry)| {
+                    entry.ensure_seq();
+                    (picked[&(rid as u64)], entry.rec)
+                })
+                .collect(),
+        );
+    }
+    reader.join().expect("reader thread panicked")
+}
+
 /// A read's class: the organelle of at least `min` of its gene stretches and more than the other's.
 fn read_class(genes: &[u16], panel: &Panel, min: usize) -> Option<&'static str> {
     let mito = genes
@@ -1572,9 +1601,17 @@ pub fn run_with_gate_and_replay(
     }
     // passes 1-2: the depth sketch and the nuclear peak (from shared cache/sketch when supplied)
     let gate_guard = crate::metrics::StageGuard::start("depth_gate");
+    // the reads the gate's own pass found organelle-like at some threshold (pass 3)
+    let mut gate_candidates = None;
     let mut gate = match (replay, prebuilt_sketch) {
         (Some(cache), Some(s)) => {
-            DepthGate::long_reads_from_entries_sketch(s, || cache.batches_lazy(), "shared cache and sketch")?
+            let (gate, candidates) = DepthGate::long_reads_from_entries_sketch_with_candidates(
+                s,
+                || cache.batches_lazy(),
+                "shared cache and sketch",
+            )?;
+            gate_candidates = candidates.filter(|_| cache.read_lengths().len() == cache.total_reads());
+            gate
         }
         (Some(cache), None) => DepthGate::long_reads_from(|| cache.sequences(), "shared cache")?,
         (None, Some(s)) => DepthGate::long_reads_from_sketch(s, || read_batches(inputs), "inputs and sketch")?,
@@ -1616,7 +1653,50 @@ pub fn run_with_gate_and_replay(
     let mut liked: Vec<(u64, f64, u64)> = Vec::new();
     let mut p2_reservoir = ConservedMtReservoir::default();
     let mut reads = 0u64;
-    if let Some(cache) = replay {
+    if let (Some(cache), Some(candidates)) = (replay, gate_candidates.take()) {
+        // The gate's nuclear pass looked at every read's sampled depths already: the
+        // organelle-like reads are those of its candidates that are deep at the threshold it
+        // found (`DepthGate::organelle_like_candidates`, what `profile_entry` says of each read),
+        // and only they are read from the cache, for the conserved mitochondrial k-mers.
+        reads = cache.total_reads() as u64;
+        let lengths = cache.read_lengths();
+        let like: Vec<(u32, f64)> = gate.organelle_like_candidates(&candidates).collect();
+        drop(candidates);
+        if collect_p2 && !conserved_mt.is_empty() {
+            let mut bits = vec![0u8; cache.total_reads().div_ceil(8)];
+            for &(read, _) in &like {
+                bits[(read >> 3) as usize] |= 1 << (read & 7);
+            }
+            let (rx, reader) = cache.batches_lazy_selected(std::sync::Arc::new(bits));
+            let mut taken = 0usize;
+            for batch in rx {
+                let first = taken;
+                taken += batch.items.len();
+                anyhow::ensure!(
+                    taken <= like.len()
+                        && batch.items.iter().enumerate().all(|(i, (read, _))| like[first + i].0 as usize == *read),
+                    "the cache gave other reads than the depth gate selected"
+                );
+                let found: Vec<Option<ConservedMtCandidate>> = batch
+                    .items
+                    .into_par_iter()
+                    .enumerate()
+                    .map(|(i, (read, mut entry))| {
+                        entry.ensure_seq();
+                        collect_conserved_mt_candidate(read as u64, like[first + i].1, &entry.rec, &conserved_mt, &pt_set)
+                    })
+                    .collect();
+                for (i, p2) in found.into_iter().enumerate() {
+                    if let Some(cand) = p2 {
+                        p2_reservoir.offer(like[first + i].1, cand);
+                    }
+                }
+            }
+            reader.join().expect("reader thread panicked")?;
+            anyhow::ensure!(taken == like.len(), "the cache gave fewer reads than the depth gate selected");
+        }
+        liked.extend(like.iter().map(|&(read, median)| (u64::from(read), median, u64::from(lengths[read as usize]))));
+    } else if let Some(cache) = replay {
         let (rx, reader) = cache.batches_lazy();
         for batch in rx {
             let first = reads;
@@ -1713,23 +1793,7 @@ pub fn run_with_gate_and_replay(
         drop(candidates);
         if !picked.is_empty() {
             if let Some(cache) = replay {
-                let (rx, reader) = cache.batches_lazy();
-                let mut ordinal = 0u64;
-                for batch in rx {
-                    let first = ordinal;
-                    ordinal += batch.len() as u64;
-                    let mine = batch
-                        .into_iter()
-                        .enumerate()
-                        .filter_map(|(i, mut entry)| {
-                            let c = *picked.get(&(first + i as u64))?;
-                            entry.ensure_seq();
-                            Some((c, entry.rec))
-                        })
-                        .collect();
-                    scanned.extend(scan_records(mine, panel, p));
-                }
-                reader.join().expect("reader thread panicked")?;
+                picked_from_cache(cache, &picked, reads, |mine| scanned.extend(scan_records(mine, panel, p)))?;
             } else {
                 let (rx, reader) = read_batches(inputs);
                 let mut ordinal = 0u64;
@@ -2711,6 +2775,57 @@ mod tests {
         std::fs::remove_dir(root).unwrap();
     }
 
+
+    #[test]
+    fn picked_reads_from_the_cache_are_those_of_a_full_pass_over_it() {
+        let dir = std::env::temp_dir().join(format!("ovasm-picked-from-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fq = dir.join("reads.fq");
+        let mut s = 0x0123_4567_89ab_cdefu64;
+        let mut fastq = String::new();
+        for i in 0..500usize {
+            let len = 30 + (i * 53) % 700;
+            let seq: String = (0..len)
+                .map(|j| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    // a read with another letter stays unpacked in the cache
+                    if i % 17 == 3 && j == 9 { 'N' } else { b"ACGT"[((s >> 60) & 3) as usize] as char }
+                })
+                .collect();
+            fastq.push_str(&format!("@read{i} extra\n{seq}\n+\n{}\n", "I".repeat(len)));
+        }
+        std::fs::write(&fq, fastq).unwrap();
+        let (cache, _, _) =
+            crate::replay::Replay::build_with_gate_sketch(&dir.join("cache"), std::slice::from_ref(&fq)).unwrap();
+        for picks in [vec![], vec![0u64], vec![499], vec![3, 4, 5, 20, 37, 250, 251, 498], (0..500).collect()] {
+            let picked: FxHashMap<u64, usize> = picks.iter().map(|&o| (o, (o % 3) as usize)).collect();
+            // the pass as it read every batch of the cache
+            let mut want: Vec<(usize, Vec<u8>, Vec<u8>)> = Vec::new();
+            let (rx, reader) = cache.batches_lazy();
+            let mut ordinal = 0u64;
+            for batch in rx {
+                let first = ordinal;
+                ordinal += batch.len() as u64;
+                for (i, mut entry) in batch.into_iter().enumerate() {
+                    if let Some(&c) = picked.get(&(first + i as u64)) {
+                        entry.ensure_seq();
+                        want.push((c, entry.rec.id, entry.rec.seq));
+                    }
+                }
+            }
+            reader.join().unwrap().unwrap();
+            let mut got: Vec<(usize, Vec<u8>, Vec<u8>)> = Vec::new();
+            picked_from_cache(&cache, &picked, ordinal, |mine| {
+                got.extend(mine.into_iter().map(|(c, r)| (c, r.id, r.seq)));
+            })
+            .unwrap();
+            assert_eq!(got, want, "{} picked", picks.len());
+            assert_eq!(got.len(), picks.len());
+        }
+        cache.remove().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn reads_go_to_the_nearest_depth_peak() {
