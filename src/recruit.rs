@@ -1027,12 +1027,21 @@ pub const BATCH_BASES: usize = 8 << 20;
 /// ran at `zcat` speed), so each input file gets its own reader thread: paired files decompress
 /// in parallel. Their batches are merged round-robin (one batch of each open file in turn), so
 /// the order depends only on the inputs and every result stays reproducible.
-pub fn read_batches(
-    inputs: &[PathBuf],
-) -> (
+pub fn read_batches(inputs: &[PathBuf]) -> ReadBatches {
+    read_batches_with_bam_quality(inputs, true)
+}
+
+/// Sequence-only consumers can skip the exact quality stream of a cached BAM.
+pub(crate) fn read_batches_bam_sequences(inputs: &[PathBuf]) -> ReadBatches {
+    read_batches_with_bam_quality(inputs, false)
+}
+
+type ReadBatches = (
     crossbeam_channel::Receiver<Vec<Rec>>,
     std::thread::JoinHandle<Result<()>>,
-) {
+);
+
+fn read_batches_with_bam_quality(inputs: &[PathBuf], bam_quality: bool) -> ReadBatches {
     let (tx, rx) = crossbeam_channel::bounded::<Vec<Rec>>(8);
     let paths = inputs.to_vec();
     let merger = std::thread::spawn(move || -> Result<()> {
@@ -1040,7 +1049,7 @@ pub fn read_batches(
             .into_iter()
             .map(|path| {
                 let (ftx, frx) = crossbeam_channel::bounded::<Vec<Rec>>(4);
-                (frx, std::thread::spawn(move || read_file(&path, &ftx)))
+                (frx, std::thread::spawn(move || read_file(&path, &ftx, bam_quality)))
             })
             .collect();
         let mut open = vec![true; files.len()];
@@ -1201,9 +1210,13 @@ fn open_fastx(path: &Path) -> Result<Box<dyn needletail::FastxReader>> {
 
 /// Read one FASTA/FASTQ(.gz) file into batches of about `BATCH_BASES` bases; short reads lose any
 /// adapter read-through (`adapter_start`).
-fn read_file(path: &Path, tx: &crossbeam_channel::Sender<Vec<Rec>>) -> Result<()> {
+fn read_file(
+    path: &Path,
+    tx: &crossbeam_channel::Sender<Vec<Rec>>,
+    bam_quality: bool,
+) -> Result<()> {
     if crate::methylation::is_bam_path(path) {
-        return crate::methylation::stream_bam_file(path, BATCH_BASES, tx);
+        return crate::methylation::stream_bam_file(path, BATCH_BASES, tx, bam_quality);
     }
     let mut parser = open_fastx(path)
         .with_context(|| format!("cannot read {}", path.display()))?;
@@ -3616,7 +3629,7 @@ fn build_gate(
                 DepthGate::long_reads_from_sketch(s, || cache.sequences(), "first pass and recruitment cache")?
             }
             (None, Some(s)) => {
-                DepthGate::long_reads_from_sketch(s, || read_batches(&cfg.inputs), "first pass and inputs")?
+                DepthGate::long_reads_from_sketch(s, || read_batches_bam_sequences(&cfg.inputs), "first pass and inputs")?
             }
             (Some(cache), None) => DepthGate::long_reads_from(|| cache.sequences(), "recruitment cache")?,
             (None, None) => DepthGate::long_reads(&cfg.inputs)?,

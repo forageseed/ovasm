@@ -44,7 +44,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::panel::{self, ClassReport, Panel, PanelParams};
-use crate::recruit::{peak_rss_mb, read_batches, Rec};
+use crate::recruit::{peak_rss_mb, read_batches, read_batches_bam_sequences, Rec};
 use crate::seedfree::{depth_peaks, DepthGate, GateReport};
 
 pub const ORGANELLES: [&str; 2] = ["mitochondrion", "plastid"];
@@ -1614,7 +1614,7 @@ pub fn run_with_gate_and_replay(
             gate
         }
         (Some(cache), None) => DepthGate::long_reads_from(|| cache.sequences(), "shared cache")?,
-        (None, Some(s)) => DepthGate::long_reads_from_sketch(s, || read_batches(inputs), "inputs and sketch")?,
+        (None, Some(s)) => DepthGate::long_reads_from_sketch(s, || read_batches_bam_sequences(inputs), "inputs and sketch")?,
         (None, None) => DepthGate::long_reads(inputs)?,
     };
     match (p.nuclear_depth, p.genome_size) {
@@ -1728,7 +1728,7 @@ pub fn run_with_gate_and_replay(
         }
         reader.join().expect("reader thread panicked")?;
     } else {
-        let (rx, reader) = read_batches(inputs);
+        let (rx, reader) = read_batches_bam_sequences(inputs);
         for batch in rx {
             let first = reads;
             reads += batch.len() as u64;
@@ -1795,7 +1795,7 @@ pub fn run_with_gate_and_replay(
             if let Some(cache) = replay {
                 picked_from_cache(cache, &picked, reads, |mine| scanned.extend(scan_records(mine, panel, p)))?;
             } else {
-                let (rx, reader) = read_batches(inputs);
+                let (rx, reader) = read_batches_bam_sequences(inputs);
                 let mut ordinal = 0u64;
                 for batch in rx {
                     let first = ordinal;
@@ -2260,7 +2260,7 @@ fn scan_whole_read_hits(
     };
     let (rx, reader) = match replay {
         Some(cache) => cache.sequences(),
-        None => read_batches(inputs),
+        None => read_batches_bam_sequences(inputs),
     };
     for batch in rx {
         reads += batch.len() as u64;

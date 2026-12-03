@@ -1197,7 +1197,7 @@ fn cache_estimate(reads: &[PathBuf], read_type: ReadType) -> Result<u64> {
 
 /// Bytes free to an ordinary user on the filesystem that holds `path`, where it can be asked.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn free_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     extern "C" {
         fn statvfs(path: *const std::ffi::c_char, buf: *mut u64) -> std::ffi::c_int;
@@ -1215,7 +1215,7 @@ fn free_bytes(path: &Path) -> Option<u64> {
 
 /// Windows: bytes free to the caller on the volume that holds `path` (it must exist).
 #[cfg(windows)]
-fn free_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
@@ -1236,7 +1236,7 @@ fn free_bytes(path: &Path) -> Option<u64> {
 }
 
 #[cfg(not(any(all(target_os = "linux", target_pointer_width = "64"), windows)))]
-fn free_bytes(_: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(_: &Path) -> Option<u64> {
     None
 }
 

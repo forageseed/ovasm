@@ -171,7 +171,7 @@ fn next_number(r: &mut impl Read) -> Result<u64> {
     Ok(u64::from_le_bytes(bytes))
 }
 
-fn pack(seq: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn pack(seq: &[u8]) -> Option<Vec<u8>> {
     let mut out = vec![0; seq.len().div_ceil(4)];
     for (i, &b) in seq.iter().enumerate() {
         let value = match b {
@@ -220,7 +220,7 @@ const UNPACKED: [[u8; 4]; 256] = {
 };
 
 /// Four bases per lookup: the cache is read and unpacked on one thread.
-fn unpack(bytes: &[u8], len: usize) -> Vec<u8> {
+pub(crate) fn unpack(bytes: &[u8], len: usize) -> Vec<u8> {
     let mut seq = Vec::with_capacity(bytes.len() * 4);
     for &b in bytes {
         seq.extend_from_slice(&UNPACKED[b as usize]);

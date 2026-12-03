@@ -1167,6 +1167,23 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
             .num_threads(n as usize)
             .build_global()?;
     }
+    // Set up before the read-length probe so every consumer sees the same original records.
+    // The cache lives beside, not inside, a caller-supplied recruitment replay directory.
+    let modbam_cache = if args.methylation && !args.no_recruit_cache
+        && args.ovseed.is_none()
+        && (args.reads.iter().any(|p| methylation::is_bam_path(p))
+            || args.methylation_bam.iter().any(|p| methylation::is_bam_path(p)))
+    {
+        let mut inputs = args.reads.clone();
+        inputs.extend(args.methylation_bam.iter().cloned());
+        let parent = args.recruit_cache.as_deref().and_then(Path::parent)
+            .filter(|path| !path.as_os_str().is_empty()).unwrap_or(&args.out);
+        Some(methylation::prepare_modbam_cache(&inputs, &args.out, parent).with_context(|| {
+            format!("cannot create lossless modBAM replay in {}", parent.display())
+        })?)
+    } else {
+        None
+    };
     if args.read_type == pipeline::ReadType::Hifi {
         route_short_reads(&mut args)?;
     }
@@ -1556,6 +1573,9 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
                 }
             }
         }
+    }
+    if let Some(cache) = &modbam_cache {
+        cache.write_receipt()?;
     }
     let result = result::write(&out, &report, run_started.elapsed().as_secs_f64())?;
     if json_out {

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -20,6 +20,11 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::recruit::Rec;
+
+mod bam_cache;
+mod placed_sites;
+
+pub(crate) use bam_cache::prepare as prepare_modbam_cache;
 
 pub const SCHEMA: &str = "ovasm.methylation.v1";
 const CIRCULAR_WRAP_MAX: usize = 25_000;
@@ -258,7 +263,7 @@ fn inflate_bgzf_block(block: &[u8], hdr_len: usize) -> Result<Vec<u8>> {
 
 /// Decompress a BAM stream in parallel BGZF batches (with automatic fallback to `MultiGzDecoder`).
 struct BamDecompressor {
-    file: File,
+    file: Option<File>,
     comp_buf: Vec<u8>,
     comp_len: usize,
     eof: bool,
@@ -271,10 +276,10 @@ impl BamDecompressor {
         let mut f = File::open(path).with_context(|| format!("cannot open BAM {}", path.display()))?;
         let mut probe = [0u8; 64];
         let n = f.read(&mut probe)?;
-        let f = File::open(path).with_context(|| format!("cannot reopen BAM {}", path.display()))?;
+        f.rewind()?;
         if n >= 28 && parse_bgzf_header(&probe[..n]).is_some() {
             Ok(Self {
-                file: f,
+                file: Some(f),
                 comp_buf: vec![0u8; 16 << 20],
                 comp_len: 0,
                 eof: false,
@@ -283,7 +288,7 @@ impl BamDecompressor {
             })
         } else {
             Ok(Self {
-                file: File::open(path)?,
+                file: None,
                 comp_buf: Vec::new(),
                 comp_len: 0,
                 eof: false,
@@ -308,6 +313,8 @@ impl BamDecompressor {
         while !self.eof && self.comp_len < self.comp_buf.len() {
             let n = self
                 .file
+                .as_mut()
+                .expect("BGZF stream uses an open file")
                 .read(&mut self.comp_buf[self.comp_len..])
                 .with_context(|| format!("read error in {}", self.path.display()))?;
             if n == 0 {
@@ -378,6 +385,38 @@ pub struct BamRead {
     pub mm: Option<Vec<u8>>,
     /// Raw `ML`/`Ml` `B:C` probability array (`0..=255`), if present.
     pub ml: Option<Vec<u8>>,
+    cached_mods: Option<bam_cache::CachedMods>,
+}
+
+impl BamRead {
+    fn has_mod_tags(&self) -> bool {
+        self.cached_mods.is_some() || (self.mm.is_some() && self.ml.is_some())
+    }
+
+    fn mod_calls(&self) -> Result<Vec<ReadModCall>> {
+        if let Some(mods) = &self.cached_mods {
+            return bam_cache::decode_calls(
+                mods.encoded.as_deref().context("cached modification calls were not loaded")?,
+            );
+        }
+        Ok(match (self.mm.as_deref(), self.ml.as_deref()) {
+            (Some(mm), Some(ml)) => decode_read_mods(&self.seq, mm, ml),
+            _ => Vec::new(),
+        })
+    }
+
+    fn cg_counts(&self, probability: f64) -> Result<Option<(usize, usize)>> {
+        if let Some(mods) = &self.cached_mods {
+            if probability == 0.5 {
+                return Ok(Some((mods.called_cg, mods.modified_cg)));
+            }
+        }
+        if !self.has_mod_tags() {
+            return Ok(None);
+        }
+        let summary = summarize_calls(&self.mod_calls()?, probability);
+        Ok(Some((summary.cg_calls, summary.cg_mod)))
+    }
 }
 
 fn parse_aux_mm_ml(mut aux: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
@@ -455,8 +494,8 @@ fn parse_aux_mm_ml(mut aux: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     (mm, ml)
 }
 
-/// Stream all primary non-QC-fail records from `bam_path`.
-pub fn for_each_bam_read(
+/// Stream all primary non-QC-fail records from the original BAM.
+fn stream_original_bam(
     bam_path: &Path,
     need_mods: bool,
     mut cb: impl FnMut(BamRead) -> Result<bool>,
@@ -590,6 +629,7 @@ pub fn for_each_bam_read(
             qual,
             mm,
             ml,
+            cached_mods: None,
         })? {
             break;
         }
@@ -597,10 +637,22 @@ pub fn for_each_bam_read(
     Ok(())
 }
 
+fn visit_bam(
+    path: &Path,
+    detail: bam_cache::Detail,
+    quality: bam_cache::Quality,
+    visit: impl FnMut(BamRead) -> Result<bool>,
+) -> Result<()> {
+    if let Some(cache) = bam_cache::lookup(path)? {
+        return cache.visit(detail, quality, visit);
+    }
+    stream_original_bam(path, detail != bam_cache::Detail::None, visit)
+}
+
 /// First `limit` primary read lengths in a BAM file (for `assemble::median_read_length`).
 pub fn first_bam_read_lengths(path: &Path, limit: usize) -> Result<Vec<usize>> {
     let mut lens = Vec::with_capacity(limit.min(10_000));
-    for_each_bam_read(path, false, |r| {
+    visit_bam(path, bam_cache::Detail::None, bam_cache::Quality::None, |r| {
         lens.push(r.seq.len());
         Ok(lens.len() < limit)
     })?;
@@ -626,11 +678,10 @@ pub fn auto_ingest_max_cg_methylation(
         if cgs.len() >= SAMPLE_LIMIT {
             break;
         }
-        let _ = for_each_bam_read(path, true, |r| {
-            if let (Some(mm), Some(ml)) = (r.mm.as_deref(), r.ml.as_deref()) {
-                let s = summarize_read_mods(&r.seq, mm, ml, 0.5);
-                if s.cg_calls >= MIN_CPGS {
-                    cgs.push(s.cg_frac());
+        let _ = visit_bam(path, bam_cache::Detail::Cg, bam_cache::Quality::None, |r| {
+            if let Some((called, modified)) = r.cg_counts(0.5)? {
+                if called >= MIN_CPGS {
+                    cgs.push(modified as f64 / called as f64);
                 }
             }
             Ok(cgs.len() < SAMPLE_LIMIT)
@@ -677,26 +728,42 @@ pub fn auto_ingest_max_cg_methylation(
 
 /// Convert BAM primary records into `recruit::Rec` records, applying any active BAM methylation filter.
 pub fn for_each_bam_rec(path: &Path, mut f: impl FnMut(Rec)) -> Result<()> {
-    let filt = current_bam_filter();
-    let need_mods = filt.max_cg_methylation.is_some();
-    for_each_bam_read(path, need_mods, |r| {
-        if let Some(max_cg) = filt.max_cg_methylation {
-            if let (Some(mm), Some(ml)) = (r.mm.as_deref(), r.ml.as_deref()) {
-                let summary = summarize_read_mods(&r.seq, mm, ml, 0.5);
-                if summary.cg_calls >= filt.min_cpgs && summary.cg_frac() > max_cg {
-                    BAM_FILTERED_READS.fetch_add(1, Ordering::Relaxed);
-                    BAM_FILTERED_BASES.fetch_add(r.seq.len() as u64, Ordering::Relaxed);
-                    return Ok(true);
-                }
-            }
-        }
-        f(Rec {
-            id: r.name,
-            seq: r.seq,
-            qual: r.qual,
-        });
+    visit_bam_records(path, current_bam_filter(), true, |r| {
+        f(r);
         Ok(true)
     })
+}
+
+fn visit_bam_records(
+    path: &Path,
+    filter: BamIngestFilter,
+    include_quality: bool,
+    mut visit: impl FnMut(Rec) -> Result<bool>,
+) -> Result<()> {
+    use bam_cache::{Detail, Quality};
+    let filtering = filter.max_cg_methylation.is_some();
+    let detail = if filtering { Detail::Cg } else { Detail::None };
+    let quality = match (include_quality, filtering) {
+        (include, true) => Quality::Passing(filter, include),
+        (false, false) => Quality::None,
+        (true, false) => Quality::All,
+    };
+    visit_bam(path, detail, quality, |r| {
+        if filtering
+            && r.cg_counts(0.5)?.is_some_and(|(called, modified)| {
+                bam_cache::reject_cg(called, modified, filter)
+            })
+        {
+            count_bam_filtering(r.seq.len());
+            return Ok(true);
+        }
+        visit(Rec { id: r.name, seq: r.seq, qual: r.qual })
+    })
+}
+
+fn count_bam_filtering(length: usize) {
+    BAM_FILTERED_READS.fetch_add(1, Ordering::Relaxed);
+    BAM_FILTERED_BASES.fetch_add(length as u64, Ordering::Relaxed);
 }
 
 /// Stream BAM records in `BATCH_BASES` batches into `tx` for `recruit::read_file`.
@@ -704,27 +771,13 @@ pub fn stream_bam_file(
     path: &Path,
     batch_bases: usize,
     tx: &crossbeam_channel::Sender<Vec<Rec>>,
+    include_quality: bool,
 ) -> Result<()> {
     let filt = current_bam_filter();
-    let need_mods = filt.max_cg_methylation.is_some();
     let (mut batch, mut bases) = (Vec::new(), 0usize);
-    for_each_bam_read(path, need_mods, |r| {
-        if let Some(max_cg) = filt.max_cg_methylation {
-            if let (Some(mm), Some(ml)) = (r.mm.as_deref(), r.ml.as_deref()) {
-                let summary = summarize_read_mods(&r.seq, mm, ml, 0.5);
-                if summary.cg_calls >= filt.min_cpgs && summary.cg_frac() > max_cg {
-                    BAM_FILTERED_READS.fetch_add(1, Ordering::Relaxed);
-                    BAM_FILTERED_BASES.fetch_add(r.seq.len() as u64, Ordering::Relaxed);
-                    return Ok(true);
-                }
-            }
-        }
+    visit_bam_records(path, filt, include_quality, |r| {
         bases += r.seq.len();
-        batch.push(Rec {
-            id: r.name,
-            seq: r.seq,
-            qual: r.qual,
-        });
+        batch.push(r);
         if bases >= batch_bases {
             if tx.send(std::mem::take(&mut batch)).is_err() {
                 return Ok(false);
@@ -763,7 +816,7 @@ impl ModContext {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadModCall {
     pub read_pos: u32,
     pub on_orig_strand: bool,
@@ -1118,11 +1171,6 @@ pub fn summarize_calls(calls: &[ReadModCall], prob_threshold: f64) -> ReadModSum
         }
     }
     s
-}
-
-pub fn summarize_read_mods(orig_seq: &[u8], mm: &[u8], ml: &[u8], prob_threshold: f64) -> ReadModSummary {
-    let calls = decode_read_mods(orig_seq, mm, ml);
-    summarize_calls(&calls, prob_threshold)
 }
 
 // =============================================================================================
@@ -1800,15 +1848,15 @@ fn process_candidate_read(
     idx: &TargetIndex,
     read: &BamRead,
     prob_threshold: f64,
-) -> Option<PlacedRead> {
+) -> Result<Option<PlacedRead>> {
     let chains = chain_read(idx, &read.seq);
     if chains.is_empty() {
-        return None;
+        return Ok(None);
     }
     let top_cov = chains[0].covered_bases;
     let top_span = chains[0].read_end - chains[0].read_start;
     if top_span < 250 {
-        return None;
+        return Ok(None);
     }
     let tied: Vec<usize> = chains
         .iter()
@@ -1861,10 +1909,7 @@ fn process_candidate_read(
     }
     let nuclear_overhang = min_start.max(rlen.saturating_sub(max_end));
 
-    let calls = match (read.mm.as_deref(), read.ml.as_deref()) {
-        (Some(mm), Some(ml)) => decode_read_mods(&read.seq, mm, ml),
-        _ => Vec::new(),
-    };
+    let calls = read.mod_calls()?;
     let summary = summarize_calls(&calls, prob_threshold);
     let base_map = build_base_map(idx, &read.seq, &selected);
 
@@ -1925,7 +1970,7 @@ fn process_candidate_read(
         }
     }
 
-    Some(PlacedRead {
+    Ok(Some(PlacedRead {
         name: String::from_utf8_lossy(&read.name).into_owned(),
         read_len: rlen,
         primary_contig: selected[0].contig,
@@ -1933,7 +1978,7 @@ fn process_candidate_read(
         nuclear_overhang,
         summary,
         sites,
-    })
+    }))
 }
 
 fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
@@ -2137,50 +2182,58 @@ pub fn run_methylation(args: &MethylationArgs) -> Result<Value> {
 
     let mut total_bam_reads = 0u64;
     let mut reads_with_mods = 0u64;
-    let mut placed_all: Vec<PlacedRead> = Vec::new();
+    let mut placed_all = Vec::new();
+    let mut projected = placed_sites::PlacedSites::new(&args.out)?;
     let mut nuclear_baseline_cgs: Vec<f64> = Vec::with_capacity(NUCLEAR_SAMPLE_MAX);
 
     let batch_size = 512usize;
     let mut cand_batch: Vec<BamRead> = Vec::with_capacity(batch_size);
 
-    let flush_batch = |batch: &mut Vec<BamRead>, out: &mut Vec<PlacedRead>| {
+    let mut flush_batch = |batch: &mut Vec<BamRead>, out: &mut Vec<(PlacedRead, usize)>| -> Result<()> {
         if batch.is_empty() {
-            return;
+            return Ok(());
         }
-        let placed: Vec<PlacedRead> = batch
+        let placed = batch
             .par_iter()
-            .filter_map(|r| process_candidate_read(&idx, r, args.prob_threshold))
-            .collect();
-        out.extend(placed);
+            .map(|r| process_candidate_read(&idx, r, args.prob_threshold))
+            .collect::<Result<Vec<_>>>()?;
+        for mut read in placed.into_iter().flatten() {
+            let sites = std::mem::take(&mut read.sites);
+            projected.append(&sites)?;
+            out.push((read, sites.len()));
+        }
         batch.clear();
+        Ok(())
     };
 
     for bam_path in &args.bam {
-        for_each_bam_read(bam_path, true, |r| {
+        visit_bam(bam_path, bam_cache::Detail::Full, bam_cache::Quality::None, |r| {
             total_bam_reads += 1;
-            if r.mm.is_some() && r.ml.is_some() {
+            if r.has_mod_tags() {
                 reads_with_mods += 1;
             }
             if idx.quick_screen(&r.seq) {
                 cand_batch.push(r);
                 if cand_batch.len() >= batch_size {
-                    flush_batch(&mut cand_batch, &mut placed_all);
+                    flush_batch(&mut cand_batch, &mut placed_all)?;
                 }
             } else if nuclear_baseline_cgs.len() < NUCLEAR_SAMPLE_MAX && (total_bam_reads & 31) == 0 {
-                if let (Some(mm), Some(ml)) = (r.mm.as_deref(), r.ml.as_deref()) {
-                    let s = summarize_read_mods(&r.seq, mm, ml, args.prob_threshold);
-                    if s.cg_calls >= args.min_read_cpgs.max(10) {
-                        nuclear_baseline_cgs.push(s.cg_frac());
+                if let Some((called, modified)) = r.cg_counts(args.prob_threshold)? {
+                    if called >= args.min_read_cpgs.max(10) {
+                        nuclear_baseline_cgs.push(modified as f64 / called as f64);
                     }
                 }
             }
             Ok(true)
         })?;
     }
-    flush_batch(&mut cand_batch, &mut placed_all);
+    flush_batch(&mut cand_batch, &mut placed_all)?;
+    let mut projected_reader = projected.finish()?;
+    let mut projected_bytes = Vec::new();
 
     let full_len_cgs: Vec<f64> = placed_all
         .iter()
+        .map(|(read, _)| read)
         .filter(|p| p.nuclear_overhang < 100 && p.summary.cg_calls >= args.min_read_cpgs)
         .map(|p| p.summary.cg_frac())
         .collect();
@@ -2206,7 +2259,7 @@ pub fn run_methylation(args: &MethylationArgs) -> Result<Value> {
     let mut clean_read_cgs = Vec::new();
     let mut numt_read_cgs = Vec::new();
 
-    for p in &placed_all {
+    for (p, site_count) in &placed_all {
         let is_chimeric = p.nuclear_overhang as usize >= args.max_overhang;
         let is_hyper = match thr_policy {
             Some((thr, _)) => {
@@ -2257,7 +2310,7 @@ pub fn run_methylation(args: &MethylationArgs) -> Result<Value> {
             p.summary.m6a_frac(),
         )?;
 
-        for s in &p.sites {
+        for s in placed_sites::read_sites(&mut projected_reader, &mut projected_bytes, *site_count)? {
             let key = (s.contig, s.pos, s.plus_strand, s.context);
             let is_mod = s.qual >= prob_u8 && s.qual > 0;
             let u_acc = unfilt_sites.entry(key).or_default();
@@ -2277,6 +2330,8 @@ pub fn run_methylation(args: &MethylationArgs) -> Result<Value> {
         }
     }
     tsv.flush()?;
+    drop(projected_reader);
+    drop(projected);
 
     let bed_path = args.out.join("methylation.bed");
     let unfilt_bed_path = args.out.join("methylation.unfiltered.bed");
@@ -2634,7 +2689,7 @@ mod tests {
         );
 
         let mut seen = Vec::new();
-        for_each_bam_read(&bam, true, |r| {
+        stream_original_bam(&bam, true, |r| {
             let calls = decode_read_mods(&r.seq, r.mm.as_deref().unwrap(), r.ml.as_deref().unwrap());
             seen.push((String::from_utf8(r.name).unwrap(), r.seq, calls));
             Ok(true)
@@ -2655,6 +2710,59 @@ mod tests {
             assert_eq!(s.m6a_mod, 1);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modbam_cache_replays_exact_records_and_filters_only_the_requested_view() {
+        use bam_cache::{Detail, Quality};
+        let dir = std::env::temp_dir().join(format!("ovasm_meth_cache_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let bam = dir.join("reads.bam");
+        let seq = b"ACGACGACGACGACGACGN";
+        let mm = "C+m.,0,0,0,0,0;A+a?,1,2;";
+        let high = [240, 240, 240, 240, 240, 128, 127];
+        let low = [1, 1, 1, 1, 1, 0, 255];
+        write_synthetic_bam(&bam, &[
+            ("duplicate", 4, seq, Some(mm), Some(&high)),
+            ("duplicate", 16, seq, Some(mm), Some(&low)),
+            ("no_tag", 4, b"ACGTAC", Some("C+m,0;"), None),
+            ("secondary", 0x100, seq, Some(mm), Some(&high)),
+        ]);
+        fn snapshot(r: BamRead) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>, bool, Vec<ReadModCall>) {
+            let tags = r.has_mod_tags();
+            let calls = r.mod_calls().unwrap();
+            (r.name, r.seq, r.qual, tags, calls)
+        }
+        let mut original = Vec::new();
+        stream_original_bam(&bam, true, |r| {
+            original.push(snapshot(r));
+            Ok(true)
+        }).unwrap();
+        let cache = prepare_modbam_cache(&[bam.clone(), bam.clone()], &dir, &dir).unwrap();
+        let mut replayed = Vec::new();
+        visit_bam(&bam, Detail::Full, Quality::All, |r| {
+            replayed.push(snapshot(r));
+            Ok(true)
+        }).unwrap();
+        assert_eq!(replayed, original);
+        assert_eq!(first_bam_read_lengths(&bam, 10).unwrap(), [seq.len(), seq.len(), 6]);
+        let filter = BamIngestFilter { max_cg_methylation: Some(0.4), min_cpgs: 5 };
+        let mut retained = Vec::new();
+        visit_bam_records(&bam, filter, true, |r| {
+            retained.push((r.id, r.seq, r.qual));
+            Ok(true)
+        }).unwrap();
+        assert_eq!(retained, original[1..].iter().map(|r| {
+            (r.0.clone(), r.1.clone(), r.2.clone())
+        }).collect::<Vec<_>>());
+        cache.write_receipt().unwrap();
+        let receipt: Value = serde_json::from_slice(&fs::read(dir.join("modbam-cache.json")).unwrap()).unwrap();
+        assert_eq!(receipt["inputs"].as_array().unwrap().len(), 1);
+        assert_eq!(receipt["inputs"][0]["original_bam_passes"], 1);
+        assert_eq!(receipt["inputs"][0]["records_with_mm_ml_decoded_once"], 2);
+        drop(cache);
+        assert!(bam_cache::lookup(&bam).unwrap().is_none());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2747,7 +2855,7 @@ mod tests {
         write_synthetic_bam(&bam_path, &refs);
 
         let out_dir = dir.join("out");
-        let report = run_methylation(&MethylationArgs {
+        let args = MethylationArgs {
             target: Some(target_fa),
             gfa: None,
             bam: vec![bam_path],
@@ -2760,8 +2868,8 @@ mod tests {
             circular: CircularMode::Auto,
             lineage: crate::seeddb::Lineage::Landplants,
             threads: Some(2),
-        })
-        .unwrap();
+        };
+        let report = run_methylation(&args).unwrap();
 
         assert_eq!(report["reads"]["clean_organelle_reads"], json!(72));
         assert_eq!(report["reads"]["numt_nupt_hypermethylated_reads"], json!(20));
@@ -2776,6 +2884,21 @@ mod tests {
             report["contigs"][0]["unfiltered_cg"]["sites_ge_0_20"].as_u64().unwrap() > 50,
             "unfiltered pileup should show the NUPT spike before filtering"
         );
+
+        let replay_dir = dir.join("cached-out");
+        let cache = prepare_modbam_cache(&args.bam, &replay_dir, &dir).unwrap();
+        let replay_report = run_methylation(&MethylationArgs { out: replay_dir.clone(), ..args.clone() }).unwrap();
+        let science = |mut report: Value| {
+            let obj = report.as_object_mut().unwrap();
+            obj.remove("elapsed_seconds");
+            obj.remove("files");
+            report
+        };
+        assert_eq!(science(report), science(replay_report));
+        for name in ["methylation.bed", "methylation.unfiltered.bed", "reads.methylation.tsv"] {
+            assert_eq!(fs::read(args.out.join(name)).unwrap(), fs::read(replay_dir.join(name)).unwrap());
+        }
+        drop(cache);
         let _ = fs::remove_dir_all(&dir);
     }
 
