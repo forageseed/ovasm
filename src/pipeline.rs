@@ -597,6 +597,7 @@ struct ComponentFilter {
     panel: Panel,
     params: ComponentParams,
     short_guard: Option<crate::seed_detect_cli::first_round::ShortGuard>,
+    pan_plastid: Option<components::PanPlastid>,
 }
 
 impl ComponentFilter {
@@ -615,6 +616,7 @@ impl ComponentFilter {
             panel,
             params: ComponentParams::default(),
             short_guard: None,
+            pan_plastid: None,
         })
     }
 
@@ -627,6 +629,7 @@ impl ComponentFilter {
             panel: Panel::embedded(k, &[])?,
             params: ComponentParams { judge_depth: false, reject_other_without_reference: true, ..ComponentParams::default() },
             short_guard: None,
+            pan_plastid: None,
         })
     }
 
@@ -644,6 +647,7 @@ impl ComponentFilter {
                 ..ComponentParams::default()
             },
             short_guard: None,
+            pan_plastid: None,
         })
     }
 
@@ -661,6 +665,7 @@ impl ComponentFilter {
                 ..ComponentParams::default()
             },
             short_guard: None,
+            pan_plastid: None,
         })
     }
 
@@ -679,6 +684,7 @@ impl ComponentFilter {
             json,
             other,
             self.short_guard.as_ref(),
+            self.pan_plastid.as_ref(),
             paired_reads,
         )?;
         if report.removed_components > 0 {
@@ -945,7 +951,8 @@ impl Attempts for GraphAttempts<'_> {
         let (graph, total_length, unitigs) = match self.filter {
             Some(f) => {
                 let stage = StageGuard::start("filter");
-                let paired = (self.read_type == ReadType::Sr && f.short_guard.is_some()).then_some(self.reads);
+                let paired = (self.read_type == ReadType::Sr
+                    && (f.short_guard.is_some() || f.pan_plastid.is_some())).then_some(self.reads);
                 let kept = f.keep_target(&graph, &filtered, &components_json, self.finished_plastid_words, paired)?;
                 stage.finish_with(json!({
                     "graph": file_name(&filtered),
@@ -5033,7 +5040,7 @@ fn shallow_gate_retry(
         let mut plastid_bait = crate::graph_end_addback::Words::default();
         let mut recruited = recruit_all(&c, &[organelle], &mut files, &mut gate, &mut plastid_bait)?;
         let r = recruited.remove(organelle).expect("one entry per organelle")?;
-        assemble_organelle(&c, organelle, &r, &c.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, pooled_phase, &[], gate.as_deref(), None, None)
+        assemble_organelle(&c, organelle, &r, &c.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, pooled_phase, &[], gate.as_deref(), None, None, None)
     };
     let mut open = 0;
     let mut skipped = false;
@@ -5366,6 +5373,7 @@ fn assemble_organelle(
     shared_gate: Option<&crate::seedfree::DepthGate>,
     finished_plastid: Option<&FinishedPlastid<'_>>,
     retained_replay_dir: Option<&Path>,
+    pan_plastid: Option<components::PanPlastid>,
 ) -> Result<Value> {
     let overall_guard = StageGuard::start(format!("{organelle}:assembly"));
     let mut stage_profiles: Vec<StageRecord> = Vec::new();
@@ -5397,8 +5405,11 @@ fn assemble_organelle(
             existing.short_guard = Some(guard);
         } else {
             filter = Some(ComponentFilter { organelle: organelle.to_owned(), panel: panel.expect("guard-only panel"),
-                params: ComponentParams::default(), short_guard: Some(guard) });
+                params: ComponentParams::default(), short_guard: Some(guard), pan_plastid: None });
         }
+    }
+    if let Some(filter) = &mut filter {
+        filter.pan_plastid = pan_plastid;
     }
     let start = match cfg.read_type {
         ReadType::Hifi => cfg.assemble_k.or_else(|| start_k(&recruited.recruitment)),
@@ -6610,13 +6621,13 @@ pub fn run(cfg: &RunConfig) -> Result<Value> {
 }
 
 pub(crate) fn run_with_pooled(cfg: &RunConfig, phase: crate::assemble::PooledPhaseInput<'_>) -> Result<Value> {
-    let mut report = run_assembly(cfg, None, None, phase)?;
+    let mut report = run_assembly(cfg, None, None, phase, None)?;
     withhold_failed(&cfg.out, &mut report)?;
     Ok(report)
 }
 
 pub(crate) fn run_with_sr_evidence_floor(cfg: &RunConfig, sr_min_graph_bases: Option<u64>) -> Result<Value> {
-    run_with_experimental_deep_bubble(cfg, sr_min_graph_bases, None)
+    run_with_experimental_deep_bubble(cfg, sr_min_graph_bases, None, None)
 }
 
 struct RetainedReplayCache(Option<PathBuf>);
@@ -6629,8 +6640,13 @@ impl Drop for RetainedReplayCache {
     }
 }
 
-pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_bases: Option<u64>, experimental_deep_bubble_fraction: Option<f64>) -> Result<Value> {
-    run_assembly(cfg, sr_min_graph_bases, experimental_deep_bubble_fraction, crate::assemble::PooledPhaseInput::Off)
+pub(crate) fn run_with_experimental_deep_bubble(
+    cfg: &RunConfig,
+    sr_min_graph_bases: Option<u64>,
+    experimental_deep_bubble_fraction: Option<f64>,
+    pan_plastid: Option<components::PanPlastid>,
+) -> Result<Value> {
+    run_assembly(cfg, sr_min_graph_bases, experimental_deep_bubble_fraction, crate::assemble::PooledPhaseInput::Off, pan_plastid)
 }
 
 fn run_assembly(
@@ -6638,6 +6654,7 @@ fn run_assembly(
     sr_min_graph_bases: Option<u64>,
     experimental_deep_bubble_fraction: Option<f64>,
     pooled_phase: crate::assemble::PooledPhaseInput<'_>,
+    mut pan_plastid: Option<components::PanPlastid>,
 ) -> Result<Value> {
     if let Some(f) = experimental_deep_bubble_fraction {
         if cfg.read_type != ReadType::Sr || !(f > 0.0 && f <= 1.0) { bail!("experimental deep bubble fraction requires short reads and a value in (0, 1]"); }
@@ -6732,7 +6749,7 @@ fn run_assembly(
         let r = recruited
             .remove(organelle)
             .expect("one entry per organelle")?;
-        let report = assemble_organelle(cfg, organelle, &r, &cfg.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, pooled_phase, &[], shared_gate.as_deref(), None, retained_replay_dir.as_deref());
+        let report = assemble_organelle(cfg, organelle, &r, &cfg.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, pooled_phase, &[], shared_gate.as_deref(), None, retained_replay_dir.as_deref(), pan_plastid);
         if report.is_ok() {
             pipeline_guard.finish();
         }
@@ -6748,6 +6765,7 @@ fn run_assembly(
     let mut finished_plastid = None;
     let ordered = if preserve_pools { &["plastid", "mitochondrion"][..] } else { organelles };
     for &organelle in ordered {
+        let pan_plastid = if organelle == "mitochondrion" { pan_plastid.take() } else { None };
         let other_reads = reads_of
             .get(other_organelle(organelle))
             .cloned()
@@ -6756,7 +6774,7 @@ fn run_assembly(
             .remove(organelle)
             .expect("one entry per organelle")
             .and_then(|r| {
-                assemble_organelle(cfg, organelle, &r, &cfg.out.join(organelle), files.clone(), sr_min_graph_bases, experimental_deep_bubble_fraction, pooled_phase, &other_reads, shared_gate.as_deref(), finished_plastid.as_ref(), retained_replay_dir.as_deref())
+                assemble_organelle(cfg, organelle, &r, &cfg.out.join(organelle), files.clone(), sr_min_graph_bases, experimental_deep_bubble_fraction, pooled_phase, &other_reads, shared_gate.as_deref(), finished_plastid.as_ref(), retained_replay_dir.as_deref(), pan_plastid)
             });
         match result {
             Ok(report) => {
@@ -8705,7 +8723,7 @@ mod tests {
             discovered: true,
             recruitment: Value::Null,
         };
-        let s = assemble_organelle(&cfg, "mitochondrion", &recruited, &cfg.out, BTreeMap::new(), None, None, Default::default(), &[], None, None, None)
+        let s = assemble_organelle(&cfg, "mitochondrion", &recruited, &cfg.out, BTreeMap::new(), None, None, Default::default(), &[], None, None, None, None)
             .unwrap();
         let filter = &s["component_filter"];
         assert_eq!(filter["kept_components"], json!(1), "{filter}");

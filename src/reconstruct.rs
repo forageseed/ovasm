@@ -2704,13 +2704,31 @@ pub fn run(cfg: &Config) -> Result<Value> {
             );
             let counts = frontier::KmerCounts::from_reads(&cfg.reads, p.slots_log2)?;
             let mut targets = BTreeMap::new();
-            for (&o, r) in &references {
+            let mut plastid_scope = None;
+            for o in ["plastid", "mitochondrion"] {
+                let r = &references[o];
                 let sequences: Vec<Vec<u8>> = r
                     .bait_sequences(frontier::K)
                     .into_iter()
                     .map(|(_, s)| s)
                     .collect();
-                let ext = frontier::extend(&counts, &sequences, r.stored_bases(), p);
+                let ext = if let Some((words, depth)) = &plastid_scope {
+                    frontier::extend_with_plastid(
+                        &counts, &sequences, r.stored_bases(), p,
+                        Some(frontier::PlastidCompetitor { words, depth: *depth }),
+                    )
+                } else {
+                    frontier::extend(&counts, &sequences, r.stored_bases(), p)
+                };
+                if o == "plastid" && ext.depth > 0.0 {
+                    let words = sequences.iter().chain(&ext.sequences)
+                        .flat_map(|seq| CanonicalKmers::new(seq, frontier::K).map(|(_, key)| key))
+                        .collect();
+                    plastid_scope = Some((words, ext.depth));
+                }
+                if ext.plastid_steps_held > 0 {
+                    eprintln!("[ovasm] reconstruct {o}: held {} frontier steps at plastid depth", ext.plastid_steps_held);
+                }
                 let t = bait.target(o)?;
                 for s in &ext.sequences {
                     bait.add_sequence(t, s);
@@ -2794,8 +2812,9 @@ pub fn run(cfg: &Config) -> Result<Value> {
             },
         )?)?
     };
-    let mut organelles = BTreeMap::new();
-    for (&o, r) in &references {
+    let mut organelles: BTreeMap<&str, Value> = BTreeMap::new();
+    for o in ["plastid", "mitochondrion"] {
+        let r = &references[o];
         let dir = cfg.out.join(o);
         fs::create_dir_all(&dir)?;
         let reads = if targeted {
@@ -2818,6 +2837,19 @@ pub fn run(cfg: &Config) -> Result<Value> {
         // only a conservative k-ladder retry guard: it does not add reference bases,
         // certify organelle origin, or define the target's genome size.
         let retry_floor = projection["certain_exact_reference_bases"].as_u64().filter(|&n| n > 0);
+        let plastid_competition = if o == "mitochondrion" {
+            let mito = r.bait_sequences(frontier::K);
+            let mut plastid = references["plastid"].bait_sequences(frontier::K);
+            if organelles.get("plastid").is_some_and(|report| report["final"]["status"] == "complete") {
+                plastid.extend(read_fasta(&cfg.out.join("plastid.fasta"))?);
+            }
+            Some(crate::components::PanPlastid::new(
+                mito.iter().map(|(_, seq)| seq.as_slice()),
+                plastid.iter().map(|(_, seq)| seq.as_slice()),
+            ))
+        } else {
+            None
+        };
         let assembly = pipeline::run_with_experimental_deep_bubble(&pipeline::RunConfig {
             reads: reads.clone(),
             high_error: false,
@@ -2876,7 +2908,7 @@ pub fn run(cfg: &Config) -> Result<Value> {
             shared_depth_gate: None,
             shared_replay: None,
             placeholder_recruit_qualities: false,
-        }, retry_floor, cfg.experimental_deep_bubble_fraction.get(o).copied());
+        }, retry_floor, cfg.experimental_deep_bubble_fraction.get(o).copied(), plastid_competition);
         let denovo_path = dir.join("de-novo/organelle.gfa");
         let integration = export_individual(
             &dir.join("observed-reference.gfa"),
