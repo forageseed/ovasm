@@ -36,6 +36,8 @@ use crate::panel::Panel;
 use crate::recruit::peak_rss_mb;
 use crate::replicate::{self, Reproduced};
 
+mod supported_repeat_context;
+
 /// Fewest recruited bases that can hold an organelle genome at all (the smallest are tens of
 /// kb). Luzula sylvatica's mitochondrion (v3 holdout) recruited 4 reads, 4 kb, from distant
 /// seeds and failed in unringing with "every segment is a repeat"; ordinary runs recruit
@@ -6250,6 +6252,21 @@ fn assemble_organelle(
             graph_report["unplaced_graph_segments"] = json!(fragments);
             write_json(&dir.join("linearization.json"), &graph_report)?;
             report["unplaced_graph_segments"] = graph_report["unplaced_graph_segments"].clone();
+        }
+    }
+    if status == "assembled" && cfg.recover_mito_paths && organelle == "mitochondrion" {
+        let nuclear = recruited.recruitment["depth_gate"]["nuclear_peak_depth"].as_f64();
+        if let Some((plastid, nuclear)) = finished_plastid.zip(nuclear) {
+            let supported = supported_repeat_context::publish(
+                &parse_gfa(&graph)?, &graph, &fasta, &evidence, &linear, &plastid.words, nuclear,
+            )?;
+            if !supported.is_empty() {
+                log(&format!(
+                    "exported {} open graph fragment(s) linked to a published mitochondrial anchor",
+                    supported.len(),
+                ));
+                report["read_supported_repeat_fragments"] = json!(supported);
+            }
         }
     }
     report["status"] = json!(status);
