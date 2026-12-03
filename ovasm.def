@@ -1,0 +1,18 @@
+Bootstrap: docker
+From: ubuntu:24.04
+
+# Run from the OVASM source root with a Linux release executable.
+# apptainer build --fakeroot --build-arg ovasm_binary=/absolute/path/to/ovasm output.sif ovasm.def
+%files
+    {{ ovasm_binary }} /usr/local/bin/ovasm
+    seeddb/full-eukaryota.ovseed /usr/local/share/ovasm/seeddb/full-eukaryota.ovseed
+    LICENSE /usr/local/share/ovasm/LICENSE
+
+%runscript
+    exec /usr/local/bin/ovasm "$@"
+
+%test
+    set -eu
+    test -s /usr/local/share/ovasm/seeddb/full-eukaryota.ovseed
+    /usr/local/bin/ovasm --version
+    /usr/local/bin/ovasm pan reconstruct --help >/dev/null

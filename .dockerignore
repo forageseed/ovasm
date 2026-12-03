@@ -1,0 +1,11 @@
+**
+!Dockerfile
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!src/
+!src/**
+!data/
+!data/**
+!seeddb/
+!seeddb/**

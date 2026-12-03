@@ -52,6 +52,29 @@ You can also extract the `.tar.gz` and run its `bin/ovasm` directly. No installe
 modifies shell startup files; the exported `PATH` applies to the current terminal.
 For future terminals add that directory to your shell profile if not already present.
 
+## Containers
+
+The release workflow publishes the Linux image to
+`ghcr.io/forageseed/ovasm` under the corresponding Git tag.
+The executable is the image entry point. Mount a working directory for reads
+and output files, and run with the calling user's UID and GID when writing there.
+
+```sh
+tag=vX.Y.Z  # Use a published release tag.
+docker run --rm --user "$(id -u):$(id -g)" \
+  -v "$PWD:/work" "ghcr.io/forageseed/ovasm:$tag" --help
+```
+
+Build an Apptainer image from the matching release's source checkout and Linux
+executable. The seed package is also available inside both containers at
+`/usr/local/share/ovasm/seeddb/full-eukaryota.ovseed`.
+
+```sh
+apptainer build --fakeroot --build-arg ovasm_binary=/absolute/path/to/ovasm \
+  ovasm-v1.2.0-linux-x86_64.sif ovasm.def
+apptainer run ovasm-v1.2.0-linux-x86_64.sif --version
+```
+
 ## Platform scope
 
 All packages ship the pure-Rust engine. No external conda, Docker or `htslib`
