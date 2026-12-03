@@ -28,7 +28,6 @@ struct Anchor {
 
 #[derive(Clone)]
 struct AlignedRead {
-    mol_idx: usize,
     forward: bool,
     seq: Vec<u8>,
     anchors: Vec<Anchor>,
@@ -45,6 +44,7 @@ struct HetSite {
 
 #[derive(Clone, Copy)]
 struct PhaseConfig {
+    r10: bool,
     k: usize,
     max_drift: f64,
     slack_bp: usize,
@@ -55,9 +55,9 @@ struct PhaseConfig {
 impl PhaseConfig {
     fn for_mode(r10: bool) -> Self {
         if r10 {
-            Self { k: 15, max_drift: 0.14, slack_bp: 64, max_hp_run: 4, max_flank_mm: 1 }
+            Self { r10: true, k: 15, max_drift: 0.14, slack_bp: 64, max_hp_run: 6, max_flank_mm: 1 }
         } else {
-            Self { k: 19, max_drift: 0.06, slack_bp: 32, max_hp_run: 6, max_flank_mm: 0 }
+            Self { r10: false, k: 19, max_drift: 0.06, slack_bp: 32, max_hp_run: 10, max_flank_mm: 0 }
         }
     }
 }
@@ -128,19 +128,17 @@ fn write_fasta_records<'a>(
     Ok(())
 }
 
-fn build_molecule_index(mols: &[MoleculeRecord], k: usize) -> FxHashMap<u64, (usize, usize, bool)> {
+fn build_single_molecule_index(mol: &MoleculeRecord, k: usize) -> FxHashMap<u64, (usize, bool)> {
     const DUP: usize = usize::MAX;
-    let mut index: FxHashMap<u64, (usize, usize, bool)> = FxHashMap::default();
-    for (mol_idx, mol) in mols.iter().enumerate() {
-        if mol.seq.len() < k {
-            continue;
-        }
-        let mut kmers = CanonicalKmers::new(&mol.seq, k);
-        while let Some((pos, word, strand)) = kmers.next_oriented() {
-            index.entry(word)
-                .and_modify(|e| e.0 = DUP)
-                .or_insert((mol_idx, pos, strand));
-        }
+    let mut index: FxHashMap<u64, (usize, bool)> = FxHashMap::default();
+    if mol.seq.len() < k {
+        return index;
+    }
+    let mut kmers = CanonicalKmers::new(&mol.seq, k);
+    while let Some((pos, word, strand)) = kmers.next_oriented() {
+        index.entry(word)
+            .and_modify(|e| e.0 = DUP)
+            .or_insert((pos, strand));
     }
     index.retain(|_, v| v.0 != DUP);
     index
@@ -199,32 +197,31 @@ fn chain_anchors(mut raw: Vec<Anchor>, cfg: PhaseConfig) -> Option<Vec<Anchor>> 
     Some(chain)
 }
 
-fn anchor_read(
+fn anchor_read_to_mol(
     raw_seq: &[u8],
-    mols: &[MoleculeRecord],
-    index: &FxHashMap<u64, (usize, usize, bool)>,
+    mol: &MoleculeRecord,
+    index: &FxHashMap<u64, (usize, bool)>,
     cfg: PhaseConfig,
 ) -> Option<AlignedRead> {
-    if raw_seq.len() < 500 {
+    if raw_seq.len() < 500 || index.is_empty() {
         return None;
     }
-    let mut by_target: FxHashMap<(usize, bool), Vec<Anchor>> = FxHashMap::default();
+    let mut by_strand: [Vec<Anchor>; 2] = [Vec::new(), Vec::new()];
     let mut kmers = CanonicalKmers::new(raw_seq, cfg.k);
     while let Some((rpos, word, rstrand)) = kmers.next_oriented() {
-        let Some(&(mol_idx, mpos, mstrand)) = index.get(&word) else { continue; };
+        let Some(&(mpos, mstrand)) = index.get(&word) else { continue; };
         let same = rstrand == mstrand;
         let read_pos = if same { rpos } else { raw_seq.len() - rpos - cfg.k };
-        by_target.entry((mol_idx, same)).or_default().push(Anchor { read_pos, mol_pos: mpos });
+        by_strand[usize::from(!same)].push(Anchor { read_pos, mol_pos: mpos });
     }
-    let ((mol_idx, forward), mut hits) = by_target
-        .into_iter()
-        .max_by_key(|(_, v)| v.len())?;
+    let forward = by_strand[0].len() >= by_strand[1].len();
+    let mut hits = std::mem::take(&mut by_strand[usize::from(!forward)]);
     if hits.len() < 8 {
         return None;
     }
     let seq = if forward { raw_seq.to_vec() } else { revcomp(raw_seq) };
-    let mol_len = mols[mol_idx].seq.len();
-    if mols[mol_idx].circular && mol_len > 0 {
+    let mol_len = mol.seq.len();
+    if mol.circular && mol_len > 0 {
         let wrap = seq.len().min(mol_len);
         let extra: Vec<_> = hits.iter()
             .filter(|a| a.mol_pos < wrap)
@@ -233,7 +230,7 @@ fn anchor_read(
         hits.extend(extra);
     }
     let anchors = chain_anchors(hits, cfg)?;
-    Some(AlignedRead { mol_idx, forward, seq, anchors })
+    Some(AlignedRead { forward, seq, anchors })
 }
 
 /// Small banded global alignment across a short indel interval (returns read->ref pairs for matched bases).
@@ -395,25 +392,53 @@ fn call_het_sites(mol: &MoleculeRecord, pileup: &[[[u32; 4]; 2]], cfg: PhaseConf
         ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let (b0, c0) = ranked[0];
         let (b1, c1) = ranked[1];
-        if c1 < 4 {
-            continue;
-        }
         let biallelic = c0 + c1;
-        if c1 * 100 < biallelic * 13 || biallelic * 10 < total * 9 {
+        let min_c1 = if cfg.r10 {
+            4
+        } else if biallelic <= 45 {
+            3
+        } else {
+            4
+        };
+        let min_pct = if cfg.r10 { 13 } else { 10 };
+        if c1 < min_c1 || c1 * 100 < biallelic * min_pct || biallelic * 10 < total * 9 {
             continue;
         }
         let f1 = fwd[b1 as usize];
         let r1 = rev[b1 as usize];
         let f0 = fwd[b0 as usize];
         let r0 = rev[b0 as usize];
-        // Require double-strand confirmation on both alleles when both strands have >= 4 reads.
-        let strand_ok = (f_tot < 4 || (f1 >= 2 && f0 >= 2))
-            && (r_tot < 4 || (r1 >= 2 && r0 >= 2))
-            && (f1 >= 2 && r1 >= 2 || (f_tot < 4 || r_tot < 4));
+        // Require double-strand confirmation and bounded strand skew on both alleles.
+        let strand_ok = if f_tot >= 4 && r_tot >= 4 {
+            let min_strand_minor = if !cfg.r10 {
+                1
+            } else if f_tot >= 6 && r_tot >= 6 {
+                3
+            } else {
+                2
+            };
+            let min_strand_major = if cfg.r10 { 2 } else { 1 };
+            let f_bi = (f0 + f1) as u64;
+            let r_bi = (r0 + r1) as u64;
+            let max_skew: u64 = if cfg.r10 { 4 } else { 5 };
+            let skew_ok = f_bi > 0
+                && r_bi > 0
+                && (f1 as u64) * r_bi <= max_skew * (r1 as u64) * f_bi
+                && (r1 as u64) * f_bi <= max_skew * (f1 as u64) * r_bi;
+            f1 >= min_strand_minor
+                && r1 >= min_strand_minor
+                && f0 >= min_strand_major
+                && r0 >= min_strand_major
+                && skew_ok
+        } else {
+            (f_tot < 4 || (f1 >= 2 && f0 >= 2)) && (r_tot < 4 || (r1 >= 2 && r0 >= 2))
+        };
         if !strand_ok {
             continue;
         }
-        if near_homopolymer(&mol.seq, pos, mol.circular, cfg.max_hp_run) {
+        if near_homopolymer(&mol.seq, pos, mol.circular, cfg.max_hp_run)
+            && (!cfg.r10 || c1 * 4 < biallelic)
+        {
             continue;
         }
         sites.push(HetSite {
@@ -515,7 +540,7 @@ fn supported_link(g: [[u32; 2]; 2]) -> Option<(bool, u32)> {
     } else {
         (trans, cis, g[0][1], g[1][0], false)
     };
-    let both_haplotypes = d_a.min(d_b) >= 3 || (d_a.min(d_b) >= 2 && dominant >= 15);
+    let both_haplotypes = d_a.min(d_b) >= 3 || (d_a.min(d_b) >= 2 && dominant >= 10);
     let pure = dominant * 20 >= (dominant + minor) * 17;
     (both_haplotypes && pure).then_some((same, dominant))
 }
@@ -555,7 +580,7 @@ fn phase_molecule(
         };
         let dist = forward_dist.min(wrap_dist);
         let step = (hi - lo).min(if mol.circular { lo + n - hi } else { usize::MAX });
-        if dist > 25_000 || step > 6 {
+        if dist > 25_000 || step > 10 {
             continue;
         }
         if let Some((same, w)) = supported_link(g) {
@@ -727,8 +752,10 @@ pub(crate) fn resolve_molecules(
         return Ok(());
     }
     let cfg = PhaseConfig::for_mode(r10);
-    let index = build_molecule_index(&mols, cfg.k);
-    if index.is_empty() {
+    let indices: Vec<_> = mols.iter()
+        .map(|m| build_single_molecule_index(m, cfg.k))
+        .collect();
+    if indices.iter().all(FxHashMap::is_empty) {
         return Ok(());
     }
 
@@ -746,9 +773,15 @@ pub(crate) fn resolve_molecules(
                 continue;
             }
             reads_scanned += 1;
-            if let Some(aligned) = anchor_read(&read.seq, &mols, &index, cfg) {
+            let mut any_aligned = false;
+            for (mol_idx, (mol, idx)) in mols.iter().zip(&indices).enumerate() {
+                if let Some(aligned) = anchor_read_to_mol(&read.seq, mol, idx, cfg) {
+                    any_aligned = true;
+                    tally_read_pileup(&aligned, &mol.seq, &mut pileups[mol_idx], cfg.k);
+                }
+            }
+            if any_aligned {
                 reads_aligned += 1;
-                tally_read_pileup(&aligned, &mols[aligned.mol_idx].seq, &mut pileups[aligned.mol_idx], cfg.k);
             }
         }
     }
@@ -786,12 +819,16 @@ pub(crate) fn resolve_molecules(
             if !seen2.insert(read.id.clone()) {
                 continue;
             }
-            if let Some(aligned) = anchor_read(&read.seq, &mols, &index, cfg) {
-                let sites = &sites_by_mol[aligned.mol_idx];
-                if sites.len() < 2 { continue; }
-                let calls = call_read_sites(&aligned, &mols[aligned.mol_idx], sites, cfg);
-                if calls.len() >= 2 {
-                    read_obs[aligned.mol_idx].push(calls);
+            for (mol_idx, (mol, idx)) in mols.iter().zip(&indices).enumerate() {
+                let sites = &sites_by_mol[mol_idx];
+                if sites.len() < 2 {
+                    continue;
+                }
+                if let Some(aligned) = anchor_read_to_mol(&read.seq, mol, idx, cfg) {
+                    let calls = call_read_sites(&aligned, mol, sites, cfg);
+                    if calls.len() >= 2 {
+                        read_obs[mol_idx].push(calls);
+                    }
                 }
             }
         }
@@ -1078,5 +1115,76 @@ mod tests {
         assert_eq!(phased[0].seq.len(), 1_001); // strictly [1000..=2000], zero unphased flanks!
         assert!(!phased[0].circular);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn homologous_two_molecule_fasta_phases_each_molecule_independently() {
+        let dir = std::env::temp_dir().join(format!("ovasm-pooled-two-mol-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let snps: Vec<usize> = (0..10).map(|i| 800 + i * 1_000).collect();
+        let (p1, p2) = synthetic_parents(12_000, 424242, &snps);
+        let mut chim1 = p1.clone();
+        let mut chim2 = p2.clone();
+        for (idx, &pos) in snps.iter().enumerate() {
+            if idx % 2 == 1 {
+                chim1[pos] = p2[pos];
+                chim2[pos] = p1[pos];
+            }
+        }
+        let mol_fa = dir.join("molecules.fasta");
+        write_fasta_records(
+            &mol_fa,
+            [
+                ("linear.1 circular=false length=12000", chim1.as_slice()),
+                ("linear.2 circular=false length=12000", chim2.as_slice()),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        let mut reads = Vec::new();
+        for i in 0..160 {
+            let start = (i * 55) % 9_000;
+            let src = if i % 2 == 0 { &p1 } else { &p2 };
+            let mut r = src[start..start + 3_000].to_vec();
+            if (i / 2) % 2 == 1 {
+                r = revcomp(&r);
+            }
+            reads.push((format!("tm{i}"), r));
+        }
+        let fq = dir.join("two_mol.fastq");
+        write_fq(&fq, &reads);
+        let mut report = json!({});
+        resolve_molecules(&dir, &mol_fa, &[fq], false, &mut report).unwrap();
+        let out_mols = read_fasta(&mol_fa).unwrap();
+        assert_eq!(out_mols.len(), 2);
+        assert!(out_mols[0].seq == p1 || out_mols[0].seq == p2, "linear.1 primary must have 0 switches");
+        assert!(out_mols[1].seq == p1 || out_mols[1].seq == p2, "linear.2 primary must have 0 switches");
+        let phased = read_fasta(&dir.join("molecules.phased.fasta")).unwrap();
+        assert_eq!(phased.len(), 4);
+        assert!(phased[0].seq == p1[800..=9_800] || phased[0].seq == p2[800..=9_800]);
+        assert!(phased[1].seq == p1[800..=9_800] || phased[1].seq == p2[800..=9_800]);
+        assert_ne!(phased[0].seq, phased[1].seq);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r10_rejects_severe_strand_skew_even_with_low_opp_strand_bleed() {
+        let mut pileup = vec![[[0u32; 4]; 2]; 200];
+        for p in &mut pileup {
+            p[0] = [40, 0, 0, 0];
+            p[1] = [40, 0, 0, 0];
+        }
+        // Replicate real ont-parent-B pos=11418 pattern: fwd=[29 A, 10 G], rev=[50 A, 2 G] (6.7x skew).
+        pileup[100][0] = [29, 0, 10, 0];
+        pileup[100][1] = [50, 0, 2, 0];
+        let mol = MoleculeRecord {
+            name: "m1".to_string(),
+            header: "m1 circular=false length=200".to_string(),
+            circular: false,
+            seq: vec![b'A'; 200],
+        };
+        let sites = call_het_sites(&mol, &pileup, PhaseConfig::for_mode(true));
+        assert!(sites.is_empty(), "6.7x R10 strand skew must be rejected, got {} sites", sites.len());
     }
 }
