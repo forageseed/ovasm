@@ -1637,25 +1637,24 @@ fn scan(
         None
     };
     let n_targets = bait.targets.len();
-    let other_deltas: Vec<Option<BaitSet>> = if per_read_incremental
+    let other_deltas: Vec<Option<std::borrow::Cow<'_, BaitSet>>> = if per_read_incremental
         && !final_outputs
         && p.numt_min_block < usize::MAX
         && n_targets > 1
     {
-        if let Some(d) = delta {
-            (0..n_targets)
-                .map(|t| {
-                    let other_mask = !(1u8 << t);
-                    if d.changed_targets & other_mask != 0 {
-                        Some(d.filter_targets(other_mask))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        }
+        delta.map_or_else(Vec::new, |d| {
+            (0..n_targets).map(|t| {
+                let own = 1u8 << t;
+                if d.changed_targets & !own == 0 {
+                    None
+                } else if d.changed_targets & own == 0 {
+                    // The whole delta already contains only competing targets.
+                    Some(std::borrow::Cow::Borrowed(d))
+                } else {
+                    Some(std::borrow::Cow::Owned(d.filter_targets(!own)))
+                }
+            }).collect()
+        })
     } else {
         Vec::new()
     };
@@ -1828,7 +1827,7 @@ fn scan(
                                 Call::Organelle(mask) => mask.trailing_zeros() as usize,
                                 _ => unreachable!(),
                             };
-                            let other_hit = match other_deltas.get(t).and_then(|o| o.as_ref()) {
+                            let other_hit = match other_deltas.get(t).and_then(Option::as_deref) {
                                 Some(other_d) if other_d.len() > 0 => match &rec.packed {
                                     Some(packed) => other_d.any_key_packed(packed, rec.len),
                                     None => other_d.any_key(CanonicalKmers::new(&rec.rec.seq, other_d.k).map(|(_, key)| key)),
@@ -4611,9 +4610,11 @@ pub(crate) fn run_with_options_and_gate(
             && !mate_reach
             && exclusions.is_none()
             && admission.is_none();
-        let delta = (replay.as_ref().is_some_and(|r| !r.calls.is_empty())
-            || stream_meta.as_ref().is_some_and(|m| m.len() > 0))
-            .then(|| bait.take_changes());
+        // A relaxed threshold discards calls before this point. Rollback separately rescans
+        // the earlier bait in full. Here the packed grid only rejects words absent from the
+        // exact delta; reads that could cross the threshold still see the whole current bait.
+        let delta = (incremental || stream_meta.as_ref().is_some_and(|m| m.len() > 0))
+            .then(|| bait.take_changes_with_large_grid());
         let candidate_bits: Option<std::sync::Arc<Vec<u8>>> = if it > 0
             && replay.as_ref().is_some_and(|r| r.ready && !r.calls.is_empty())
             && !mate_reach
@@ -10476,6 +10477,62 @@ mod tests {
         assert!(other_pt_hit.any_key(CanonicalKmers::new(&mt_seq, d_hit.k).map(|(_, k)| k)));
 
         crate::replay::Replay::remove_dir(&dir).ok();
+    }
+
+    fn frontier_test_sequence(len: usize, mut state: u64) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                b"ACGT"[(state >> 62) as usize]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn large_delta_keeps_old_partial_coverage_when_new_words_can_cross_threshold() {
+        let read = frontier_test_sequence(2_000, 123);
+        let unrelated = frontier_test_sequence(2_000, 234);
+        let no_change = [&read[..700], &unrelated[700..]].concat();
+        let filler = frontier_test_sequence(148_000, 345);
+        let p = ClassifyParams {
+            min_cover: 0.80,
+            min_hit_frac: 0.20,
+            numt_min_block: usize::MAX,
+            block_gap: 10,
+            min_distinct: 0.0,
+        };
+        let mut old = BaitSet::new(21);
+        let mt = old.target("mitochondrion").unwrap();
+        old.add_sequence(mt, &read[..700]);
+        let (old_call, old_score) = classify(&read, &old, &p);
+        assert_eq!(old_call, Call::Other);
+        assert_eq!(old_score.cover, 700);
+        let bound = old_score.cover as u16;
+        let mut delta_only = BaitSet::new(old.k);
+        delta_only.target("mitochondrion").unwrap();
+        delta_only.add_sequence(mt, &read[680..]);
+        assert_eq!(classify(&read, &delta_only, &p).0, Call::Other);
+
+        old.track_changes();
+        old.add_sequence(mt, &read[680..]);
+        old.add_sequence(mt, &filler);
+        let delta = old.take_changes_with_large_grid();
+        assert_eq!(
+            delta_still_other_packed(
+                &crate::replay::pack(&no_change).unwrap(),
+                no_change.len(),
+                &delta,
+                bound,
+                &p,
+            ),
+            Some(bound)
+        );
+        assert_eq!(
+            delta_still_other_packed(&crate::replay::pack(&read).unwrap(), read.len(), &delta, bound, &p),
+            None
+        );
+        assert_eq!(delta_still_other_seq(&read, &delta, bound, &p), None);
+        assert_eq!(classify(&read, &old, &p).0, Call::Organelle(1 << mt));
     }
 
     #[test]

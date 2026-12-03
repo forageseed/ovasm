@@ -96,6 +96,23 @@ impl Grid {
         if k < s + 4 || k > 29 {
             return None;
         }
+        Some(Self::build_at_width(map, k, s))
+    }
+
+    /// A large extension usually adds overlapping words from a few read blocks. Its actual
+    /// number of distinct 13-mers can still be small. Use at most 8 MiB here and keep the normal
+    /// lookup for classes of deltas for which the extra grid would not save enough probes.
+    fn build_for_large_delta(map: &FxHashMap<u64, u8>, k: usize) -> Option<Self> {
+        const SHORT_WORD: usize = 13;
+        if !(100_001..=2_000_000).contains(&map.len()) || !(SHORT_WORD + 4..=29).contains(&k) {
+            return None;
+        }
+        let grid = Self::build_at_width(map, k, SHORT_WORD);
+        let occupied: usize = grid.bits.iter().map(|word| word.count_ones() as usize).sum();
+        (occupied <= grid.bits.len() * 8).then_some(grid)
+    }
+
+    fn build_at_width(map: &FxHashMap<u64, u8>, k: usize, s: usize) -> Self {
         let step = k - s + 1;
         let mut bits = vec![0u64; 1usize << (2 * s - 6)];
         let kmask = (1u64 << (2 * k)) - 1;
@@ -109,7 +126,7 @@ impl Grid {
                 }
             }
         }
-        Some(Self { bits, s, step })
+        Self { bits, s, step }
     }
 }
 
@@ -752,6 +769,18 @@ impl BaitSet {
         delta
     }
 
+    /// The same changes and masks as `take_changes`, with a wider range of packed scans served
+    /// by a short-word grid. The grid only rejects absent words. Exact lookup still supplies the
+    /// positions and masks to the coverage and competition checks.
+    pub(crate) fn take_changes_with_large_grid(&mut self) -> Self {
+        let mut delta = self.take_changes();
+        let index = delta.lookup.as_mut().expect("change-set lookup prepared");
+        if index.grid.is_none() {
+            index.grid = Grid::build_for_large_delta(&delta.map, delta.k);
+        }
+        delta
+    }
+
     /// Extract the subset of k-mers whose target bitmask overlaps `keep_mask`, prepared for `any_key`.
     pub fn filter_targets(&self, keep_mask: u8) -> Self {
         let mut sub = Self::new(self.k);
@@ -1148,6 +1177,69 @@ mod tests {
             out[i / 4] |= v << (2 * (i % 4));
         }
         out
+    }
+
+    #[test]
+    fn large_delta_grid_keeps_mask_order_and_early_stop() {
+        let source = genome(160_000, 730);
+        let unrelated = genome(2_000, 731);
+        let mut bait = BaitSet::new(21);
+        let a = bait.target("mitochondrion").unwrap();
+        let b = bait.target("plastid").unwrap();
+        bait.add_sequence(a, &source[..20_000]);
+        bait.track_changes();
+        bait.add_sequence(a, &source);
+        bait.add_sequence(b, &source[..90_000]);
+        let original = bait.clone().take_changes();
+        let screened = bait.take_changes_with_large_grid();
+        assert!(original.len() > 100_000);
+        assert!(original.lookup.as_ref().unwrap().grid.is_none());
+        let grid = screened.lookup.as_ref().unwrap().grid.as_ref().unwrap();
+        assert_eq!(grid.bits.len() * std::mem::size_of::<u64>(), 8 << 20);
+        assert_eq!(screened.changed_targets, (1 << a) | (1 << b));
+
+        // Hits isolated at every probe phase, at the first or last possible start, on either
+        // strand, and within blocks of different target masks.
+        let mut reads = vec![unrelated.clone(), source[19_970..20_030].to_vec()];
+        for offset in 0..grid.step {
+            let word = &source[55_000..55_021];
+            reads.push([&unrelated[..offset], word].concat());
+            reads.push([&unrelated[..offset], word, &unrelated[100..320]].concat());
+            reads.push([word, &unrelated[..offset]].concat());
+        }
+        for read in reads {
+            let reverse: Vec<u8> = read
+                .iter()
+                .rev()
+                .map(|&base| match base {
+                    b'A' => b'T',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    b'T' => b'A',
+                    _ => unreachable!(),
+                })
+                .collect();
+            for strand in [&read, &reverse] {
+                let packed = pack_for_test(strand);
+                let mut expected = Vec::new();
+                original.scan_hits_packed_until(&packed, strand.len(), |pos, mask| {
+                    expected.push((pos, mask));
+                    std::ops::ControlFlow::Continue(())
+                });
+                for stop in [1, 7, usize::MAX] {
+                    let mut actual = Vec::new();
+                    screened.scan_hits_packed_until(&packed, strand.len(), |pos, mask| {
+                        actual.push((pos, mask));
+                        if actual.len() == stop {
+                            std::ops::ControlFlow::Break(())
+                        } else {
+                            std::ops::ControlFlow::Continue(())
+                        }
+                    });
+                    assert_eq!(actual, expected[..stop.min(expected.len())]);
+                }
+            }
+        }
     }
 
     #[test]
