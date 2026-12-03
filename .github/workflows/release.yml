@@ -31,14 +31,14 @@ jobs:
             archive_ext: tar.gz
             rustflags: ''
             native: true
-          - os: macos-14
+          - os: macos-latest
             rust_target: aarch64-apple-darwin
             pkg_target: macos-aarch64
             exe: ovasm
             archive_ext: tar.gz
             rustflags: ''
             native: true
-          - os: macos-14
+          - os: macos-latest
             rust_target: x86_64-apple-darwin
             pkg_target: macos-x86_64
             exe: ovasm
@@ -47,6 +47,10 @@ jobs:
             native: false
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
       - uses: dtolnay/rust-toolchain@stable
         with:
