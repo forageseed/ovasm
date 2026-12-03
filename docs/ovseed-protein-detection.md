@@ -84,10 +84,10 @@ Build the v5 guard pack with the existing eukaryotic pack and the accessioned ba
 python scripts/add_ovseed_bacterial_decoys.py \
   --base seeddb/full-eukaryota.v5.ovseed.json \
   --genbank NC_003047.1.gb NC_008380.1.gb NC_004463.1.gb NC_002947.4.gb \
-  --out full-eukaryota.v5.guard.ovseed.json \
+  --out seeddb/full-eukaryota.ovseed \
   --provenance bacterial-decoy-accessions.tsv
 
-ovasm seedlib prepare --ovseed full-eukaryota.v5.guard.ovseed.json \
+ovasm seedlib prepare --ovseed seeddb/full-eukaryota.ovseed \
   --profile hifi --reads reads.fastq.gz --lineage landplants \
   --organelle mitochondrion --ovseed-compete-kingdoms --ovseed-bins \
   --out guard-prescan
