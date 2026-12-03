@@ -279,7 +279,7 @@ pub(crate) fn write_json(path: &Path, value: &Value) -> Result<()> {
         .with_context(|| format!("cannot write {}", path.display()))
 }
 
-fn path_str(p: &Path) -> String {
+pub(crate) fn path_str(p: &Path) -> String {
     p.display().to_string()
 }
 
@@ -5663,6 +5663,13 @@ fn assemble_organelle(
         if has_pooled_phases {
             report["pooled_or_heteroplasmic"]["unphased_polishing_skipped"] = json!(true);
         }
+    }
+    if matches!(pooled_phase, crate::assemble::PooledPhaseInput::HiFi(_))
+        && status == "assembled"
+        && fasta.is_file()
+        && !recruited.reads.is_empty()
+    {
+        crate::pooled_phase::resolve_molecules(dir, &fasta, &recruited.reads, false, &mut report)?;
     }
     let timing = overall_guard.finish();
     report["elapsed_seconds"] = json!(timing.elapsed_seconds);

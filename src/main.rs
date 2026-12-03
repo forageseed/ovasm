@@ -45,6 +45,7 @@ mod pan_posterior;
 mod panel;
 mod phase;
 mod plastid_layout;
+mod pooled_phase;
 mod protein_seed;
 mod pipeline;
 mod primary;

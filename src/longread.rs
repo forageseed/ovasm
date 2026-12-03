@@ -2697,6 +2697,9 @@ fn assemble(
     } else {
         Value::Null
     };
+    if o.resolve_pooled_haplotypes && used_r10 && molecules.exists() {
+        crate::pooled_phase::resolve_molecules(dir, &molecules, &r.raw, true, &mut summary)?;
+    }
     let mut short_evidence = Value::Null;
     if let Some(sr) = r.short["reads"].as_str() {
         let sr = PathBuf::from(sr);
