@@ -1754,6 +1754,9 @@ struct AssembleArgs {
     /// mark MTPT tips that cleaning keeps when original reads thread them from a mitochondrial flank.
     #[arg(long, hide = true)]
     mtpt_plastid: Vec<PathBuf>,
+    /// Protect non-plastid terminal paths with original HiFi read witnesses.
+    #[arg(long, hide = true, requires = "mtpt_plastid")]
+    recover_mito_tips: bool,
     /// Legacy name of `--rust-hpc` kept for existing callers; not a chromosome-count setting.
     #[arg(long, hide = true, conflicts_with = "auto_k_depth")]
     multichrom_graph: bool,
@@ -1789,7 +1792,8 @@ fn assemble(args: AssembleArgs) -> Result<()> {
     }
     let words = graph_end_addback::plastid_words(&molecules);
     let reads = args.reads.clone();
-    let support = graph_end_addback::MtptReadSupport::new(&words, &reads);
+    let mut support = graph_end_addback::MtptReadSupport::new(&words, &reads);
+    support.original_mito_tips = args.recover_mito_tips;
     assemble_with_mtpt(args, Some(&support))
 }
 

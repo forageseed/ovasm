@@ -1110,6 +1110,9 @@ pub struct CleanStats {
     /// Low-depth proposals with an exact, mitochondrial-flanked MTPT thread.
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub mtpt_protected_proposals: usize,
+    /// Non-plastid tips retained by multiple original-read flank witnesses.
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub read_backed_tips_retained: usize,
     pub isolated_removed: usize,
     /// Unitigs of components whose deepest unitig is below 30% of the genome's depth.
     pub shallow_component_removed: usize,
@@ -1601,11 +1604,22 @@ fn clean(
         let mut queries = Vec::new();
         for u in (0..n).filter(|&u| remove[u] && matches!(why[u], "tip" | "bubble") && len[u] >= MTPT_GUARD_MIN_BP) {
             let seq = unitig_prefix(&unitigs[u], kmers, k, true, len[u]);
-            if !mostly_plastid(&seq, support.plastid) { continue; }
+            let shares_plastid = mostly_plastid(&seq, support.plastid);
+            if support.original_mito_tips {
+                if why[u] != "tip" || shares_plastid { continue; }
+            } else if !shares_plastid { continue; }
             for (&(from, to), &overlap) in &ov {
                 if to.0 != u || from.0 == u || remove[from.0] || overlap >= seq.len() { continue; }
+                if support.original_mito_tips
+                    && (dp[from.0] < 0.60 * depth || seq.len() - overlap < 500)
+                {
+                    continue;
+                }
                 let flank = unitig_prefix(&unitigs[from.0], kmers, k, !from.1, overlap + MTPT_GUARD_FLANK_BP);
                 if flank.len() <= overlap || !diagnostic_markers(&flank[overlap..], support.plastid) { continue; }
+                if support.original_mito_tips && flank.len() - overlap < MTPT_GUARD_FLANK_BP {
+                    continue;
+                }
                 let mut span = revcomp(&flank);
                 if to.1 { span.extend(&seq[overlap..]); }
                 else { span.extend(&revcomp(&seq)[overlap..]); }
@@ -1619,7 +1633,11 @@ fn clean(
                 "bubble" => stats.bubbles_popped -= 1,
                 _ => unreachable!("only tip and bubble proposals have MTPT witnesses"),
             }
-            stats.mtpt_protected_proposals += 1;
+            if support.original_mito_tips {
+                stats.read_backed_tips_retained += 1;
+            } else {
+                stats.mtpt_protected_proposals += 1;
+            }
         }
     }
     let mut removed = 0;

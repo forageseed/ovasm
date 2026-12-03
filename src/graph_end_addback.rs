@@ -674,15 +674,17 @@ pub(crate) fn collect(
 pub(crate) struct MtptReadSupport<'a> {
     pub plastid: &'a Words,
     pub reads: &'a [PathBuf],
+    pub original_mito_tips: bool,
     cache: std::cell::RefCell<FxHashMap<Vec<u8>, bool>>,
 }
 
 impl<'a> MtptReadSupport<'a> {
     pub fn new(plastid: &'a Words, reads: &'a [PathBuf]) -> Self {
-        Self { plastid, reads, cache: Default::default() }
+        Self { plastid, reads, original_mito_tips: false, cache: Default::default() }
     }
 
     pub fn witnesses(&self, queries: &[(usize, Vec<u8>)]) -> Result<FxHashSet<usize>> {
+        let minimum = if self.original_mito_tips { 8 } else { MIN_READS };
         let mut cache = self.cache.borrow_mut();
         let mut pending = BTreeMap::new();
         for (_, seq) in queries.iter().filter(|(_, seq)| !cache.contains_key(seq)) {
@@ -690,28 +692,200 @@ impl<'a> MtptReadSupport<'a> {
             pending.entry(seq.as_slice()).or_insert((reverse, FxHashSet::default()));
         }
         if !pending.is_empty() {
-            for path in self.reads {
-                if fs::metadata(path)?.len() == 0 { continue; }
-                let (batches, reader) = read_batches(std::slice::from_ref(path));
-                for batch in batches {
-                    for r in batch {
-                        let Ok(sequence) = std::str::from_utf8(&r.seq) else { continue };
-                        for (&needle, (rc, ids)) in &mut pending {
-                            if ids.len() >= MIN_READS { continue; }
-                            let (Ok(forward), Ok(reverse)) = (std::str::from_utf8(needle), std::str::from_utf8(rc)) else { continue };
-                            if sequence.contains(forward) || sequence.contains(reverse) {
-                                ids.insert(sample_name(&r.id, true).to_vec());
+            if self.original_mito_tips {
+                indexed_tip_witnesses(self.reads, &mut pending, minimum)?;
+            } else {
+                for path in self.reads {
+                    if fs::metadata(path)?.len() == 0 { continue; }
+                    let (batches, reader) = read_batches(std::slice::from_ref(path));
+                    for batch in batches {
+                        for r in batch {
+                            let Ok(sequence) = std::str::from_utf8(&r.seq) else { continue };
+                            for (&needle, (rc, ids)) in &mut pending {
+                                if ids.len() >= minimum { continue; }
+                                let (Ok(forward), Ok(reverse)) = (std::str::from_utf8(needle), std::str::from_utf8(rc)) else { continue };
+                                if sequence.contains(forward) || sequence.contains(reverse) {
+                                    ids.insert(sample_name(&r.id, true).to_vec());
+                                }
                             }
                         }
                     }
+                    reader.join().expect("MTPT witness reader panicked")?;
+                    if pending.values().all(|(_, ids)| ids.len() >= minimum) { break; }
                 }
-                reader.join().expect("MTPT witness reader panicked")?;
-                if pending.values().all(|(_, ids)| ids.len() >= MIN_READS) { break; }
             }
-            for (query, (_, ids)) in pending { cache.insert(query.to_vec(), ids.len() >= MIN_READS); }
+            for (query, (_, ids)) in pending { cache.insert(query.to_vec(), ids.len() >= minimum); }
         }
         Ok(queries.iter().filter_map(|(i, query)| cache[query].then_some(*i)).collect())
     }
+}
+
+const TIP_TRIPLET_ANCHOR: usize = 101;
+const TIP_WITNESS_INDEX_K: usize = 31;
+type TipWitnesses<'a> = BTreeMap<&'a [u8], (Vec<u8>, FxHashSet<Vec<u8>>)>;
+
+#[derive(Default)]
+struct TipWitnessIndex {
+    by_word: FxHashMap<u64, Vec<usize>>,
+    unindexed: Vec<usize>,
+}
+
+impl TipWitnessIndex {
+    fn new(targets: &[Option<(&str, &str)>]) -> Self {
+        let mut index = Self::default();
+        let prefix_word = |seq: &str| {
+            let bytes = seq.as_bytes();
+            CanonicalKmers::new(&bytes[..bytes.len().min(TIP_TRIPLET_ANCHOR)], TIP_WITNESS_INDEX_K)
+                .next().map(|(_, word)| word)
+        };
+        for (i, target) in targets.iter().enumerate() {
+            let Some((forward, reverse)) = target else { continue; };
+            // Both whole-string matching and the triplet require this exact prefix
+            // word in the chosen orientation. Short and ambiguous prefixes use
+            // the original full check without a word requirement.
+            if let (Some(a), Some(b)) = (prefix_word(forward), prefix_word(reverse)) {
+                index.by_word.entry(a).or_default().push(i);
+                if a != b { index.by_word.entry(b).or_default().push(i); }
+            } else {
+                index.unindexed.push(i);
+            }
+        }
+        index
+    }
+
+    fn matching(&self, sequence: &[u8], targets: &[Option<(&str, &str)>], needed: &[bool]) -> Vec<usize> {
+        let Ok(read) = std::str::from_utf8(sequence) else { return Vec::new(); };
+        let mut unchecked = needed.to_vec();
+        let mut matches = Vec::new();
+        let mut verify = |i| {
+            if !std::mem::replace(&mut unchecked[i], false) {
+                return;
+            }
+            if let Some((forward, reverse)) = targets[i] {
+                if [forward, reverse].into_iter().any(|s| read.contains(s) || triplet_witness(read, s)) {
+                    matches.push(i);
+                }
+            }
+        };
+        for &i in &self.unindexed {
+            verify(i);
+        }
+        if !self.by_word.is_empty() {
+            for (_, word) in CanonicalKmers::new(sequence, TIP_WITNESS_INDEX_K) {
+                if let Some(ids) = self.by_word.get(&word) {
+                    for &i in ids { verify(i); }
+                }
+            }
+        }
+        matches
+    }
+}
+
+fn indexed_tip_witnesses(reads: &[PathBuf], pending: &mut TipWitnesses<'_>, minimum: usize) -> Result<()> {
+    let (targets, mut originals): (Vec<_>, Vec<_>) = pending.iter_mut().map(|(&needle, (rc, ids))| {
+        (std::str::from_utf8(needle).ok().zip(std::str::from_utf8(rc).ok()), ids)
+    }).unzip();
+    let index = TipWitnessIndex::new(&targets);
+    for path in reads {
+        if fs::metadata(path)?.len() == 0 { continue; }
+        let (batches, reader) = read_batches(std::slice::from_ref(path));
+        for batch in batches {
+            let needed: Vec<bool> = originals.iter().map(|ids| ids.len() < minimum).collect();
+            if !needed.contains(&true) { continue; }
+            let matching: Vec<_> = batch.par_iter().map(|r| index.matching(&r.seq, &targets, &needed)).collect();
+            for (r, candidates) in batch.iter().zip(matching) {
+                for i in candidates {
+                    if originals[i].len() < minimum {
+                        originals[i].insert(sample_name(&r.id, true).to_vec());
+                    }
+                }
+            }
+        }
+        reader.join().expect("MTPT witness reader panicked")?;
+        if originals.iter().all(|ids| ids.len() >= minimum) { break; }
+    }
+    Ok(())
+}
+
+/// Three ordered, independently spaced exact anchors must occur on one raw HiFi record.
+/// The bounded offset tolerates substitutions and small indels between anchor windows.
+fn triplet_witness(read: &str, target: &str) -> bool {
+    const SLACK: usize = 20;
+    if target.len() < 1_500 || read.len() < target.len() - SLACK || !target.is_ascii() || !read.is_ascii() {
+        return false;
+    }
+    let anchor = TIP_TRIPLET_ANCHOR;
+    let offsets = [(target.len() - anchor) / 2, target.len() - anchor];
+    read.match_indices(&target[..anchor]).any(|(start, _)| {
+        offsets.iter().all(|&offset| {
+            let expected = start + offset;
+            let lo = expected.saturating_sub(SLACK);
+            let hi = (expected + anchor + SLACK).min(read.len());
+            lo < hi && read[lo..hi].contains(&target[offset..offset + anchor])
+        })
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn original_tip_witness_spans_the_flank_in_one_record() {
+    let mut x = 0x24cd235937_u64;
+    let target: String = (0..2300).map(|_| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        b"ACGT"[(x & 3) as usize] as char
+    }).collect();
+    let mut with_indel = target.clone();
+    with_indel.insert_str(650, "TGA");
+    assert!(triplet_witness(&with_indel, &target));
+    assert!(!triplet_witness(&format!("{}{}", &target[..1_700], "A".repeat(600)), &target));
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_tip_witnesses_equal_exhaustive_matching_at_boundaries() {
+    let mut state = 0x2b51eda703d85_u64;
+    let sequence: String = (0..2_301).map(|_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        b"ACGT"[(state & 3) as usize] as char
+    }).collect();
+    let rc = |s: &str| String::from_utf8(revcomp(s.as_bytes())).unwrap();
+    let ambiguous = format!("{}{}", "N".repeat(TIP_TRIPLET_ANCHOR), &sequence[101..]);
+    let queries = [sequence.as_str(), ambiguous.as_str(), "TTAGCG", ""];
+    let reverses: Vec<_> = queries.iter().map(|s| rc(s)).collect();
+    let targets: Vec<_> = queries.iter().zip(&reverses).map(|(&a, b)| Some((a, b.as_str()))).collect();
+    let index = TipWitnessIndex::new(&targets);
+    assert!(index.unindexed.contains(&1));
+    assert!(index.unindexed.contains(&2));
+
+    let mut insertion = sequence.clone();
+    insertion.insert_str(650, "ACGTACGTACGTACGTACGT");
+    let mut deletion = sequence.clone();
+    deletion.replace_range(650..670, "");
+    for varied in [&insertion, &deletion] {
+        assert!(!varied.contains(sequence.as_str()));
+        assert!(triplet_witness(varied, &sequence));
+    }
+    let reads = [
+        sequence.clone(), rc(&sequence), insertion.clone(), rc(&insertion), deletion, ambiguous.clone(),
+        format!("NN{}NN", &sequence[..31]), "TTAGCG".into(), "tTAGCG".into(), "".into(),
+    ];
+    for read in reads {
+        for needed in [[true; 4], [false, true, true, false], [false; 4]] {
+            let expected: Vec<_> = targets.iter().enumerate().filter_map(|(i, pair)| {
+                let (a, b) = pair.as_ref().copied()?;
+                (needed[i] && [a, b].into_iter().any(|s| read.contains(s) || triplet_witness(&read, s)))
+                    .then_some(i)
+            }).collect();
+            let mut actual = index.matching(read.as_bytes(), &targets, &needed);
+            actual.sort_unstable();
+            assert_eq!(actual, expected);
+        }
+    }
+    assert!(index.matching(b"\xff", &targets, &[true; 4]).is_empty());
 }
 
 fn circular(header: &str) -> bool {

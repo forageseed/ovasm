@@ -715,6 +715,7 @@ struct GraphAttempts<'a> {
     /// The finished plastid's 21-mers (`FinishedPlastid::words`): the component filter's
     /// plastid-copy rule needs most of a component to be plastid (`components::run_with_other`).
     finished_plastid_words: Option<&'a crate::graph_end_addback::Words>,
+    tip_recovery_plastid: Option<&'a Path>,
     profiles: &'a std::cell::RefCell<Vec<AttemptProfile>>,
     /// A graph of more unitigs than this is not evaluated: the attempt returns its counts with no
     /// molecule (the caller judges them). None: every graph is evaluated.
@@ -891,6 +892,9 @@ impl Attempts for GraphAttempts<'_> {
         // The MTPT cleaning guard (`assemble graph --mtpt-plastid`) stays a diagnostic: in runs it
         // kept 12 tip/bubble proposals on Alnus glutinosa, the graph broke from 9 to 16 segments
         // and one circle was lost against freeze-1124-v3. Graph-end add-back recovers MTPTs instead.
+        if let Some(plastid) = self.tip_recovery_plastid {
+            asm = asm.opt("--mtpt-plastid", plastid).arg("--recover-mito-tips");
+        }
         asm.run()?;
         let assemble_seconds = t_asm.elapsed().as_secs_f64();
         let assembly = read_json(&d.join("assembly.json"))?;
@@ -1569,6 +1573,7 @@ impl Drop for UndownsampledPools {
 struct FinishedPlastid<'a> {
     words: crate::graph_end_addback::Words,
     molecule_words: crate::graph_end_addback::Words,
+    molecules_path: PathBuf,
     bait: crate::graph_end_addback::Words,
     calibration: crate::graph_end_addback::Words,
     plastid_pool: PathBuf,
@@ -3214,6 +3219,7 @@ fn try_local_k_stepdown_close(
             master_circle: false,
             rescued_repeat_copies: false,
             finished_plastid_words: None,
+            tip_recovery_plastid: None,
             profiles: &ga_profiles,
             unitig_cap: Some(LOCAL_CLOSE_MAX_UNITIGS),
         };
@@ -3486,6 +3492,7 @@ fn rescue_autonomous_closed_circles(
         master_circle: false,
         rescued_repeat_copies: false,
         finished_plastid_words: None,
+        tip_recovery_plastid: None,
         profiles: &sub_profiles,
         unitig_cap: None,
     };
@@ -5368,6 +5375,9 @@ fn assemble_organelle(
         master_circle: master_circle_rule(cfg, organelle),
         rescued_repeat_copies: false,
         finished_plastid_words: finished_plastid.map(|pt| &pt.words).or(recruited_plastid_words.as_ref()),
+        tip_recovery_plastid: finished_plastid
+            .filter(|_| cfg.recover_mito_paths && organelle == "mitochondrion")
+            .map(|pt| pt.molecules_path.as_path()),
         profiles: &attempt_profiles,
         unitig_cap: None,
     };
@@ -6624,7 +6634,8 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
                             }
                             let plastid_pool = crate::recruit::pre_downsample_path(&cfg.out.join("recruit"), "plastid");
                             finished_plastid = Some(FinishedPlastid {
-                                words, molecule_words, bait: std::mem::take(&mut plastid_bait),
+                                words, molecule_words, molecules_path: PathBuf::from(fasta),
+                                bait: std::mem::take(&mut plastid_bait),
                                 calibration, plastid_pool, pools: &pools.0,
                             });
                         }
@@ -7474,7 +7485,7 @@ mod tests {
         let test_profiles = std::cell::RefCell::new(Vec::new());
         let mut attempts = GraphAttempts {reads: &reads, read_context: None, dir: &dir,
             read_type: ReadType::Hifi, filter: None, nuclear_share: None, depth_reference: None,
-            experimental_deep_bubble_fraction: None, master_circle: true, rescued_repeat_copies: false, high_error: false, finished_plastid_words: None, profiles: &test_profiles, unitig_cap: None};
+            experimental_deep_bubble_fraction: None, master_circle: true, rescued_repeat_copies: false, high_error: false, finished_plastid_words: None, tip_recovery_plastid: None, profiles: &test_profiles, unitig_cap: None};
         let mol = dir.join("molecules.fasta");
         let iso = crate::linearize::isoform_fasta_path(&mol);
         assert!(ATTEMPT_FILES.contains(&iso.file_name().unwrap().to_str().unwrap()));
@@ -7505,7 +7516,7 @@ mod tests {
         let reads=Vec::new();
         let test_profiles=std::cell::RefCell::new(Vec::new());
         let mut attempts=GraphAttempts {reads:&reads,read_context:None,dir:&dir,
-            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,master_circle:false,rescued_repeat_copies:false,high_error:false,finished_plastid_words:None,profiles:&test_profiles,unitig_cap:None};
+            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,master_circle:false,rescued_repeat_copies:false,high_error:false,finished_plastid_words:None,tip_recovery_plastid:None,profiles:&test_profiles,unitig_cap:None};
         // Restoring a retry must restore its family, including the absence of one.
         let family=dir.join("molecules.configurations.fasta");
         fs::write(&family,"best family").unwrap();

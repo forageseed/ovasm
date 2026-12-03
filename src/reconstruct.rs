@@ -2872,6 +2872,7 @@ pub fn run(cfg: &Config) -> Result<Value> {
             methylation: false,
             methylation_bam: Vec::new(),
             max_read_methylation: None,
+            recover_mito_paths: false,
             shared_depth_gate: None,
             shared_replay: None,
             placeholder_recruit_qualities: false,
