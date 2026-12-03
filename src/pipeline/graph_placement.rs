@@ -12,6 +12,8 @@ use super::{filter_gfa_segments, parse_fasta_records, read_json, write_json};
 type Link = (Oriented, Oriented);
 const MIN_ORIGINALS: u64 = 3;
 const MIN_HOST_NODE_BP: usize = 1_000;
+const MIN_MEDIAN_DEPTH_FOR_LOW_DEPTH_DEMOTION: f64 = 15.0;
+const MAX_UNPUBLISHED_DEPTH_RATIO: f64 = 0.45;
 pub(super) const ORIGINAL: &str = "organelle.unpartitioned.gfa";
 pub(super) const SIDE: &str = "organelle.unresolved.gfa";
 pub(super) const PLACEMENT: &str = "graph-placement.json";
@@ -161,8 +163,103 @@ fn side_graph(
     out
 }
 
+fn weighted_median_depth(items: &[(f64, usize)]) -> Option<f64> {
+    let mut valid: Vec<(f64, usize)> = items.iter().copied()
+        .filter(|&(d, l)| d.is_finite() && d > 0.0 && l > 0)
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    valid.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total: usize = valid.iter().map(|&(_, l)| l).sum();
+    let half = (total + 1) / 2;
+    let mut acc = 0usize;
+    for (d, l) in valid {
+        acc += l;
+        if acc >= half {
+            return Some(d);
+        }
+    }
+    None
+}
+
+fn segment_depths(text: &str, unified: &Graph) -> Vec<Option<f64>> {
+    let tags = crate::unify::segment_tags(text);
+    unified.names.iter().zip(&unified.seqs).map(|(name, seq)| {
+        tags.get(name.as_str())
+            .and_then(|t| crate::unify::depth(t, seq.len()))
+            .map(|(d, _)| d)
+            .filter(|d| d.is_finite() && *d > 0.0)
+    }).collect()
+}
+
+fn segment_has_target_gene(seq: &[u8], organelle: &str, panel: &crate::panel::Panel) -> bool {
+    let ip = crate::panel::PanelParams {
+        min_gene_segments: 1,
+        min_genes: 1,
+        min_density: 0.0,
+        ..crate::panel::PanelParams::default()
+    };
+    let (mito, plastid) = crate::panel::sequence_genes([seq], panel, &ip);
+    if organelle == "plastid" { plastid.genes > 0 } else { mito.genes > 0 }
+}
+
+fn low_depth_unpublished_nodes(
+    organelle: &str,
+    unified: &Graph,
+    published: &FxHashSet<usize>,
+    aliases: &[Option<usize>],
+    circles: &FxHashSet<usize>,
+    depths: &[Option<f64>],
+    ref_depth: Option<f64>,
+) -> Result<(FxHashSet<usize>, Option<f64>)> {
+    let median = ref_depth.filter(|d| d.is_finite() && *d > 0.0).or_else(|| {
+        let pub_items: Vec<_> = published.iter()
+            .filter_map(|&i| depths[i].map(|d| (d, unified.seqs[i].len())))
+            .collect();
+        weighted_median_depth(&pub_items)
+    });
+    let Some(median) = median.filter(|&d| d >= MIN_MEDIAN_DEPTH_FOR_LOW_DEPTH_DEMOTION) else {
+        return Ok((FxHashSet::default(), median));
+    };
+    let mut published_native = FxHashSet::default();
+    for &i in published {
+        if let Some(n) = aliases[i] {
+            published_native.insert(n);
+        }
+    }
+    let threshold = MAX_UNPUBLISHED_DEPTH_RATIO * median;
+    let mut candidates_by_native: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    for (i, &alias) in aliases.iter().enumerate() {
+        if published.contains(&i) {
+            continue;
+        }
+        let Some(n) = alias else { continue; };
+        if published_native.contains(&n) || circles.contains(&n) {
+            continue;
+        }
+        candidates_by_native.entry(n).or_default().push(i);
+    }
+    let has_low_candidate = candidates_by_native.values().any(|pieces| {
+        !pieces.is_empty() && pieces.iter().all(|&i| depths[i].is_some_and(|d| d < threshold))
+    });
+    if !has_low_candidate {
+        return Ok((FxHashSet::default(), Some(median)));
+    }
+    let panel = crate::panel::Panel::embedded(6, &[])?;
+    let mut blocked = FxHashSet::default();
+    for (n, pieces) in candidates_by_native {
+        let all_low = pieces.iter().all(|&i| depths[i].is_some_and(|d| d < threshold));
+        if all_low && !pieces.iter().any(|&i| segment_has_target_gene(&unified.seqs[i], organelle, &panel)) {
+            blocked.insert(n);
+        }
+    }
+    Ok((blocked, Some(median)))
+}
+
 pub(super) fn partition(
     dir: &Path,
+    organelle: &str,
     native_gfa: &Path,
     fasta: &Path,
     sample: &str,
@@ -198,14 +295,29 @@ pub(super) fn partition(
     }
 
     let mut original_links = FxHashSet::default();
+    let supported_links: Vec<_> = links.iter()
+        .filter(|link| link["records"].as_u64().unwrap_or(0) >= MIN_ORIGINALS)
+        .filter_map(|link| {
+            let a = link["from"].as_str().and_then(|s| oriented_label(s, &names))?;
+            let b = link["to"].as_str().and_then(|s| oriented_label(s, &names))?;
+            original_links.extend([(a, b), (flip(b), flip(a))]);
+            Some((a, b))
+        })
+        .collect();
+    let circles = verified_closed_nodes(&native, fasta, &names, &edges, &original_links)?;
+    if published.is_empty() && circles.is_empty() {
+        return Ok(None);
+    }
+    let depths = segment_depths(&text, &unified);
+    let (low_depth_blocked, ref_depth) = low_depth_unpublished_nodes(
+        organelle, &unified, &published, &aliases, &circles, &depths, evidence["median_depth"].as_f64(),
+    )?;
+    let filtered_edges: FxHashSet<_> = edges.iter().copied()
+        .filter(|&(a, b)| !low_depth_blocked.contains(&a.0) && !low_depth_blocked.contains(&b.0))
+        .collect();
     let mut rooted = FxHashSet::default();
-    for link in links.iter().filter(|link| link["records"].as_u64().unwrap_or(0) >= MIN_ORIGINALS) {
-        let (Some(a), Some(b)) = (
-            link["from"].as_str().and_then(|s| oriented_label(s, &names)),
-            link["to"].as_str().and_then(|s| oriented_label(s, &names)),
-        ) else { continue; };
-        original_links.extend([(a, b), (flip(b), flip(a))]);
-        retain_host_connections(&[a, b], &edges, &anchors, &mut rooted);
+    for (a, b) in supported_links {
+        retain_host_connections(&[a, b], &filtered_edges, &anchors, &mut rooted);
     }
     for path in threads["paths"].as_array().into_iter().flatten()
         .filter(|path| path["reads"].as_u64().unwrap_or(0) >= MIN_ORIGINALS)
@@ -214,15 +326,13 @@ pub(super) fn partition(
             s.split_whitespace().map(|step| oriented_label(step, &names)).collect::<Option<Vec<_>>>()
         });
         if let Some(walk) = walk {
-            retain_host_connections(&walk, &edges, &anchors, &mut rooted);
+            retain_host_connections(&walk, &filtered_edges, &anchors, &mut rooted);
         }
     }
-    let circles = verified_closed_nodes(&native, fasta, &names, &edges, &original_links)?;
-    if published.is_empty() && circles.is_empty() {
-        return Ok(None);
-    }
     let unresolved: FxHashSet<_> = unified.names.iter().enumerate().filter(|&(i, _)| {
-        !published.contains(&i) && aliases[i].is_some_and(|n| !rooted.contains(&n) && !circles.contains(&n))
+        !published.contains(&i) && aliases[i].is_some_and(|n| {
+            !circles.contains(&n) && (!rooted.contains(&n) || low_depth_blocked.contains(&n))
+        })
     }).map(|(_, name)| name.clone()).collect();
     if unresolved.is_empty() {
         return Ok(None);
@@ -232,9 +342,24 @@ pub(super) fn partition(
     let side = side_graph(&text, &unresolved, &context, &side_edges);
     let mut boundary_segments: Vec<_> = context.into_iter().collect();
     boundary_segments.sort_unstable();
-    let unresolved_segments: Vec<_> = unified.names.iter().zip(&unified.seqs)
-        .filter(|(name, _)| unresolved.contains(name.as_str()))
-        .map(|(name, seq)| json!({"segment": name, "length": seq.len()})).collect();
+    let unresolved_segments: Vec<_> = unified.names.iter().enumerate()
+        .filter(|(_, name)| unresolved.contains(name.as_str()))
+        .map(|(i, name)| {
+            let reason = if aliases[i].is_some_and(|n| low_depth_blocked.contains(&n)) {
+                "low_depth_unpublished"
+            } else {
+                "unrooted"
+            };
+            let mut item = json!({"segment": name, "length": unified.seqs[i].len(), "reason": reason});
+            if let Some(depth) = depths[i] {
+                item["depth"] = json!(depth);
+                if let Some(m) = ref_depth.filter(|m| *m > 0.0) {
+                    item["median_depth_ratio"] = json!(depth / m);
+                }
+            }
+            item
+        })
+        .collect();
     let count_links = |gfa: &str| gfa.lines().filter(|line| line.starts_with("L\t")).count();
     let report = json!({
         "status": "unresolved_placement",
@@ -322,8 +447,8 @@ mod tests {
                     {"path": "u2+ u0+", "reads": 9}
                 ],
             }});
-            partition(&self.dir, &self.dir.join("native.gfa"), &self.dir.join("molecules.fasta"), SAMPLE,
-                &evidence, &json!({"repeats": ["u1"]}),
+            partition(&self.dir, "mitochondrion", &self.dir.join("native.gfa"),
+                &self.dir.join("molecules.fasta"), SAMPLE, &evidence, &json!({"repeats": ["u1"]}),
             ).unwrap().unwrap()
         }
     }
@@ -357,8 +482,8 @@ mod tests {
         assert_eq!(edges, old_edges);
         assert_eq!(report["primary_segments"], 5);
         assert_eq!(report["unresolved_segments"], json!([
-            {"segment": format!("{SAMPLE}.u2"), "length": 1104},
-            {"segment": format!("{SAMPLE}.u6"), "length": 1100},
+            {"segment": format!("{SAMPLE}.u2"), "length": 1104, "reason": "unrooted"},
+            {"segment": format!("{SAMPLE}.u6"), "length": 1100, "reason": "unrooted"},
         ]));
         let main = parse_gfa(&fixture.dir.join("organelle.gfa")).unwrap();
         assert!(main.names.iter().any(|n| n.ends_with(".u3")));
@@ -376,5 +501,95 @@ mod tests {
         let unresolved = report["unresolved_segments"].as_array().unwrap();
         assert!(unresolved.iter().any(|n| n["segment"] == format!("{SAMPLE}.u4")));
         assert!(unresolved.iter().any(|n| n["segment"] == format!("{SAMPLE}.u5")));
+    }
+
+    fn first_mito_cds_dna() -> String {
+        let mut reading = false;
+        let mut aa = String::new();
+        for line in include_str!("../../data/organelle_proteins.faa").lines() {
+            if line.starts_with('>') {
+                if reading { break; }
+                reading = line.starts_with(">mito|");
+            } else if reading {
+                aa.push_str(line.trim());
+            }
+        }
+        let code = crate::panel::genetic_code(1).unwrap();
+        let bases = [b'A', b'C', b'G', b'T'];
+        let mut dna = String::new();
+        for b in aa.bytes() {
+            let idx = code.iter().position(|&c| c == b).unwrap();
+            dna.push(bases[idx / 16] as char);
+            dna.push(bases[(idx / 4) % 4] as char);
+            dna.push(bases[idx % 4] as char);
+        }
+        dna
+    }
+
+    fn run_depth_fixture(label: &str, u2_seq: &str, u2_dp: f64, u3_dp: f64) -> Value {
+        let dir = std::env::temp_dir().join(format!(
+            "ovasm-graph-placement-{}-{label}", std::process::id(),
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let u0 = "AGGT".repeat(300);
+        let u1 = "ATGC".repeat(300);
+        let graph = |sample: &str, with_path: bool| {
+            let mut gfa = format!("H\tVN:Z:1.0\n\
+S\t{sample}u0\t{u0}\tdp:f:50.0\n\
+S\t{sample}u1\t{u1}\tdp:f:52.0\n\
+S\t{sample}u2\t{u2_seq}\tdp:f:{u2_dp}\n\
+S\t{sample}u3\t{u1}\tdp:f:{u3_dp}\n\
+L\t{sample}u0\t+\t{sample}u1\t+\t0M\tev:i:40\n\
+L\t{sample}u1\t+\t{sample}u2\t+\t0M\tev:i:20\n\
+L\t{sample}u1\t+\t{sample}u3\t+\t0M\tev:i:38\n");
+            if with_path {
+                gfa.push_str(&format!("P\tprincipal\t{sample}u0+,{sample}u1+\t0M\n"));
+            }
+            gfa
+        };
+        fs::write(dir.join("native.gfa"), graph("", false)).unwrap();
+        fs::write(dir.join("organelle.gfa"), graph(&format!("{SAMPLE}."), true)).unwrap();
+        fs::write(dir.join("organelle.json"), "{\"pieces_out\":4,\"links_out\":3}\n").unwrap();
+        fs::write(dir.join("molecules.fasta"), "").unwrap();
+        let evidence = json!({
+            "median_depth": 50.0,
+            "thread_evidence": {
+                "links": [
+                    {"from": "u0+", "to": "u1+", "records": 40},
+                    {"from": "u1+", "to": "u2+", "records": 20},
+                    {"from": "u1+", "to": "u3+", "records": 38}
+                ],
+                "paths": []
+            }
+        });
+        let report = partition(
+            &dir, "mitochondrion", &dir.join("native.gfa"), &dir.join("molecules.fasta"),
+            SAMPLE, &evidence, &json!({"repeats": []}),
+        ).unwrap().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        report
+    }
+
+    #[test]
+    fn low_depth_unpublished_nuclear_branch_moves_to_side_graph() {
+        let non_coding = "ACTGGATC".repeat(160);
+        let report = run_depth_fixture("low-depth-branch", &non_coding, 14.0, 45.0);
+        assert_eq!(report["primary_segments"], 3);
+        let unresolved = report["unresolved_segments"].as_array().unwrap();
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(unresolved[0]["segment"], format!("{SAMPLE}.u2"));
+        assert_eq!(unresolved[0]["reason"], "low_depth_unpublished");
+    }
+
+    #[test]
+    fn gene_bearing_low_depth_unpublished_branch_stays_in_primary() {
+        let gene_seq = first_mito_cds_dna();
+        // u2 has a real mitochondrial gene and stays; u3 (gene-free at 14.0x) moves.
+        let report = run_depth_fixture("gene-protected", &gene_seq, 14.0, 14.0);
+        let unresolved = report["unresolved_segments"].as_array().unwrap();
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(unresolved[0]["segment"], format!("{SAMPLE}.u3"));
+        assert_eq!(unresolved[0]["reason"], "low_depth_unpublished");
     }
 }

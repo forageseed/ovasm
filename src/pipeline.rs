@@ -6352,7 +6352,7 @@ fn assemble_organelle(
         && organelle == "mitochondrion" && status == "assembled"
     {
         let started = Instant::now();
-        if let Some(placement) = graph_placement::partition(dir, &graph, &fasta, &cfg.sample, &evidence, &linear)? {
+        if let Some(placement) = graph_placement::partition(dir, organelle, &graph, &fasta, &cfg.sample, &evidence, &linear)? {
             for (key, file) in [
                 ("unpartitioned_organelle_graph", graph_placement::ORIGINAL),
                 ("unresolved_organelle_graph", graph_placement::SIDE),
