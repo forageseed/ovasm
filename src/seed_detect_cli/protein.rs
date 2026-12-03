@@ -193,7 +193,7 @@ enum ProteinRole {
     Decoy,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Family {
     id: String,
@@ -203,7 +203,7 @@ struct Family {
     _role: ProteinRole,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Representative {
     id: String,
@@ -225,6 +225,54 @@ struct Detector {
     index: FxHashMap<u32, Vec<(usize, usize)>>,
     indexed_residues: usize,
     require_significance: bool,
+}
+
+/// Compare long-read motif nominations against the complete v5 representatives.
+pub(super) struct LineageVerifier(Vec<(usize, Detector)>);
+
+impl LineageVerifier {
+    pub(super) fn new(profiles: Profiles) -> Result<Self> {
+        let mut verifiers = Vec::new();
+        for (i, lineage) in Lineage::ALL.into_iter().enumerate() {
+            let profile = &profiles.0[lineage.name()];
+            let mut codes = vec![profile.default_genetic_code];
+            if lineage == Lineage::Metazoa {
+                codes.extend([2, 4].into_iter().filter(|code| profile.genetic_codes.contains(code)));
+            }
+            codes.sort_unstable();
+            codes.dedup();
+            for genetic_code in codes {
+                let pack = Pack { genetic_code, families: profile.families.clone() };
+                verifiers.push((i, Detector::new(pack)?.with_lineage(Some(lineage))));
+            }
+        }
+        Ok(Self(verifiers))
+    }
+
+    pub(super) fn verify(&self, read: &[u8]) -> [BTreeSet<String>; Lineage::ALL.len()] {
+        let mut hits = Vec::new();
+        for (i, detector) in &self.0 {
+            let found = detector.detect(read, 80);
+            if !found.truncated {
+                hits.extend(found.hits.into_iter().filter(|hit| {
+                    hit.qualifies && hit.paired_residues >= 80 && hit.target != "nucleus"
+                }).map(|hit| (*i, hit)));
+            }
+        }
+        let mut families: [BTreeSet<String>; Lineage::ALL.len()] = Default::default();
+        let identity = |h: &Hit| h.identical_residues as f64 / h.paired_residues as f64;
+        for (i, hit) in &hits {
+            let id = identity(hit);
+            // A conserved gene may align to several eukaryotic groups. Use
+            // the identity lead at the same part of the read as evidence.
+            if id >= 0.65 && !hits.iter().any(|(j, other)| i != j && hit.at_same_locus(other)
+                && identity(other) + 0.05 > id)
+            {
+                families[*i].insert(hit.family.clone());
+            }
+        }
+        families
+    }
 }
 
 fn motifs(sequence: &[u8]) -> impl Iterator<Item = (usize, u32)> + '_ {

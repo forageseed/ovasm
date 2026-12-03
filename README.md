@@ -56,6 +56,20 @@ No internet on the machine? See [offline installation](docs/installation.md).
 
 ## Quick Start
 
+### Automatic assembly
+
+```bash
+ovasm run auto -i sample.fastq.gz -o result
+ovasm run auto --long sample.ont.fq.gz --short sample_R1.fq.gz sample_R2.fq.gz -o hybrid
+```
+
+The command probes a bounded prefix of each read library and records its route,
+quality evidence, v5 lineage scores and resolved arguments in `auto-dispatch.json`.
+Supply `--lineage` when the evidence does not resolve a host lineage. Use `-G` to
+choose the organelle target and `--no-methylation` to disable the automatic use
+of modification tags in long-read BAM input. The explicit commands below also
+accept their usual parameters.
+
 ### 1. Cross-lineage HiFi assembly (plants, animals, fungi, algae/custom)
 
 ```sh

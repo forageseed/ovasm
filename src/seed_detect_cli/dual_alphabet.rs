@@ -17,11 +17,11 @@ use crate::seeddb::Lineage;
 
 #[derive(Deserialize)]
 pub(super) struct ProfileMotif {
-    lineages: Vec<String>,
+    pub(super) lineages: Vec<String>,
     #[serde(default)]
-    genetic_codes: Vec<u8>,
+    pub(super) genetic_codes: Vec<u8>,
     #[serde(flatten)]
-    pair: MotifPair,
+    pub(super) pair: MotifPair,
 }
 
 #[derive(Deserialize)]

@@ -167,16 +167,6 @@ fn mix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-#[inline]
-fn rc_kmer_2bit(mut v: u64, k: usize) -> u64 {
-    let mut r = 0u64;
-    for _ in 0..k {
-        r = (r << 2) | (3 - (v & 3));
-        v >>= 2;
-    }
-    r
-}
-
 /// Precomputed Phred error probabilities $10^{-Q/10}$ for $Q \in 0..=60$.
 fn phred_err_lut() -> [f64; 61] {
     let mut lut = [0.0f64; 61];
@@ -203,26 +193,6 @@ fn effective_q_of_slice(qual: &[u8], lut: &[f64; 61]) -> f64 {
     -10.0 * mean_err.log10()
 }
 
-fn forward_21mers(seq: &[u8]) -> Vec<u64> {
-    const MASK: u64 = (1u64 << (2 * DETECT_K)) - 1;
-    let mut out = Vec::with_capacity(seq.len());
-    let (mut v, mut valid) = (0u64, 0usize);
-    for &b in seq {
-        match base_code(b) {
-            Some(c) => {
-                v = ((v << 2) | u64::from(c)) & MASK;
-                valid += 1;
-                if valid >= DETECT_K {
-                    let rc = rc_kmer_2bit(v, DETECT_K);
-                    out.push(v.min(rc));
-                }
-            }
-            None => valid = 0,
-        }
-    }
-    out
-}
-
 fn looks_like_ccs_header(id: &[u8]) -> bool {
     // PacBio CCS/HiFi headers (`m64011_.../123/ccs`, `ccs` token, or SAM tags `rq:f:` / `np:i:`).
     let lower: Vec<u8> = id.iter().take(256).map(u8::to_ascii_lowercase).collect();
@@ -242,9 +212,17 @@ fn looks_like_ccs_header(id: &[u8]) -> bool {
     false
 }
 
-/// Inspect read Phred calibration and 21-mer solidity to decide between R10 phased overlap
-/// correction and the legacy solid-kmer dBG corrector.
-pub fn detect_chemistry(reads: &[Rec], mode: OntChemistry) -> ChemistryProfile {
+struct QualityEvidence {
+    bases: u64,
+    coverage: f64,
+    effective_q: Option<f64>,
+    uniform: bool,
+    dominant_byte: u8,
+    dominant_fraction: f64,
+    ccs_fraction: f64,
+}
+
+fn quality_evidence(reads: &[Rec]) -> QualityEvidence {
     let lut = phred_err_lut();
     let mut bases_examined = 0u64;
     let mut qual_bases = 0u64;
@@ -287,43 +265,108 @@ pub fn detect_chemistry(reads: &[Rec], mode: OntChemistry) -> ChemistryProfile {
         -10.0 * mean_err.log10()
     });
 
-    // Fast canonical 21-mer solidity check (skip full table if explicitly forced to Legacy).
-    let (solid_21mer_peak, solid_21mer_fraction) = if mode == OntChemistry::Legacy || reads.is_empty()
-    {
-        (0, 0.0)
-    } else {
-        let mut bloom = Bloom::new(28);
-        let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
-        for chunk in reads.chunks(2048) {
-            let kms: Vec<Vec<u64>> = chunk.par_iter().map(|r| forward_21mers(&r.seq)).collect();
-            for km in kms.into_iter().flatten() {
+    QualityEvidence {
+        bases: bases_examined, coverage: qual_base_fraction, effective_q: effective_phred_q,
+        uniform: uniform_synthetic_qual, dominant_byte: dom_q_byte, ccs_fraction: ccs_frac,
+        dominant_fraction: if qual_bases > 0 { 100.0 * dom_q_count as f64 / qual_bases as f64 } else { 0.0 },
+    }
+}
+
+/// Retain every occurrence of each selected word so its depth remains intact.
+fn solidity<const HASH_MASK: u64>(reads: &[Rec]) -> (u32, f64) {
+    let kmers = |seq: &[u8]| crate::kmer::CanonicalKmers::new(seq, DETECT_K)
+        .filter_map(|(_, word)| (HASH_MASK == 0 || mix64(word) & HASH_MASK == 0).then_some(word))
+        .collect::<Vec<_>>();
+    let mut bloom = Bloom::new(28);
+    let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
+    let mut sampled_words = Vec::new();
+    for chunk in reads.chunks(2048) {
+        let kms: Vec<Vec<u64>> = chunk.par_iter().map(|r| kmers(&r.seq)).collect();
+        for words in kms {
+            for &km in &words {
                 if let Some(c) = counts.get_mut(&km) {
                     *c += 1;
                 } else if bloom.insert(km) {
                     counts.insert(km, 2);
                 }
             }
+            if HASH_MASK != 0 {
+                sampled_words.push(words);
+            }
         }
-        let (low, peak) = valley_and_peak(&counts, false);
-        let min_solid = low.max(((0.25 * peak as f64) as u32).max(3));
-        let (tot_occ, solid_occ) = reads
-            .par_iter()
-            .map(|r| {
-                let kms = forward_21mers(&r.seq);
-                let tot = kms.len() as u64;
-                let sol = kms
-                    .into_iter()
-                    .filter(|km| counts.get(km).copied().unwrap_or(0) >= min_solid)
-                    .count() as u64;
-                (tot, sol)
-            })
-            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-        let frac = if tot_occ > 0 {
-            solid_occ as f64 / tot_occ as f64
+    }
+    let (low, peak) = valley_and_peak(&counts, false);
+    let min_solid = low.max(((0.25 * peak as f64) as u32).max(3));
+    let count_solid = |words: &[u64]| {
+        let solid = words.iter().filter(|word| counts.get(word).copied().unwrap_or(0) >= min_solid).count();
+        (words.len() as u64, solid as u64)
+    };
+    let sum = |a: (u64, u64), b: (u64, u64)| (a.0 + b.0, a.1 + b.1);
+    let (total, solid) = if HASH_MASK == 0 {
+        reads.par_iter().map(|r| count_solid(&kmers(&r.seq))).reduce(|| (0, 0), sum)
+    } else {
+        sampled_words.par_iter().map(|words| count_solid(words)).reduce(|| (0, 0), sum)
+    };
+    (peak, if total > 0 { solid as f64 / total as f64 } else { 0.0 })
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct PlatformEvidence {
+    pub(crate) effective_phred_q: Option<f64>,
+    pub(crate) qual_base_fraction: f64,
+    pub(crate) solid_21mer_peak: u32,
+    pub(crate) solid_21mer_fraction: f64,
+    pub(crate) solid_21mer_word_sample_rate: f64,
+    pub(crate) ccs_header_fraction: f64,
+    pub(crate) uniform_qualities: bool,
+}
+
+impl PlatformEvidence {
+    pub(crate) fn hifi(&self) -> (bool, &'static str, bool) {
+        let solid = self.solid_21mer_peak >= AUTO_MIN_SOLID_PEAK
+            && self.solid_21mer_fraction >= AUTO_HIFI_MIN_SOLID_FRAC;
+        if self.qual_base_fraction < AUTO_MIN_QUAL_FRAC || self.uniform_qualities {
+            return if solid {
+                (true, "high 21-mer solidity with unavailable or uniform qualities", false)
+            } else {
+                (false, "unavailable or uniform qualities and inconclusive HiFi solidity; use an explicit pipeline if the platform is known", true)
+            };
+        }
+        let q = self.effective_phred_q.unwrap_or_default();
+        if q >= AUTO_HIFI_MIN_EFFECTIVE_Q && (solid || self.ccs_header_fraction >= 0.50) {
+            (true, "HiFi effective Q with supporting solidity or CCS headers", false)
+        } else if q >= 30.0 && self.solid_21mer_peak < AUTO_MIN_SOLID_PEAK {
+            (true, "effective Q at least 30; the prefix lacks enough coverage to resolve solidity", true)
         } else {
-            0.0
-        };
-        (peak, frac)
+            (false, "HiFi quality and solidity criteria were not met; ONT/CLR chemistry will be evaluated by run ont", q >= AUTO_HIFI_MIN_EFFECTIVE_Q)
+        }
+    }
+}
+
+pub(crate) fn probe_platform(reads: &[Rec]) -> PlatformEvidence {
+    let q = quality_evidence(reads);
+    let (peak, fraction) = solidity::<31>(reads);
+    PlatformEvidence {
+        effective_phred_q: q.effective_q, qual_base_fraction: q.coverage,
+        solid_21mer_peak: peak, solid_21mer_fraction: fraction,
+        solid_21mer_word_sample_rate: 1.0 / 32.0,
+        ccs_header_fraction: q.ccs_fraction, uniform_qualities: q.uniform,
+    }
+}
+
+/// Inspect read Phred calibration and 21-mer solidity to decide between R10 phased overlap
+/// correction and the legacy solid-kmer dBG corrector.
+pub fn detect_chemistry(reads: &[Rec], mode: OntChemistry) -> ChemistryProfile {
+    let q = quality_evidence(reads);
+    let bases_examined = q.bases;
+    let qual_base_fraction = q.coverage;
+    let effective_phred_q = q.effective_q;
+    let ccs_frac = q.ccs_fraction;
+    let uniform_synthetic_qual = q.uniform;
+    let (solid_21mer_peak, solid_21mer_fraction) = if mode == OntChemistry::Legacy || reads.is_empty() {
+        (0, 0.0)
+    } else {
+        solidity::<0>(reads)
     };
 
     let (use_r10, reason) = match mode {
@@ -352,8 +395,8 @@ pub fn detect_chemistry(reads: &[Rec], mode: OntChemistry) -> ChemistryProfile {
                     false,
                     format!(
                         "auto -> legacy: synthetic/uncalibrated FASTQ qualities ({:.1}% '{}', effective Q {:.2}, solid 21-mer {:.3}; FASTA origin)",
-                        if qual_bases > 0 { 100.0 * dom_q_count as f64 / qual_bases as f64 } else { 0.0 },
-                        char::from(dom_q_byte.clamp(33, 126)),
+                        q.dominant_fraction,
+                        char::from(q.dominant_byte.clamp(33, 126)),
                         effective_phred_q.unwrap_or(0.0),
                         solid_21mer_fraction
                     ),

@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::seed_detect::{is_unvetoed_seed, Detection, Detector, Hit, Marker, Method, Profile, Role};
 use crate::seeddb::Lineage;
 
+pub(crate) mod auto_lineage;
 mod dual_alphabet;
 pub(crate) mod first_round;
 mod protein;
@@ -254,12 +255,15 @@ fn load_library(path: &Path, lineage: Option<Lineage>) -> Result<LoadedLibrary> 
 }
 
 fn load_library_with_decoys(path: &Path, lineage: Option<Lineage>, decode_decoys: bool) -> Result<LoadedLibrary> {
-    let mut phase = Instant::now();
+    let phase = Instant::now();
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let read_seconds = phase.elapsed().as_secs_f64();
-    phase = Instant::now();
+    parse_library(&bytes, path, lineage, decode_decoys, phase.elapsed().as_secs_f64())
+}
+
+fn parse_library(bytes: &[u8], path: &Path, lineage: Option<Lineage>, decode_decoys: bool, read_seconds: f64) -> Result<LoadedLibrary> {
+    let mut phase = Instant::now();
     let pack: MarkerPack<'_> =
-        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+        serde_json::from_slice(bytes).with_context(|| format!("parsing {}", path.display()))?;
     let mut json_seconds = phase.elapsed().as_secs_f64();
     phase = Instant::now();
     let usable = match pack.format_version {
@@ -359,7 +363,7 @@ fn load_library_with_decoys(path: &Path, lineage: Option<Lineage>, decode_decoys
     }
     validation_seconds += phase.elapsed().as_secs_f64();
     phase = Instant::now();
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = format!("{:x}", Sha256::digest(bytes));
     let timing = LibraryTiming { read_seconds, json_seconds, validation_seconds, scope_seconds,
                                  sha256_seconds: phase.elapsed().as_secs_f64() };
     Ok(LoadedLibrary {

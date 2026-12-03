@@ -7,6 +7,7 @@ macro_rules! eprintln {
 }
 
 mod assemble;
+mod auto_route;
 mod assembly_report;
 mod assess;
 mod bait;
@@ -123,6 +124,8 @@ Output: <out>/result.json (status, molecules, files, time, memory; --json prints
 
 #[derive(Subcommand)]
 enum RunCommand {
+    /// Detect the read platform, lineage and organelle, then run the matching pipeline.
+    Auto(auto_route::Args),
     /// Illumina short reads.
     ///
     /// Find, assemble on a dense graph (every k-mer a node, k from the
@@ -3389,6 +3392,7 @@ fn recruit_with_gate(
 /// Run one subcommand; `pipeline` runs its stages through this too.
 fn dispatch(command: Command) -> Result<()> {
     match command {
+        Command::Run(RunCommand::Auto(args)) => auto_route::run(args),
         Command::Run(RunCommand::Short(mut args)) => {
             args.read_type = pipeline::ReadType::Sr;
             run(args)

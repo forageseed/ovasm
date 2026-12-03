@@ -376,7 +376,7 @@ type Anchors = BTreeMap<usize, [Vec<Anchor>; 2]>;
 
 /// One exact four-group suffix table per active width. A positive still needs
 /// the original full key and fixed-residue checks.
-pub(super) struct SuffixIndex(Vec<(usize, Vec<u64>)>);
+pub(in crate::seed_detect_cli) struct SuffixIndex(Vec<(usize, Vec<u64>)>);
 
 impl SuffixIndex {
     const SUFFIX_BITS: usize = 16;
@@ -401,7 +401,7 @@ pub(in crate::seed_detect_cli) struct Scanner {
 }
 
 impl Scanner {
-    pub(super) fn suffix_index(&self) -> SuffixIndex {
+    pub(in crate::seed_detect_cli) fn suffix_index(&self) -> SuffixIndex {
         let mut by_width: BTreeMap<_, _> = self.widths.iter().map(|&width| {
             (width, vec![0u64; SuffixIndex::WORDS])
         }).collect();
@@ -412,14 +412,24 @@ impl Scanner {
         SuffixIndex(by_width.into_iter().collect())
     }
 
+    pub(in crate::seed_detect_cli) fn detect_indexed(
+        &self, read: &[u8], index: &SuffixIndex, min_orf: usize,
+    ) -> Evidence {
+        self.detect_translated_min(&Frames::new(&self.codons, read), index, min_orf.max(MIN_MOTIF_WIDTH))
+    }
+
     pub(super) fn detect_translated(&self, frames: &Frames, index: &SuffixIndex) -> Evidence {
+        self.detect_translated_min(frames, index, MIN_MOTIF_WIDTH)
+    }
+
+    fn detect_translated_min(&self, frames: &Frames, index: &SuffixIndex, min_orf: usize) -> Evidence {
         debug_assert!(self.clr_indel.is_none());
         let mut budget = Budget::default();
         let mut hits = Vec::new();
         for reverse in [false, true] {
             let orientation = Orientation { reverse, read_len: frames.read_len };
             let mut found = Anchors::new();
-            for (_, start, residues) in frames.orfs(reverse, MIN_MOTIF_WIDTH) {
+            for (_, start, residues) in frames.orfs(reverse, min_orf) {
                 for (width, suffixes) in &index.0 {
                     if self.collect_width(start, residues, *width, |word| SuffixIndex::allows(suffixes, word),
                         &mut found, &mut budget).is_none()

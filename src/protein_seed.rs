@@ -1142,7 +1142,7 @@ pub(crate) fn has_nuclear_rdna_signature(seq: &[u8]) -> bool {
     false
 }
 
-fn non_low_complexity_21mer(mut km: u64) -> bool {
+pub(crate) fn non_low_complexity_21mer(mut km: u64) -> bool {
     // Require at least 6 distinct 3-mers among the 19 3-mers of a 21-mer (42 bits).
     let mut seen = 0u64;
     let mut prev_base = 255u8;
