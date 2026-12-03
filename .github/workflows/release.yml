@@ -1,0 +1,141 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.pkg_target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            pkg_target: windows-x86_64
+            exe: ovasm.exe
+            archive_ext: zip
+            rustflags: '-C target-feature=+crt-static'
+            native: true
+          - os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            pkg_target: linux-x86_64
+            exe: ovasm
+            archive_ext: tar.gz
+            rustflags: ''
+            native: true
+          - os: macos-14
+            rust_target: aarch64-apple-darwin
+            pkg_target: macos-aarch64
+            exe: ovasm
+            archive_ext: tar.gz
+            rustflags: ''
+            native: true
+          - os: macos-14
+            rust_target: x86_64-apple-darwin
+            pkg_target: macos-x86_64
+            exe: ovasm
+            archive_ext: tar.gz
+            rustflags: ''
+            native: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Build release binary
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build --locked --release --target ${{ matrix.rust_target }}
+
+      - name: Run release unit tests
+        if: matrix.native
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo test --locked --release --target ${{ matrix.rust_target }}
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          py=python3
+          command -v python3 >/dev/null 2>&1 || py=python
+          "$py" scripts/package_release.py \
+            --binary "target/${{ matrix.rust_target }}/release/${{ matrix.exe }}" \
+            --target "${{ matrix.pkg_target }}" \
+            --out dist
+
+      - name: Smoke-check packaged archive
+        if: matrix.native
+        shell: bash
+        run: |
+          py=python3
+          command -v python3 >/dev/null 2>&1 || py=python
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          pkg_dir="dist/ovasm-v${version}-${{ matrix.pkg_target }}"
+          archive="${pkg_dir}.${{ matrix.archive_ext }}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$(basename "$archive")" > SHA256SUMS
+            else
+              shasum -a 256 "$(basename "$archive")" > SHA256SUMS
+            fi
+          )
+          "$py" tests/release_smoke.py \
+            --package-root "$pkg_dir" \
+            --archive "$archive" \
+            --checksums dist/SHA256SUMS \
+            --out dist/smoke
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.pkg_target }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd release-assets
+          LC_ALL=C sha256sum *.zip *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          cd ..
+          tag="${GITHUB_REF_NAME}"
+          notes="docs/release-${tag#v}.md"
+          if [ -f "$notes" ]; then
+            note_args=(--notes-file "$notes")
+          else
+            note_args=(--generate-notes)
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release-assets/*.zip release-assets/*.tar.gz release-assets/SHA256SUMS --clobber
+            gh release edit "$tag" --title "OVASM ${tag#v}" "${note_args[@]}"
+          else
+            gh release create "$tag" release-assets/*.zip release-assets/*.tar.gz release-assets/SHA256SUMS \
+              --title "OVASM ${tag#v}" "${note_args[@]}"
+          fi

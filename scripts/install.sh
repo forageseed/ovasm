@@ -1,7 +1,7 @@
 #!/bin/sh
-# Install an official prebuilt package; never invoke a compiler or sudo.
+# Install an official prebuilt package on Linux or macOS; never invoke a compiler or sudo.
 set -eu
-version=1.1.0
+version=1.2.0
 bin_dir=${OVASM_INSTALL_DIR:-"$HOME/.local/bin"}
 archive=
 checksums=
@@ -18,19 +18,34 @@ while [ "$#" -gt 0 ]; do
             esac
             shift 2 ;;
         --help)
-            echo 'Usage: install.sh [--bin-dir DIR] [--version 1.1.0] [--archive FILE --checksums SHA256SUMS]'
+            echo 'Usage: install.sh [--bin-dir DIR] [--version 1.2.0] [--archive FILE --checksums SHA256SUMS]'
             exit 0 ;;
         *) die "Unknown option: $1" ;;
     esac
 done
 printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || die 'Invalid release version'
-[ "$(uname -s)" = Linux ] || die 'This installer provides Linux x86_64 only; see GitHub Releases.'
-case "$(uname -m)" in x86_64|amd64) ;; *) die 'No prebuilt package for this CPU architecture.' ;; esac
-if command -v getconf >/dev/null 2>&1; then
-    libc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
-    [ -z "$libc" ] || printf '%s\n' "$libc" | awk '{split($2,v,".");exit !(v[1]>2 || (v[1]==2 && v[2]>=34))}' || die 'glibc 2.34 or newer is required.'
-fi
-package="ovasm-v$version-linux-x86_64"
+os=$(uname -s)
+arch=$(uname -m)
+case "$os" in
+    Linux)
+        case "$arch" in x86_64|amd64) target=linux-x86_64 ;; *) die 'No prebuilt package for this Linux CPU architecture.' ;; esac
+        if command -v getconf >/dev/null 2>&1; then
+            libc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+            [ -z "$libc" ] || printf '%s\n' "$libc" | awk '{split($2,v,".");exit !(v[1]>2 || (v[1]==2 && v[2]>=34))}' || die 'glibc 2.34 or newer is required.'
+        fi
+        ;;
+    Darwin)
+        case "$arch" in
+            arm64|aarch64) target=macos-aarch64 ;;
+            x86_64|amd64) target=macos-x86_64 ;;
+            *) die 'No prebuilt package for this macOS CPU architecture.' ;;
+        esac
+        ;;
+    *)
+        die 'This installer supports Linux x86_64 and macOS only; see GitHub Releases for Windows.'
+        ;;
+esac
+package="ovasm-v$version-$target"
 asset="$package.tar.gz"
 tempdir=$(mktemp -d "${TMPDIR:-/tmp}/ovasm-install.XXXXXXXX")
 trap 'rm -rf "$tempdir"' EXIT HUP INT TERM

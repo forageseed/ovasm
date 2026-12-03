@@ -1,14 +1,14 @@
-# Prebuilt installation (1.1.0)
+# Prebuilt installation (1.2.0)
 
-[Download the release](https://github.com/forageseed/ovasm/releases/tag/v1.1.0).
+[Download the release](https://github.com/forageseed/ovasm/releases/tag/v1.2.0).
 These packages contain the executable and built-in seed references. Building from
 source, installing Rust/C compilers and administrator permission are unnecessary.
 
 ## Windows x86_64
 
-1. Download `ovasm-v1.1.0-windows-x86_64.zip` and extract it completely.
+1. Download `ovasm-v1.2.0-windows-x86_64.zip` and extract it completely.
 2. Double-click `install.cmd` in the extracted folder.
-3. Open a new terminal and run `ovasm --version` (expected: `ovasm 1.1.0`).
+3. Open a new terminal and run `ovasm --version` (expected: `ovasm 1.2.0`).
 
 The installer checks the executable against the packaged SHA-256 manifest,
 copies it to `%LOCALAPPDATA%\Programs\ovasm` and adds that directory to the
@@ -25,36 +25,35 @@ Alternatively run `bin\ovasm.exe` in the extracted package directly. `-NoPathUpd
 skips all persistent user PATH changes. Uninstall by removing the installed
 `ovasm.exe` and its own PATH entry; the installer does not own your data/results.
 
-## Linux x86_64
+## Linux x86_64 and macOS (Apple Silicon / Intel)
 
-Requires glibc >=2.34 and normal system runtime libraries.
-The package is built on Ubuntu 24.04; the minimum glibc symbol requirement is
-checked on the actual executable. No graph-kernel C compiler or zlib development headers are needed.
+- **Linux x86_64:** requires glibc >=2.34; built on Ubuntu 24.04 (`ovasm-v1.2.0-linux-x86_64.tar.gz`).
+- **macOS:** native `arm64` Apple Silicon (`ovasm-v1.2.0-macos-aarch64.tar.gz`) and `x86_64` Intel (`ovasm-v1.2.0-macos-x86_64.tar.gz`), linking only system libraries.
+- **No external runtime dependencies:** no graph-kernel C compiler or zlib development headers are needed.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/forageseed/ovasm/v1.1.0/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/forageseed/ovasm/v1.2.0/scripts/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ovasm --version
 ```
 
-The script checks the platform, downloads the release archive plus `SHA256SUMS`,
-verifies SHA-256, checks the extracted executable version and installs only the
-binary in `~/.local/bin`. It never calls sudo or invokes a compiler. To use a
-different location or an already-downloaded package:
+The script checks the OS and CPU architecture, downloads the matching release
+archive plus `SHA256SUMS`, verifies SHA-256, checks the extracted executable
+version and installs only the binary in `~/.local/bin`. It never calls `sudo` or
+invokes a compiler. To use a different location or an already-downloaded package:
 
 ```sh
 sh scripts/install.sh --bin-dir /path/to/my/bin \
-  --archive /path/to/ovasm-v1.1.0-linux-x86_64.tar.gz \
+  --archive /path/to/ovasm-v1.2.0-linux-x86_64.tar.gz \
   --checksums /path/to/SHA256SUMS
 ```
 
-You can also extract the tar.gz and run its `bin/ovasm` directly. No installer
-modifies shell startup files; the exported PATH applies to the current terminal.
-For future terminals add that directory to your shell PATH if not already present.
+You can also extract the `.tar.gz` and run its `bin/ovasm` directly. No installer
+modifies shell startup files; the exported `PATH` applies to the current terminal.
+For future terminals add that directory to your shell profile if not already present.
 
 ## Platform scope
 
-Both packages provide the Rust graph implementations. The HPC multichrom option
-is experimental and does not yet implement read correction or repeat unzipping.
-No macOS, ARM64 or musl/Alpine executable is supplied. Platform availability and
-biological validation are separate; inspect graph evidence and unresolved paths.
+All packages ship the pure-Rust engine. No external conda, Docker or `htslib`
+dependency is required. Biological validation and output interpretation are
+separate; inspect graph evidence and any unresolved paths before publishing.

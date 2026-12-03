@@ -1,6 +1,7 @@
-[English](README.md) | [简体中文](README.zh-CN.md)
-
-<p align="center"><img src="docs/logo.png" alt="ovasm logo" width="440"></p>
+<p align="center">
+  <img src="docs/logo.png" alt="ovasm logo" width="440"><br>
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
 
 # OVASM
 
@@ -21,12 +22,13 @@ It ships as **one self-contained Rust executable** with zero external runtime de
   - **Animals** (`-x animal` / `1`): sponge-to-vertebrate mitogenomes (32 built-in RefSeq seeds + 551 core proteins under mitochondrial code 5, `TGA = Trp`, with automatic nuclear-component pruning).
   - **Fungi** (`-x fungi` / `2`): *Blastocladiomycota* to *Basidiomycota* mitogenomes (19 built-in RefSeq seeds + 696 core proteins under mold mitochondrial code 4, handling mobile-intron-expanded genomes >200 kb).
   - **Reference-free protein seeding (`-P`, default on HiFi WGS) & custom lineages (`-S`):** extracts conserved six-frame BLOSUM62 protein anchors from the sample's own reads under a reversed-sequence false-positive control, enabling assembly of divergent phyla without close nucleotide references; `--seeds` supports algae, protists or any custom organelle target.
-- **Every major sequencing platform in one binary (`ovasm run`):**
-  - **PacBio HiFi** (`run hifi`): FASTQ/FASTA or native `.bam`/`.ubam`, polyploid-aware depth gating, automatic sparse syncmer `k` ladder (`1001 → 101`), optional NVIDIA PTX replay acceleration (`OVASM_GPU=1`).
-  - **ONT R10 Simplex, R9 & Hybrid** (`run ont`, `run hybrid`): built-in `hifiasm (--ont)`-style 4-stage phased overlap error corrector (`--chemistry auto|r10|legacy`, `--r10`: homopolymer-compressed minimizer overlaps, unbridged chimera clipping, directional strand-bias CpG/homopolymer pruning and four-gamete repeat phasing) plus EM homopolymer polishing and optional Illumina hybrid polishing.
-  - **Illumina paired-end short reads** (`run short`): dense de Bruijn assembly with insert-size-calibrated paired-end gap closure across repeats.
+- **Every major sequencing platform & automatic dispatch in one binary (`ovasm run`):**
+  - **Automatic routing (`run auto`):** infers platform (`hifi`, `ont`, `hybrid`, `short`), native modBAM modification tags, and eukaryotic host lineage directly from a bounded prefix of the input reads using the bundled [seeddb/full-eukaryota.ovseed](seeddb/full-eukaryota.ovseed) pack.
+  - **PacBio HiFi (`run hifi`):** FASTQ/FASTA or native `.bam`/`.ubam`, polyploid-aware depth gating, pooled haplotype phasing (`--phasing`), automatic sparse syncmer `k` ladder (`1001 → 101`), optional NVIDIA PTX replay acceleration (`OVASM_GPU=1`).
+  - **ONT R10 Simplex, R9 & Hybrid (`run ont`, `run hybrid`):** built-in `hifiasm (--ont)`-style 4-stage phased overlap error corrector (`--chemistry auto|r10|legacy`, `--r10`: homopolymer-compressed minimizer overlaps, unbridged chimera clipping, directional strand-bias CpG/homopolymer pruning and four-gamete repeat phasing) plus EM homopolymer polishing, pooled phasing (`--phasing`), and optional Illumina hybrid polishing.
+  - **Illumina paired-end short reads (`run short`):** dense de Bruijn assembly with insert-size-calibrated paired-end gap closure across repeats and optional cross-kingdom guard (`--ovseed seeddb/full-eukaryota.ovseed --ovseed-compete-kingdoms`).
 - **Plant organelle methylation & epigenetic NUMT/NUPT separation (`check methylation`, `--methylation`):**
-  - Pure-Rust parallel BGZF/BAM and SAMtags §1.7 `MM`/`ML` decoder calling per-site and per-segment **`CG`**, **`CHG`**, **`CHH`** 5mC and **`6mA`** directly from PacBio HiFi and ONT Dorado modBAMs.
+  - Single-pass pure-Rust parallel BGZF/BAM and SAMtags §1.7 `MM`/`ML` decoder calling per-site and per-segment **`CG`**, **`CHG`**, **`CHH`** 5mC and **`6mA`** directly from PacBio HiFi and ONT Dorado modBAMs without re-reading the BAM across recruitment and profiling.
   - Circular-wrap and symmetric repeat-preserving colinear 31-mer placement retains **100% of genomic CpG sites** across plastid inverted repeats (IRs) and large mitochondrial repeats where linear `MAPQ` aligners drop coverage; `--max-read-methylation` filters hypermethylated nuclear insertions prior to graph construction.
 - **Species pan-organelle graphs & thousand-sample cohorts (`ovasm pan`):**
   - Lossless multi-sample OV-GFA merging (`pan merge` at `k = 63`, plus PGGB/minigraph import via `pan import` / `pan build`).
@@ -37,15 +39,15 @@ It ships as **one self-contained Rust executable** with zero external runtime de
 
 ## Install
 
-Precompiled builds of **1.1.0** are on the [release page](https://github.com/forageseed/ovasm/releases/tag/v1.1.0).
+Precompiled builds of **1.2.0** are on the [release page](https://github.com/forageseed/ovasm/releases/tag/v1.2.0).
 
 - **Windows x86_64 (statically linked CRT):** download the
-  [ZIP](https://github.com/forageseed/ovasm/releases/download/v1.1.0/ovasm-v1.1.0-windows-x86_64.zip),
+  [ZIP](https://github.com/forageseed/ovasm/releases/download/v1.2.0/ovasm-v1.2.0-windows-x86_64.zip),
   extract it, double-click `install.cmd` and open a new terminal.
-- **Linux x86_64 (glibc 2.34 or newer):**
+- **Linux x86_64 (glibc 2.34+) & macOS (Apple Silicon `arm64` / Intel `x86_64`):**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/forageseed/ovasm/v1.1.0/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/forageseed/ovasm/v1.2.0/scripts/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ovasm --version
 ```
@@ -64,11 +66,11 @@ ovasm run auto --long sample.ont.fq.gz --short sample_R1.fq.gz sample_R2.fq.gz -
 ```
 
 The command probes a bounded prefix of each read library and records its route,
-quality evidence, v5 lineage scores and resolved arguments in `auto-dispatch.json`.
-Supply `--lineage` when the evidence does not resolve a host lineage. Use `-G` to
-choose the organelle target and `--no-methylation` to disable the automatic use
-of modification tags in long-read BAM input. The explicit commands below also
-accept their usual parameters.
+quality evidence, `seeddb/full-eukaryota.ovseed` lineage scores and resolved arguments
+in `auto-dispatch.json`. Supply `--lineage` when the evidence does not resolve a host
+lineage. Use `-G` to choose the organelle target and `--no-methylation` to disable the
+automatic use of modification tags in long-read BAM input. The explicit commands below
+also accept their usual parameters.
 
 ### 1. Cross-lineage HiFi assembly (plants, animals, fungi, algae/custom)
 
@@ -136,7 +138,7 @@ ovasm pan cohort --samples cohort_samples.tsv --out cohort_out
 Every `ovasm run` writes `result/result.json` (schema `ovasm.result.v1`; `--json` also prints it to stdout) reporting `status` (`complete`, `partial`, `no_molecule`, `failed`), molecule lengths and circularity, output paths, warnings, wall time and peak RSS. Under `-G all`, each organelle directory contains:
 
 - `molecules.fasta`: assembled chromosomes/circles (plastids standardized to `LSC-IRb-SSC-IRa`);
-- `organelle.gfa`: unified OV-GFA v1 assembly graph retaining read-supported alternative recombination paths (and `MC:f`/`MP:i`/`MD:f`/`MA:f` segment tags when `--methylation` is enabled);
+- `organelle.gfa` (and optional `organelle.unresolved.gfa` for unplaced low-depth/repeat candidates): unified OV-GFA v1 assembly graph retaining read-supported alternative recombination paths (and `MC:f`/`MP:i`/`MD:f`/`MA:f` segment tags when `--methylation` is enabled);
 - `evidence.json` and `assessment.json`: per-junction spanning read support, copy numbers, conserved gene inventory and graph complexity;
 - `methylation.bed`, `reads.methylation.tsv` and `methylation.json` (when `--methylation` is enabled).
 
@@ -150,14 +152,15 @@ A run whose status is `complete` or `partial` then removes the large recruitment
 
 | Module | Commands | Purpose |
 |---|---|---|
-| `run` | `hifi`, `ont`, `hybrid`, `short` | End-to-end assembly from raw reads or modBAMs |
+| `run` | `auto`, `hifi`, `ont`, `hybrid`, `short` | End-to-end assembly with automatic dispatch or explicit platform control |
 | `find` | `recruit`, `discover`, `classify`, `label` | Depth-gated competitive recruitment and reference-free discovery |
 | `assemble` | `correct`, `graph`, `filter`, `unify` | R10/R9 self-correction, syncmer/dBG construction and GFA unification |
 | `check` | `evidence`, `unzip`, `assess`, `methylation` | Junction read verification, repeat unzipping, self-assessment and `5mC`/`6mA` profiling |
 | `solve` | `linearize`, `primary`, `chromosomes` | Read-threaded path resolution and stoichiometry-aware chromosome calling |
 | `pan` | `merge`, `import`, `build`, `reconstruct`, `cohort`, `identify`, `sharing` | Multi-sample pan-graphs, Empirical Bayes short-read reconstruction and cohort summaries |
+| `seedlib` | `detect`, `prepare` | Cross-kingdom `.ovseed` diagnostic detection and contamination-guarded first-round bait |
 
-Further details: [algorithm & thresholds](docs/method.md) · [ONT & hybrid assembly](docs/long-reads.md) · [species pan-graph reconstruction](docs/reference-reconstruction.md) · [all documentation](docs/).
+Further details: [algorithm & thresholds](docs/method.md) · [ONT & hybrid assembly](docs/long-reads.md) · [cross-kingdom `.ovseed` guide](docs/ovseed-protein-detection.md) · [species pan-graph reconstruction](docs/reference-reconstruction.md) · [all documentation](docs/benchmarks.md).
 
 ---
 
@@ -190,6 +193,7 @@ The methylation benchmark evaluated **30 native modBAM datasets** spanning plant
 
 ## Release History
 
+- **[1.2.0](docs/release-1.2.0.md)** — Automatic platform & lineage dispatch (`ovasm run auto`), single-pass modBAM decode, cross-kingdom bacterial guard (`seeddb/full-eukaryota.ovseed`, `--ovseed-compete-kingdoms`), pooled haplotype phasing (`--phasing`), `organelle.unresolved.gfa`, bryophyte leftover-recruitment purity fix, length-class gap polishing, and 3-platform CI builds (Windows, Linux, macOS).
 - **[1.1.0](docs/release-1.1.0.md)** — Plant organelle `5mC`/`6mA` methylation & epigenetic NUMT/NUPT separation (`check methylation`, `run hifi`/`run ont` modBAMs), native ONT R10 Simplex phased overlap error correction, canonical `LSC-IRb-SSC-IRa` plastid layout and cohort/low-depth fixes.
 - **[1.0.0](docs/release-1.0.0.md)** — Species pan-graph reconstruction v4 (`pan reconstruct` two-layer output) and thousand-sample `pan cohort` engine.
 - **[0.9.0](docs/release-0.9.0.md)** — Paired-end short-read gap closure, EM homopolymer polishing and traversal self-assessment.
