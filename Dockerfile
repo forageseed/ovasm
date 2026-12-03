@@ -1,7 +1,7 @@
 ARG RUST_IMAGE=rust:1-alpine
 FROM ${RUST_IMAGE} AS build
 WORKDIR /src
-COPY Cargo.toml Cargo.lock LICENSE ./
+COPY Cargo.toml Cargo.lock LICENSE build.rs ./
 COPY src/ src/
 COPY data/ data/
 COPY seeddb/ seeddb/
