@@ -13,8 +13,8 @@ use super::protein::LineageVerifier;
 use crate::kmer::CanonicalKmers;
 use crate::seeddb::Lineage;
 
-pub(crate) const V5_NAME: &str = "full-eukaryota.v5.ovseed.json";
-pub(crate) const V5: &[u8] = include_bytes!("../../seeddb/full-eukaryota.v5.ovseed.json");
+pub(crate) const V5_NAME: &str = "full-eukaryota.ovseed";
+pub(crate) const V5: &[u8] = include_bytes!("../../seeddb/full-eukaryota.ovseed");
 const K: usize = 21;
 const LINEAGES: usize = Lineage::ALL.len();
 const HIFI_MIN_MOTIF_ORF: usize = 50;
