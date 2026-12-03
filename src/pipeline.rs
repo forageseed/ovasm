@@ -595,6 +595,7 @@ struct ComponentFilter {
     organelle: String,
     panel: Panel,
     params: ComponentParams,
+    short_guard: Option<crate::seed_detect_cli::first_round::ShortGuard>,
 }
 
 impl ComponentFilter {
@@ -612,6 +613,7 @@ impl ComponentFilter {
             organelle: organelle.to_string(),
             panel,
             params: ComponentParams::default(),
+            short_guard: None,
         })
     }
 
@@ -623,6 +625,7 @@ impl ComponentFilter {
             organelle: organelle.to_string(),
             panel: Panel::embedded(k, &[])?,
             params: ComponentParams { judge_depth: false, reject_other_without_reference: true, ..ComponentParams::default() },
+            short_guard: None,
         })
     }
 
@@ -639,6 +642,7 @@ impl ComponentFilter {
                 min_hits: Panel::lineage_min_hits(lineage),
                 ..ComponentParams::default()
             },
+            short_guard: None,
         })
     }
 
@@ -655,6 +659,7 @@ impl ComponentFilter {
                 min_hits: Panel::lineage_min_hits(lineage),
                 ..ComponentParams::default()
             },
+            short_guard: None,
         })
     }
 
@@ -662,8 +667,9 @@ impl ComponentFilter {
     /// the full report to `json`.
     fn keep_target(
         &self, graph: &Path, kept: &Path, json: &Path, other: Option<&crate::graph_end_addback::Words>,
+        paired_reads: Option<&[PathBuf]>,
     ) -> Result<ComponentsReport> {
-        let report = components::run_with_other(
+        let report = components::run_with_short_guard(
             graph,
             &self.organelle,
             &self.panel,
@@ -671,6 +677,8 @@ impl ComponentFilter {
             kept,
             json,
             other,
+            self.short_guard.as_ref(),
+            paired_reads,
         )?;
         if report.removed_components > 0 {
             log(&format!(
@@ -683,6 +691,29 @@ impl ComponentFilter {
             ));
         }
         Ok(report)
+    }
+
+    fn guard_artifacts(&self) -> &'static [&'static str] {
+        if self.short_guard.is_some() { &[components::EXCLUDED_GFA, components::EXCLUDED_BINS] } else { &[] }
+    }
+
+    fn clear_guard_artifacts(&self, dir: &Path) -> Result<()> {
+        for &name in self.guard_artifacts() {
+            let path = dir.join(name);
+            if !path.exists() { continue; }
+            if name == components::EXCLUDED_BINS {
+                for entry in fs::read_dir(&path)? {
+                    let entry = entry?;
+                    anyhow::ensure!(entry.path().extension().is_some_and(|ext| ext == "gfa"),
+                        "unexpected non-GFA file in {}", path.display());
+                    fs::remove_file(entry.path())?;
+                }
+                fs::remove_dir(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -861,6 +892,7 @@ impl Attempts for GraphAttempts<'_> {
         // `linearize` writes the FASTA only when it has a molecule: one left by an earlier run
         // into this directory must not pass for this run's (nor a filter report of one)
         clear_stale_results(d, |_| false)?;
+        if let Some(filter) = self.filter { filter.clear_guard_artifacts(d)?; }
         log(&match k {
             Some(k) => format!("assembling the read graph at k={k}"),
             None => "assembling the read graph".into(),
@@ -905,7 +937,8 @@ impl Attempts for GraphAttempts<'_> {
         let (graph, total_length, unitigs) = match self.filter {
             Some(f) => {
                 let stage = StageGuard::start("filter");
-                let kept = f.keep_target(&graph, &filtered, &components_json, self.finished_plastid_words)?;
+                let paired = (self.read_type == ReadType::Sr && f.short_guard.is_some()).then_some(self.reads);
+                let kept = f.keep_target(&graph, &filtered, &components_json, self.finished_plastid_words, paired)?;
                 stage.finish_with(json!({
                     "graph": file_name(&filtered),
                     "kept_bp": kept.kept_length,
@@ -1062,12 +1095,25 @@ impl Attempts for GraphAttempts<'_> {
                 fs::rename(&from, stash.join(f))?;
             }
         }
+        if let Some(filter) = self.filter {
+            for f in filter.guard_artifacts() {
+                let from = self.dir.join(f);
+                if from.exists() { fs::rename(from, stash.join(f))?; }
+            }
+        }
         Ok(())
     }
 
     fn restore(&mut self) -> Result<()> {
         log("keeping the files of the best attempt");
         let stash = self.dir.join(BEST_ATTEMPT_DIR);
+        if let Some(filter) = self.filter {
+            filter.clear_guard_artifacts(self.dir)?;
+            for f in filter.guard_artifacts() {
+                let from = stash.join(f);
+                if from.exists() { fs::rename(from, self.dir.join(f))?; }
+            }
+        }
         for f in ATTEMPT_FILES {
             let to = self.dir.join(f);
             if to.exists() {
@@ -2118,7 +2164,8 @@ fn run_replicates(
         let graph = match filter {
             Some(f) => {
                 let kept = d.join("assembly.filtered.gfa");
-                f.keep_target(&assembled, &kept, &d.join("components.json"), None)?;
+                let paired = (cfg.read_type == ReadType::Sr && f.short_guard.is_some()).then_some(sub_reads);
+                f.keep_target(&assembled, &kept, &d.join("components.json"), None, paired)?;
                 kept
             }
             None => assembled,
@@ -5312,7 +5359,7 @@ fn assemble_organelle(
     let mut stage_profiles: Vec<StageRecord> = Vec::new();
     let attempt_profiles = std::cell::RefCell::new(Vec::new());
     fs::create_dir_all(dir)?;
-    let filter = if recruited.discovered {
+    let mut filter = if recruited.discovered {
         log(&format!(
             "keeping the graph components that are the {organelle}"
         ));
@@ -5330,6 +5377,17 @@ fn assemble_organelle(
     } else {
         None
     };
+    if cfg.read_type == ReadType::Sr && cfg.ovseed_protein.ovseed_compete_kingdoms {
+        let pack = cfg.ovseed.as_deref().context("short-read competition requires a .ovseed library")?;
+        let (guard, panel) = crate::seed_detect_cli::first_round::ShortGuard::load(pack, cfg.seed_lineage,
+            cfg.ovseed_protein.ovseed_genetic_code, cfg.ovseed_protein.ovseed_bins, filter.is_none())?;
+        if let Some(existing) = &mut filter {
+            existing.short_guard = Some(guard);
+        } else {
+            filter = Some(ComponentFilter { organelle: organelle.to_owned(), panel: panel.expect("guard-only panel"),
+                params: ComponentParams::default(), short_guard: Some(guard) });
+        }
+    }
     let start = match cfg.read_type {
         ReadType::Hifi => cfg.assemble_k.or_else(|| start_k(&recruited.recruitment)),
         ReadType::Sr => None,

@@ -2,8 +2,10 @@
 
 pub(crate) use super::protein::first_round::{
     prepare as prepare_protein, prepare_paired as prepare_paired_protein, GUARD_EXCLUSIONS,
-    run as inspect_protein, Options as ProteinOptions, PrepareArgs,
+    run as inspect_protein, ComponentSignal, Options as ProteinOptions, PrepareArgs, ShortGuard,
 };
+#[cfg(test)]
+pub(crate) use super::protein::first_round::ComponentAnchor;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};

@@ -76,7 +76,7 @@ ovasm seedlib prepare --ovseed seeddb/cross-kingdom-motifs.v4.ovseed.json \
 
 
 
-## Optional cross-kingdom competition on HiFi reads
+## Optional cross-kingdom competition
 
 Build the v5 guard pack with the existing eukaryotic pack and the accessioned bacterial GenBank chromosomes. The builder emits a TSV with the original chromosome, strain, protein accession and record SHA-256. The original v5 section stays unchanged.
 
@@ -98,3 +98,36 @@ Use the same opt-in flags with `ovasm run hifi --ovseed` for native recruitment 
 Foreign-assigned originals stay out of the host bait and its extension. After ordinary mitochondrial recruitment, the guard can admit an original to the final assembly pool when at least 1 kb outside the padded foreign intervals is backed by solid sample k-mers. The backbone starts at reads with two independent host mitochondrial protein loci. It can grow through long overlaps to ordinary target and partial reads. At least two independent originals must support each solid word, and quarantined originals cannot contribute to this backbone. The final review and its best interval are written to the recruitment report. The original source mask still applies to ordinary bait growth and to manually supplied hard exclusions.
 
 The report records the full prescan, the assignments with read intervals, and the input-provenance-bound exclusions used by recruitment. With `--ovseed-bins`, one scan also creates original-read FASTA bait for each confident source. Each organelle bin can be used with `ovasm find recruit --seed-reads <organelle>=<bin.fasta>` and the original input, followed by assembly of the recruited target reads. The bacterial bin is a control and does not become organelle bait. The switch is off by default, and ordinary v3, v4 and v5 packs can still be used as before.
+
+With `seedlib prepare --profile ont` or `run ont`, the guard chains six-residue
+anchors on the same strand and reference protein. Collinear anchors can cross a
+frame shift when the intervening read and reference distances agree within a
+small insertion/deletion allowance. This mode targets R10 simplex. Evidence
+too short, sparse or conflicting stays unresolved. Highly noisy legacy/R9 and
+CLR data are outside the intended range. The native ONT entry rejects the guard
+for inputs detected as high-error and for hybrid runs.
+
+ONT recruitment excludes strongly foreign reads from every ordinary bait round.
+The selected mitochondrial read pool is then reviewed in homopolymer-compressed
+coordinates using 21-mers, two independent reads per solid word, at least one
+third of sampled words and at least one hit per 32 compressed bases. The review
+reports the raw and compressed coordinates of each qualifying interval. A
+rescue needs at least 1 kb of raw flank and 512 compressed bases outside the
+padded foreign evidence. Rescued reads enter a separate final assembly pool and
+never supply bait to a later round. The configured recruitment cap still applies.
+
+For Illumina, use `seedlib prepare --profile short --ovseed-paired` or
+`run short --ovseed-paired` with the two original mate files. The competitor
+compares mates separately and takes one fragment-level decision. A conflicting
+or host-supported mate keeps the fragment eligible for bait. Confident foreign
+fragments are excluded from the initial bait and can be exported in the prescan
+bins. The short-read path writes no read-exclusion manifest.
+
+The short assembly then checks whole connected components. Host target genes
+and components that share a graph link or declared path with host evidence are
+protected. A detached component needs a positive depth comparison to a host
+component and either two independent foreign families or one strong foreign
+protein locus. A single-locus call requires more protein evidence at host-like
+depth. Excluded components and their evidence appear in
+`components.excluded.gfa` and `components.json`. `--ovseed-bins` also writes
+source-specific GFAs in `components.excluded.bins/`.

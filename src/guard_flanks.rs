@@ -16,6 +16,17 @@ const MIN_OVERLAP: usize = 4_000;
 // Match the minimum span of the native HiFi MTPT bridge's mitochondrial anchor.
 const MIN_FLANK: usize = 1_000;
 const SAMPLE_MASK: u64 = 15;
+const ONT_K: usize = 21;
+const ONT_MAX_HIT_GAP: usize = 192;
+const ONT_MIN_OVERLAP: usize = 3_000;
+const ONT_MIN_FLANK_RUNS: usize = 512;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Mode {
+    #[default]
+    Hifi,
+    Ont,
+}
 
 type Roots = FxHashMap<Vec<u8>, String>;
 
@@ -25,15 +36,22 @@ struct Word {
     key: u64,
 }
 
-fn sample_key(key: u64) -> bool {
+fn sample_key(key: u64, mask: u64) -> bool {
     let hash = (key ^ (key >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     let hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    (hash ^ (hash >> 31)) & SAMPLE_MASK == 0
+    (hash ^ (hash >> 31)) & mask == 0
 }
 
 fn sketch(seq: &[u8]) -> Vec<Word> {
     CanonicalKmers::new(seq, K)
-        .filter(|&(_, key)| sample_key(key))
+        .filter(|&(_, key)| sample_key(key, SAMPLE_MASK))
+        .map(|(start, key)| Word { start, key })
+        .collect()
+}
+
+fn sketch_hpc(compressed: &[u8]) -> Vec<Word> {
+    CanonicalKmers::new(compressed, ONT_K)
+        .filter(|&(_, key)| sample_key(key, 7))
         .map(|(start, key)| Word { start, key })
         .collect()
 }
@@ -49,6 +67,8 @@ pub(super) struct Block {
     pub(super) interval: [usize; 2],
     pub(super) solid_words: usize,
     pub(super) sampled_words: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) hpc_interval: Option<[usize; 2]>,
 }
 
 impl Block {
@@ -65,6 +85,7 @@ struct PoolRead {
 #[derive(Default)]
 pub(super) struct Backbone {
     index: FxHashMap<u64, Support>,
+    mode: Mode,
     pub(super) root_reads: usize,
     pub(super) linked_reads: usize,
 }
@@ -81,8 +102,12 @@ impl Backbone {
     }
 
     fn strongest(&self, words: &[Word], region: Range<usize>) -> Option<Block> {
+        let (k, gap) = match self.mode {
+            Mode::Hifi => (K, MAX_HIT_GAP),
+            Mode::Ont => (ONT_K, ONT_MAX_HIT_GAP),
+        };
         let low = words.partition_point(|word| word.start < region.start);
-        let high = words.partition_point(|word| word.start + K <= region.end);
+        let high = words.partition_point(|word| word.start + k <= region.end);
         let mut block_start = 0;
         let mut previous = None::<usize>;
         let mut solid = 0;
@@ -91,37 +116,40 @@ impl Backbone {
             if !self.index.get(&word.key).is_some_and(|count| count.independent_reads >= 2) {
                 continue;
             }
-            if previous.map_or(true, |start| word.start - start > MAX_HIT_GAP) {
+            if previous.map_or(true, |start| word.start - start > gap) {
                 block_start = offset;
                 solid = 0;
             }
             previous = Some(word.start);
             solid += 1;
             let start = words[low + block_start].start;
-            let width = word.start + K - start;
+            let width = word.start + k - start;
             let sampled = offset - block_start + 1;
             // Most of the sampled words in the block must be solid, with enough
             // absolute hits that an unusually sparse block cannot certify a flank.
-            if solid * 4 >= sampled * 3 && solid * 32 >= width
-                && best.map_or(true, |b: Block| width > b.span())
-            {
-                best = Some(Block { interval: [start, word.start + K],
-                    solid_words: solid, sampled_words: sampled });
+            let enough = match self.mode {
+                Mode::Hifi => solid * 4 >= sampled * 3 && solid * 32 >= width,
+                Mode::Ont => solid * 3 >= sampled && solid * 32 >= width,
+            };
+            if enough && best.map_or(true, |b: Block| width > b.span()) {
+                best = Some(Block { interval: [start, word.start + k],
+                    solid_words: solid, sampled_words: sampled, hpc_interval: None });
             }
         }
         best
     }
 
     pub(super) fn from_pools(
-        roots: &Roots, pool: &Path, partial: &Path, excluded: impl Fn(&[u8]) -> bool,
+        roots: &Roots, pool: &Path, partial: &Path, mode: Mode, excluded: impl Fn(&[u8]) -> bool,
     ) -> Result<Self> {
-        let mut evidence = Self::default();
+        let mut evidence = Self { mode, ..Self::default() };
         if roots.is_empty() {
             return Ok(evidence);
         }
         let mut seen = FxHashSet::default();
         let mut reads = Vec::new();
         let mut root_changed = false;
+        let mut invalid_compression = None;
         for path in [pool, partial] {
             recruit::for_each_rec(path, |rec| {
                 if excluded(&rec.id) || !seen.insert(rec.id.clone()) {
@@ -132,7 +160,13 @@ impl Backbone {
                     root_changed |= !matches;
                     matches
                 });
-                let words = sketch(&rec.seq);
+                let words = match mode {
+                    Mode::Hifi => sketch(&rec.seq),
+                    Mode::Ont => match crate::hpc::compress(&rec.seq) {
+                        Ok((compressed, _)) => sketch_hpc(&compressed),
+                        Err(err) => { invalid_compression = Some(err); return; }
+                    },
+                };
                 if linked {
                     evidence.add(&words, reads.len() + 1);
                     evidence.root_reads += 1;
@@ -140,6 +174,7 @@ impl Backbone {
                 reads.push(PoolRead { words, linked });
             })?;
         }
+        if let Some(err) = invalid_compression { return Err(err); }
         ensure!(!root_changed, "host backbone root sequence differs from its guarded original");
         evidence.extend(&mut reads);
         Ok(evidence)
@@ -151,10 +186,11 @@ impl Backbone {
         }
         // Promote a wave only after measuring every candidate against the preceding
         // backbone. No guarded read can support itself or another guarded read.
+        let min_overlap = match self.mode { Mode::Hifi => MIN_OVERLAP, Mode::Ont => ONT_MIN_OVERLAP };
         loop {
             let next: Vec<_> = reads.par_iter().enumerate().filter_map(|(id, read)| {
                 (!read.linked && self.strongest(&read.words, 0..usize::MAX)
-                    .is_some_and(|b| b.span() >= MIN_OVERLAP)).then_some(id)
+                    .is_some_and(|b| b.span() >= min_overlap)).then_some(id)
             }).collect();
             if next.is_empty() {
                 return;
@@ -175,17 +211,45 @@ impl Backbone {
         if self.root_reads == 0 {
             return Assessment { decision: "no_host_backbone_roots", strongest: None };
         }
-        let words = sketch(seq);
-        let strongest = flanks.into_iter()
-            .filter_map(|range| self.strongest(&words, range))
-            .max_by_key(|block| block.span());
-        let decision = if strongest.is_some_and(|block| block.span() >= MIN_FLANK) {
+        let strongest = match self.mode {
+            Mode::Hifi => {
+                let words = sketch(seq);
+                flanks.into_iter().filter_map(|range| self.strongest(&words, range))
+                    .max_by_key(|block| block.span())
+            }
+            Mode::Ont => {
+                let Ok((compressed, runs)) = crate::hpc::compress(seq) else {
+                    return Assessment { decision: "invalid_homopolymer_coordinates", strongest: None };
+                };
+                let words = sketch_hpc(&compressed);
+                // Boundaries in raw bases, including the final one-past-end. A
+                // run that straddles a masked foreign interval stays masked.
+                let ends: Vec<_> = std::iter::once(0).chain(runs.into_iter().scan(0usize, |sum, length| {
+                    *sum += length as usize;
+                    Some(*sum)
+                })).collect();
+                flanks.into_iter().filter_map(|range| {
+                    let low = ends.partition_point(|&bp| bp < range.start);
+                    let high = ends.partition_point(|&bp| bp <= range.end).saturating_sub(1);
+                    let mut result = self.strongest(&words, low..high)?;
+                    result.hpc_interval = Some(result.interval);
+                    result.interval = result.interval.map(|coordinate| ends[coordinate]);
+                    Some(result)
+                }).max_by_key(|block| (qualifies(*block), block.span()))
+            }
+        };
+        let decision = if strongest.is_some_and(qualifies) {
             "admitted_after_baiting"
         } else {
             "insufficient_linked_host_kmers"
         };
         Assessment { decision, strongest }
     }
+}
+
+fn qualifies(block: Block) -> bool {
+    block.span() >= MIN_FLANK
+        && block.hpc_interval.is_none_or(|[start, end]| end - start >= ONT_MIN_FLANK_RUNS)
 }
 
 fn unmasked_flanks(len: usize, foreign: &[[usize; 2]]) -> Vec<Range<usize>> {
@@ -279,6 +343,29 @@ mod tests {
         existing.add(&sketch(&host), 2);
         let query = [&unrelated[..3_000], &host[3_000..5_000], &unrelated[5_000..]].concat();
         assert!(!existing.evaluate(&query, &[[3_000, 5_000]]).admitted());
+    }
+
+    #[test]
+    fn ont_homopolymer_lengths_change_without_destroying_raw_flank_coordinates() {
+        let host = dna(6_000, 7);
+        let outside = dna(6_000, 13);
+        let mut noisy = Vec::new();
+        for (i, &base) in host.iter().enumerate() {
+            noisy.push(base);
+            if i % 23 == 0 { noisy.push(base); }
+        }
+        let mut backbone = Backbone { mode: Mode::Ont, root_reads: 2, ..Default::default() };
+        let words = sketch_hpc(&crate::hpc::compress(&host).unwrap().0);
+        backbone.add(&words, 1);
+        assert!(!backbone.evaluate(&noisy, &[[2_100, 3_100]]).admitted());
+        backbone.add(&words, 2);
+        let got = backbone.evaluate(&noisy, &[[2_100, 3_100]]);
+        assert!(got.admitted());
+        let block = got.strongest.unwrap();
+        assert!(block.interval[1] <= 1_850 || block.interval[0] >= 3_350);
+        assert!(block.hpc_interval.is_some());
+        let foreign = [&outside[..2_100], &noisy[2_100..3_100], &outside[3_100..]].concat();
+        assert!(!backbone.evaluate(&foreign, &[[2_100, 3_100]]).admitted());
     }
 
     #[test]
