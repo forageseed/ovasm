@@ -643,10 +643,17 @@ fn apply_short_guard_propagation<'a>(
     }
     for i in 0..components.len() {
         let c = &components[i];
-        if !c.kept || !c.target_genes.is_empty() {
+        let weak_gene_only = c.target_genes.iter().map(|(_, n)| *n).sum::<u64>() <= 1;
+        if !c.kept || !weak_gene_only {
             continue;
         }
         let Some(ck) = &c.cross_kingdom else { continue; };
+        if ck.signal.host_marker {
+            continue;
+        }
+        if !c.target_genes.is_empty() && ck.signal.strongest_foreign_bp < 300 {
+            continue;
+        }
         let anchor_bp = ck.signal.strongest_foreign_bp.max(ck.signal.strongest_anchor_bp());
         let matches_confirmed = ck.status == "insufficient_foreign_evidence_at_component_depth"
             && anchor_bp >= 99
@@ -1011,7 +1018,13 @@ pub(crate) fn run_with_short_guard(
                 (kept, reason) = (true, "short_guard_only");
             }
             let ratio = stat.depth.zip(guard_depth).map(|(depth, reference)| depth / reference);
-            let status = guard_call(&signal, !target_genes.is_empty(), ratio);
+            let uncompeted_weak_gene = target_genes.iter().map(|(_, n)| *n).sum::<u64>() <= 1;
+            let foreign_overrides_weak_gene = !signal.host_marker
+                && uncompeted_weak_gene
+                && !signal.conflict
+                && signal.foreign_source.is_some()
+                && signal.strongest_foreign_bp >= 300;
+            let status = guard_call(&signal, !target_genes.is_empty() && !foreign_overrides_weak_gene, ratio);
             if status == "foreign_component" {
                 (kept, reason) = (false, "cross_kingdom_foreign_component");
             } else if signal.host_target_marker && !kept && read_origin_status != Some("nuclear_context_only") {
