@@ -136,9 +136,49 @@ impl Iterator for PackedKmers<'_> {
     }
 }
 
+/// `f` for every canonical k-mer of a packed sequence, in order: the keys of `PackedKmers`, in one
+/// loop the caller's closure is compiled into (no iterator state checked per k-mer).
+#[inline]
+pub fn for_each_packed_kmer(packed: &[u8], len: usize, k: usize, mut f: impl FnMut(u64)) {
+    assert!((1..=MAX_K).contains(&k), "k must be in 1..={MAX_K}");
+    assert!(packed.len() * 4 >= len, "packed sequence shorter than its length");
+    if len < k {
+        return;
+    }
+    let mask = (1u64 << (2 * k)) - 1;
+    let shift = (2 * (k - 1)) as u32;
+    let (mut fwd, mut rev) = (0u64, 0u64);
+    for i in 0..len {
+        // SAFETY: `i < len <= 4 * packed.len()` (asserted above).
+        let code = u64::from(unsafe { *packed.get_unchecked(i >> 2) } >> (2 * (i & 3))) & 3;
+        fwd = ((fwd << 2) | code) & mask;
+        rev = (rev >> 2) | ((3 - code) << shift);
+        if i + 1 >= k {
+            f(fwd.min(rev));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_packed_loop_gives_the_keys_of_the_packed_iterator() {
+        for len in 0..90usize {
+            let seq: Vec<u8> = (0..len).map(|i| b"ACGT"[(i * 5 + i / 4 + len * 3) % 4]).collect();
+            let mut packed = vec![0u8; len.div_ceil(4)];
+            for (i, &b) in seq.iter().enumerate() {
+                packed[i / 4] |= (encode(b).unwrap() as u8) << (2 * (i % 4));
+            }
+            for k in [1, 2, 5, 21, 31] {
+                let want: Vec<u64> = PackedKmers::new(&packed, len, k).collect();
+                let mut got = Vec::new();
+                for_each_packed_kmer(&packed, len, k, |km| got.push(km));
+                assert_eq!(got, want, "len {len} k {k}");
+            }
+        }
+    }
 
     #[test]
     fn packed_kmers_are_the_canonical_kmers_of_the_unpacked_sequence() {

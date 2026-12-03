@@ -11,12 +11,44 @@ use std::sync::Arc;
 use crate::recruit::{read_batches, Rec};
 use anyhow::{ensure, Context, Result};
 use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use rayon::prelude::*;
 
-const DEFAULT_MAX_RAM_SEQ_BYTES: usize = 11 << 30;
-const DEFAULT_MAX_RAM_TOTAL_BYTES: usize = 15_872 << 20;
+/// RAM budgets a test gives the shared cache to build it in memory whatever the environment says
+/// (`Replay::build_with_gate_sketch_within`): 1 GiB of sequences, 2 GiB in all.
+#[cfg(test)]
+pub(crate) const TEST_RAM: Option<(usize, usize)> = Some((1 << 30, 2 << 30));
+
+/// Bytes of RAM the shared recruitment cache (`Replay::build_with_gate_sketch`) may hold, packed
+/// sequences and deflated qualities together: 0, the default, keeps the cache on disk.
+///
+/// In memory the cache saved the passes their reading (Carpobrotus edulis and Bryoerythrophyllum
+/// caledonicum HiFi), but it was the default and the runs peaked at 17-19 GB where they had peaked
+/// at a few: a laptop's memory. It is now asked for (`ovasm run --ram-cache-gb`).
+static RAM_CACHE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `--ram-cache-gb`: the shared recruitment cache in up to `gb` GiB of RAM; 0 for on disk.
+pub fn set_ram_cache_gb(gb: f64) {
+    let bytes = if gb.is_finite() && gb > 0.0 { (gb * (1u64 << 30) as f64) as usize } else { 0 };
+    RAM_CACHE_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The cache's RAM budgets, (packed sequences, sequences and qualities together), from the
+/// configured total and the environment's overrides in MB (`OVASM_REPLAY_RAM_MB`,
+/// `OVASM_REPLAY_TOTAL_RAM_MB`): the sequences get 22/31 of the total unless told (11 of 15.5 GiB,
+/// the budgets the cache had while it was the default). A sequence budget alone, larger than the
+/// total, raises the total to 31/22 of it: the sequences in memory, and their qualities as they
+/// were beside them.
+fn ram_budgets(configured: usize, env_seq_mb: Option<usize>, env_total_mb: Option<usize>) -> (usize, usize) {
+    let seq_env = env_seq_mb.map(|mb| mb.saturating_mul(1 << 20));
+    let total = match (env_total_mb, seq_env) {
+        (Some(mb), _) => mb.saturating_mul(1 << 20),
+        (None, Some(seq)) if seq > configured => (seq / 22).saturating_mul(31),
+        (None, _) => configured,
+    };
+    let seq = seq_env.unwrap_or(total / 31 * 22);
+    (seq, total)
+}
 
 fn trim_heap_after_spill() {
     #[cfg(target_os = "linux")]
@@ -28,11 +60,8 @@ fn trim_heap_after_spill() {
     }
 }
 
-fn env_budget_bytes(name: &str, default_bytes: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .map_or(default_bytes, |mb| mb.saturating_mul(1 << 20))
+fn env_mb(name: &str) -> Option<usize> {
+    std::env::var(name).ok().and_then(|s| s.parse::<usize>().ok())
 }
 
 pub struct Entry {
@@ -108,7 +137,8 @@ pub struct Replay {
     disk_written: u64,
     total_reads: usize,
     batch_file_offsets: Vec<(u64, usize, usize)>,
-    read_lengths: Vec<u32>,
+    /// Each cached read's length, shared with the threads of the selected readers.
+    read_lengths: Arc<Vec<u32>>,
 
     pub ready: bool,
     pub prebuilt: bool,
@@ -199,51 +229,139 @@ fn unpack(bytes: &[u8], len: usize) -> Vec<u8> {
     seq
 }
 
+/// Quality bytes (and their 4-byte lengths) one deflate stream of a batch's qualities holds at
+/// most, up to the read that reaches it: whole reads, a HiFi read to a stream and short reads
+/// together.
+const QUAL_STREAM_BYTES: usize = 8 << 10;
+
+/// The qualities of one batch, deflated: the number of streams (u32), each stream's reads, its
+/// compressed and its inflated length (three u32), then the streams, each holding consecutive
+/// whole reads (a read's length or `u32::MAX` for none, then its qualities).
+///
+/// One stream a batch was deflated on one thread while the reader waited: 159-161 s of the 165 s
+/// the shared cache of Galium aparine's 9.2 Gb took (8 threads; the input reader had a batch
+/// ready all but 1.2 s of them). Streams of whole reads deflate on every thread, and a pass that
+/// wants the qualities of a few reads (the final outputs: the organelle reads) inflates the
+/// streams that hold them and no other. A read's own stream is also smaller than its share of a
+/// batch's (the codes fit the read: 4% less over 160 Mb of Galium aparine qualities).
 fn encode_quals(batch: &[Entry]) -> Result<Vec<u8>> {
-    let mut raw = Vec::new();
-    for entry in batch {
-        match &entry.rec.qual {
-            Some(q) => {
-                raw.extend_from_slice(&(q.len() as u32).to_le_bytes());
-                raw.extend_from_slice(q);
-            }
-            None => raw.extend_from_slice(&u32::MAX.to_le_bytes()),
+    let mut starts = vec![0usize];
+    let mut held = 0usize;
+    for (i, entry) in batch.iter().enumerate() {
+        held += 4 + entry.rec.qual.as_ref().map_or(0, Vec::len);
+        if held >= QUAL_STREAM_BYTES && i + 1 < batch.len() {
+            starts.push(i + 1);
+            held = 0;
         }
     }
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
-    enc.write_all(&raw)?;
-    Ok(enc.finish()?.into_boxed_slice().into_vec())
+    // (reads, inflated length, stream) of each stream; a thread's deflate state serves all of its
+    let streams: Vec<(usize, usize, Vec<u8>)> = starts
+        .par_iter()
+        .enumerate()
+        .map_init(
+            || (flate2::Compress::new(Compression::fast(), true), Vec::new()),
+            |(deflate, raw), (c, &first)| -> Result<(usize, usize, Vec<u8>)> {
+                let end = starts.get(c + 1).copied().unwrap_or(batch.len());
+                raw.clear();
+                for entry in &batch[first..end] {
+                    match &entry.rec.qual {
+                        Some(q) => {
+                            raw.extend_from_slice(&(q.len() as u32).to_le_bytes());
+                            raw.extend_from_slice(q);
+                        }
+                        None => raw.extend_from_slice(&u32::MAX.to_le_bytes()),
+                    }
+                }
+                deflate.reset();
+                let mut stream = Vec::with_capacity(raw.len() / 2 + 64);
+                loop {
+                    let taken = deflate.total_in() as usize;
+                    let status = deflate.compress_vec(&raw[taken..], &mut stream, flate2::FlushCompress::Finish)?;
+                    if status == flate2::Status::StreamEnd {
+                        break;
+                    }
+                    stream.reserve(stream.capacity().max(1 << 10));
+                }
+                Ok((end - first, raw.len(), stream))
+            },
+        )
+        .collect::<Result<_>>()?;
+    let mut out = Vec::with_capacity(4 + streams.iter().map(|(_, _, s)| 12 + s.len()).sum::<usize>());
+    out.extend_from_slice(&(streams.len() as u32).to_le_bytes());
+    for (reads, inflated, stream) in &streams {
+        out.extend_from_slice(&(*reads as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(stream.len()).context("quality stream over 4 GB")?.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(*inflated).context("qualities over 4 GB in a stream")?.to_le_bytes());
+    }
+    for (_, _, stream) in &streams {
+        out.extend_from_slice(stream);
+    }
+    Ok(out)
 }
 
+/// The qualities `encode_quals` stored for a batch of `expected_count` reads; with `selected`
+/// (bits by read, and the batch's first read), `None` for the reads it leaves out, and no stream
+/// without a selected read is inflated.
 fn decode_quals_selected(
     blob: &[u8],
     expected_count: usize,
     selected: Option<(&[u8], usize)>,
 ) -> Result<Vec<Option<Vec<u8>>>> {
-    let mut dec = ZlibDecoder::new(blob);
-    let mut raw = Vec::new();
-    dec.read_to_end(&mut raw)?;
-    let mut out = Vec::with_capacity(expected_count);
-    let mut pos = 0usize;
-    for j in 0..expected_count {
-        ensure!(pos + 4 <= raw.len(), "truncated compressed quality header");
-        let qlen = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
-        pos += 4;
-        if qlen == u32::MAX {
-            out.push(None);
-        } else {
-            let n = qlen as usize;
-            ensure!(pos + n <= raw.len(), "truncated compressed quality body");
-            let keep = selected.map_or(true, |(bits, base_id)| bit_is_set(bits, base_id + j));
-            if keep {
-                out.push(Some(raw[pos..pos + n].to_vec()));
-            } else {
-                out.push(None);
-            }
-            pos += n;
-        }
+    let word = |at: usize| -> Result<usize> {
+        let bytes = blob.get(at..at + 4).context("truncated compressed quality index")?;
+        Ok(u32::from_le_bytes(bytes.try_into().unwrap()) as usize)
+    };
+    let n_streams = word(0)?;
+    ensure!(blob.len() / 12 >= n_streams, "truncated compressed quality index");
+    let mut streams = Vec::with_capacity(n_streams);
+    let (mut first, mut at) = (0usize, 4 + 12 * n_streams);
+    for c in 0..n_streams {
+        let (reads, bytes, inflated) = (word(4 + 12 * c)?, word(8 + 12 * c)?, word(12 + 12 * c)?);
+        let stream = blob.get(at..at + bytes).context("truncated compressed quality stream")?;
+        streams.push((first, reads, inflated, stream));
+        first += reads;
+        at += bytes;
     }
-    Ok(out)
+    ensure!(first == expected_count, "compressed qualities of another number of reads");
+    let decoded: Vec<Vec<Option<Vec<u8>>>> = streams
+        .par_iter()
+        .map(|&(first, reads, inflated, stream)| -> Result<Vec<Option<Vec<u8>>>> {
+            if selected.is_some_and(|(bits, base_id)| !any_bit_set(bits, base_id + first, reads)) {
+                return Ok(vec![None; reads]);
+            }
+            let mut raw = Vec::with_capacity(inflated);
+            ZlibDecoder::new(stream).read_to_end(&mut raw)?;
+            ensure!(raw.len() == inflated, "compressed qualities of another length");
+            let mut out = Vec::with_capacity(reads);
+            let mut pos = 0usize;
+            for j in first..first + reads {
+                ensure!(pos + 4 <= raw.len(), "truncated compressed quality header");
+                let qlen = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+                pos += 4;
+                if qlen == u32::MAX {
+                    out.push(None);
+                } else {
+                    let n = qlen as usize;
+                    ensure!(pos + n <= raw.len(), "truncated compressed quality body");
+                    let keep = selected.map_or(true, |(bits, base_id)| bit_is_set(bits, base_id + j));
+                    out.push(keep.then(|| raw[pos..pos + n].to_vec()));
+                    pos += n;
+                }
+            }
+            Ok(out)
+        })
+        .collect::<Result<_>>()?;
+    Ok(decoded.into_iter().flatten().collect())
+}
+
+/// The bases of `count` reads from `first` on that a selected reader skips. Every cache it reads
+/// batches of, in memory or by their offsets on disk, has all its reads' lengths (`write`); a
+/// cache without them is read record by record (`batches_lazy_selected`'s fallback).
+fn skipped_bases(read_lengths: &[u32], first: usize, count: usize) -> Result<u64> {
+    let lengths = read_lengths
+        .get(first..first + count)
+        .context("the recruitment cache lacks the lengths of the reads it skips")?;
+    Ok(lengths.iter().map(|&l| u64::from(l)).sum())
 }
 
 #[inline]
@@ -351,12 +469,17 @@ impl Replay {
     }
 
     fn base_struct(dir: PathBuf) -> Self {
+        let (max_ram_seq_bytes, max_ram_total_bytes) = ram_budgets(
+            RAM_CACHE_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+            env_mb("OVASM_REPLAY_RAM_MB"),
+            env_mb("OVASM_REPLAY_TOTAL_RAM_MB"),
+        );
         Self {
             dir,
             sequence: None,
             defer_remove: false,
-            max_ram_seq_bytes: env_budget_bytes("OVASM_REPLAY_RAM_MB", DEFAULT_MAX_RAM_SEQ_BYTES),
-            max_ram_total_bytes: env_budget_bytes("OVASM_REPLAY_TOTAL_RAM_MB", DEFAULT_MAX_RAM_TOTAL_BYTES),
+            max_ram_seq_bytes,
+            max_ram_total_bytes,
             building_batches: None,
             mem_seq_bytes: 0,
             mem_batches: None,
@@ -367,7 +490,7 @@ impl Replay {
             disk_written: 0,
             total_reads: 0,
             batch_file_offsets: Vec::new(),
-            read_lengths: Vec::new(),
+            read_lengths: Arc::new(Vec::new()),
             ready: false,
             prebuilt: false,
             calls: Vec::new(),
@@ -410,6 +533,19 @@ impl Replay {
         self.mem_seq_bytes + self.mem_qual_bytes
     }
 
+    /// Bits of the reads whose last call (and trans-target flank mask, `extra_partial`) `pick`
+    /// selects, for `batches_lazy_selected`: a step that looks again at one target's reads, or at
+    /// the partial candidates, reads those from the cache and no others.
+    pub fn select_calls(&self, pick: impl Fn(crate::recruit::Call, u8) -> bool) -> Arc<Vec<u8>> {
+        let mut bits = vec![0u8; self.calls.len().div_ceil(8)];
+        for (rid, &call) in self.calls.iter().enumerate() {
+            if pick(call, self.extra_partial.get(rid).copied().unwrap_or(0)) {
+                bits[rid >> 3] |= 1 << (rid & 7);
+            }
+        }
+        Arc::new(bits)
+    }
+
     pub fn has_qual_cache(&self) -> bool {
         self.mem_quals.is_some()
     }
@@ -426,11 +562,15 @@ impl Replay {
         }
     }
 
-    pub fn set_defer_remove(&mut self, defer: bool) {
-        self.defer_remove = defer;
+    /// Keep the cache after `remove` for a later reader (`open_ready`): an in-memory cache is
+    /// written to `sequence.bin` first. A write that fails (a full disk) leaves the cache in
+    /// memory as it was, removes the partial file and is the error.
+    pub fn set_defer_remove(&mut self, defer: bool) -> Result<()> {
         if defer && self.mem_batches.is_some() {
-            let _ = self.flush_mem_batches_to_disk(self.ready);
+            self.flush_mem_batches_to_disk(self.ready)?;
         }
+        self.defer_remove = defer;
+        Ok(())
     }
 
     pub fn remove_dir(dir: &Path) -> Result<()> {
@@ -473,9 +613,17 @@ impl Replay {
         Ok(r)
     }
 
-    fn new_bounded_ram_for_inputs(dir: &Path, inputs: &[PathBuf]) -> Result<Self> {
+    fn new_bounded_ram_for_inputs(
+        dir: &Path,
+        inputs: &[PathBuf],
+        budgets: Option<(usize, usize)>,
+        quals: bool,
+    ) -> Result<Self> {
         Self::create_dir_checked(dir)?;
         let mut r = Self::base_struct(dir.into());
+        if let Some((seq, total)) = budgets {
+            (r.max_ram_seq_bytes, r.max_ram_total_bytes) = (seq, total);
+        }
         let est_compressed_bytes: u64 = inputs
             .iter()
             .filter_map(|p| {
@@ -491,7 +639,7 @@ impl Replay {
             && est_compressed_bytes <= (r.max_ram_total_bytes as u64).saturating_mul(2);
         if can_fit_ram {
             r.building_batches = Some(Vec::new());
-            if r.max_ram_total_bytes > 0 {
+            if r.max_ram_total_bytes > 0 && quals {
                 r.building_quals = Some(Vec::new());
             }
         } else {
@@ -539,33 +687,40 @@ impl Replay {
         Ok(())
     }
 
+    /// Write the in-memory batches to `sequence.bin` and read them from there from now on. The
+    /// batches stay in memory, and nothing else changes, unless the whole file was written.
     fn flush_mem_batches_to_disk(&mut self, write_terminal: bool) -> Result<()> {
-        let Some(batches) = self.mem_batches.take() else {
+        let Some(batches) = self.mem_batches.clone() else {
             return Ok(());
         };
         let seq_path = self.dir.join("sequence.bin");
-        if seq_path.exists() {
-            self.mem_seq_bytes = 0;
-            return Ok(());
+        ensure!(
+            !seq_path.exists(),
+            "{} exists beside an in-memory recruitment cache",
+            seq_path.display()
+        );
+        let (mut offsets, mut written) = (Vec::with_capacity(batches.len()), 0u64);
+        let wrote = (|| -> Result<()> {
+            let mut w = Self::open_sequence_writer(&self.dir)?;
+            let mut first_read = 0usize;
+            for (count, flat) in batches.iter() {
+                Self::write_batch_to_disk_writer(&mut w, &mut offsets, &mut written, first_read, *count, flat)?;
+                first_read += *count;
+            }
+            if write_terminal {
+                number(&mut w, 0)?;
+                written += 8;
+            }
+            w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = wrote {
+            let _ = std::fs::remove_file(&seq_path);
+            return Err(e.context(format!("cannot write the recruitment cache to {}", seq_path.display())));
         }
-        let mut w = Self::open_sequence_writer(&self.dir)?;
-        let mut first_read = 0usize;
-        for (count, flat) in batches.iter() {
-            Self::write_batch_to_disk_writer(
-                &mut w,
-                &mut self.batch_file_offsets,
-                &mut self.disk_written,
-                first_read,
-                *count,
-                flat,
-            )?;
-            first_read += *count;
-        }
-        if write_terminal {
-            number(&mut w, 0)?;
-            self.disk_written += 8;
-        }
-        w.flush()?;
+        self.batch_file_offsets.extend(offsets);
+        self.disk_written += written;
+        self.mem_batches = None;
         self.mem_seq_bytes = 0;
         Ok(())
     }
@@ -576,8 +731,29 @@ impl Replay {
         dir: &Path,
         inputs: &[PathBuf],
     ) -> Result<(Self, crate::seedfree::GateSketch, crate::metrics::StageRecord)> {
+        Self::build_with_gate_sketch_for(dir, inputs, true)
+    }
+
+    /// `build_with_gate_sketch`, an in-memory cache holding the reads' qualities only when
+    /// `quals` says they are wanted: placeholder qualities (`--placeholder-qualities`) need none.
+    pub fn build_with_gate_sketch_for(
+        dir: &Path,
+        inputs: &[PathBuf],
+        quals: bool,
+    ) -> Result<(Self, crate::seedfree::GateSketch, crate::metrics::StageRecord)> {
+        Self::build_with_gate_sketch_within(dir, inputs, None, quals)
+    }
+
+    /// `build_with_gate_sketch_for` within the given RAM budgets (`ram_budgets`) instead of the
+    /// configured ones: (0, 0) for a cache on disk.
+    pub(crate) fn build_with_gate_sketch_within(
+        dir: &Path,
+        inputs: &[PathBuf],
+        budgets: Option<(usize, usize)>,
+        quals: bool,
+    ) -> Result<(Self, crate::seedfree::GateSketch, crate::metrics::StageRecord)> {
         let stage_guard = crate::metrics::StageGuard::start("shared_cache_and_sketch");
-        let mut replay = Self::new_bounded_ram_for_inputs(dir, inputs)?;
+        let mut replay = Self::new_bounded_ram_for_inputs(dir, inputs, budgets, quals)?;
         let sketch = crate::seedfree::GateSketch::default();
         let (k, threshold) = sketch.sampling();
         let (tx_sk, rx_sk) = crossbeam_channel::bounded::<(Vec<Vec<u64>>, u64)>(4);
@@ -590,22 +766,30 @@ impl Replay {
         });
         let (rx, reader) = source_batches(inputs);
         let mut compress_quals = replay.building_quals.is_some();
+        let (mut t_wait, mut t_work, mut t_enc, mut t_qual) = (0f64, 0f64, 0f64, 0f64);
+        let mut tw = std::time::Instant::now();
         for batch in rx {
+            t_wait += tw.elapsed().as_secs_f64();
+            let t1 = std::time::Instant::now();
             let bases: u64 = batch.iter().map(|r| r.len as u64).sum();
-            let ((encoded, qual_res), sampled_kmers) = rayon::join(
+            // A read is packed for the cache and its sketch k-mers are sampled from the packed
+            // form (the k-mers of its sequence, `kmer::PackedKmers`), both on the thread pool
+            // while the batch's qualities are deflated there too.
+            let (((encoded, sampled_kmers), d_enc), (qual_res, d_qual)) = rayon::join(
                 || {
-                    rayon::join(
-                        || Self::encode(&batch),
-                        || compress_quals.then(|| encode_quals(&batch)).transpose(),
-                    )
+                    let t = std::time::Instant::now();
+                    let e = Self::encode_and_sample(&batch, k, threshold);
+                    (e, t.elapsed().as_secs_f64())
                 },
                 || {
-                    batch
-                        .par_iter()
-                        .map(|r| crate::seedfree::GateSketch::sample(k, threshold, &r.rec.seq))
-                        .collect::<Vec<_>>()
+                    let t = std::time::Instant::now();
+                    let q = compress_quals.then(|| encode_quals(&batch)).transpose();
+                    (q, t.elapsed().as_secs_f64())
                 },
             );
+            t_enc += d_enc; t_qual += d_qual;
+            t_work += t1.elapsed().as_secs_f64();
+            tw = std::time::Instant::now();
             tx_sk
                 .send((sampled_kmers, bases))
                 .context("depth sketch thread stopped")?;
@@ -630,6 +814,12 @@ impl Replay {
             }
         }
         reader.join().expect("input reader panicked")?;
+        if crate::recruit::profiling() {
+            eprintln!(
+                "[ovasm] profile shared-cache build: wait_reader={t_wait:.1}s work={t_work:.1}s (wall of encode+sample={t_enc:.1}s quals={t_qual:.1}s); in RAM: sequences {} MB, qualities {} MB",
+                replay.mem_seq_bytes >> 20, replay.mem_qual_bytes >> 20
+            );
+        }
         drop(tx_sk);
         let sketch = sketch_thread.join().expect("depth sketch thread panicked");
         replay.finish()?;
@@ -654,6 +844,35 @@ impl Replay {
         Encoded { flat, lengths }
     }
 
+    /// `encode` of a batch and `GateSketch::sample` of each of its reads, a read packed once and
+    /// its k-mers sampled from the packed form (the unpacked sequence's when it holds another
+    /// letter than ACGT).
+    fn encode_and_sample(batch: &[Entry], k: usize, threshold: u64) -> (Encoded, Vec<Vec<u64>>) {
+        let per: Vec<(u32, Vec<u8>, Vec<u64>)> = batch
+            .par_iter()
+            .map(|e| {
+                let bytes = encode_one(&e.rec);
+                let sampled = if bytes[16] == 1 {
+                    let body = &bytes[17 + e.rec.id.len()..];
+                    crate::seedfree::GateSketch::sample_packed(k, threshold, body, e.rec.seq.len())
+                } else {
+                    crate::seedfree::GateSketch::sample(k, threshold, &e.rec.seq)
+                };
+                (u32::try_from(e.rec.seq.len()).unwrap_or(u32::MAX), bytes, sampled)
+            })
+            .collect();
+        let total_bytes: usize = per.iter().map(|(_, b, _)| b.len()).sum();
+        let mut flat = Vec::with_capacity(total_bytes);
+        let mut lengths = Vec::with_capacity(per.len());
+        let mut sampled = Vec::with_capacity(per.len());
+        for (len, bytes, s) in per {
+            lengths.push(len);
+            flat.extend_from_slice(&bytes);
+            sampled.push(s);
+        }
+        (Encoded { flat, lengths }, sampled)
+    }
+
     pub fn write(&mut self, batch: Encoded) -> Result<()> {
         ensure!(!self.ready, "recruit cache is already complete");
         let count = batch.lengths.len();
@@ -661,7 +880,7 @@ impl Replay {
         let first_read = self.total_reads;
         self.sequence_bytes += batch_bytes as u64;
         self.total_reads += count;
-        self.read_lengths.extend(batch.lengths);
+        Arc::make_mut(&mut self.read_lengths).extend(batch.lengths);
         if self.building_batches.is_some()
             && self.mem_seq_bytes + batch_bytes <= self.max_ram_seq_bytes
         {
@@ -849,20 +1068,13 @@ impl Replay {
                     base_offsets.push(acc);
                     acc += count;
                 }
-                let read_lengths = self.read_lengths.clone();
+                let read_lengths = Arc::clone(&self.read_lengths);
                 let (tx, rx) = crossbeam_channel::bounded::<SelectedBatch>(8);
                 let thread = std::thread::spawn(move || -> Result<()> {
                     let mut pending_skip_reads = 0u64;
                     let mut pending_skip_bases = 0u64;
-                    let sum_skipped = |base_id: usize, count: usize| -> u64 {
-                        if base_id + count <= read_lengths.len() {
-                            read_lengths[base_id..base_id + count]
-                                .iter()
-                                .map(|&l| u64::from(l))
-                                .sum()
-                        } else {
-                            0
-                        }
+                    let sum_skipped = |base_id: usize, count: usize| -> Result<u64> {
+                        skipped_bases(&read_lengths, base_id, count)
                     };
                     for chunk_start in (0..mem_batches.len()).step_by(8) {
                         let chunk_end = (chunk_start + 8).min(mem_batches.len());
@@ -899,7 +1111,7 @@ impl Replay {
                             match maybe_sb {
                                 None => {
                                     pending_skip_reads += count as u64;
-                                    pending_skip_bases += sum_skipped(base_id, count);
+                                    pending_skip_bases += sum_skipped(base_id, count)?;
                                 }
                                 Some(mut sb) => {
                                     sb.skipped_reads += pending_skip_reads;
@@ -967,28 +1179,21 @@ impl Replay {
         let mem_batches = self.mem_batches.clone();
         let path = self.dir.join("sequence.bin");
         let offsets = self.batch_file_offsets.clone();
-        let read_lengths = self.read_lengths.clone();
+        let read_lengths = Arc::clone(&self.read_lengths);
         let total_reads = self.total_reads;
         let (tx, rx) = crossbeam_channel::bounded::<SelectedBatch>(8);
         let thread = std::thread::spawn(move || -> Result<()> {
             let mut pending_skip_reads = 0u64;
             let mut pending_skip_bases = 0u64;
-            let sum_skipped = |base_id: usize, count: usize| -> u64 {
-                if base_id + count <= read_lengths.len() {
-                    read_lengths[base_id..base_id + count]
-                        .iter()
-                        .map(|&l| u64::from(l))
-                        .sum()
-                } else {
-                    0
-                }
+            let sum_skipped = |base_id: usize, count: usize| -> Result<u64> {
+                skipped_bases(&read_lengths, base_id, count)
             };
             if let Some(batches) = mem_batches {
                 let mut base_id = 0usize;
                 for &(count, ref flat) in batches.iter() {
                     if !any_bit_set(&selected, base_id, count) {
                         pending_skip_reads += count as u64;
-                        pending_skip_bases += sum_skipped(base_id, count);
+                        pending_skip_bases += sum_skipped(base_id, count)?;
                         base_id += count;
                         continue;
                     }
@@ -1018,7 +1223,7 @@ impl Replay {
                 for &(file_offset, base_id, count) in &offsets {
                     if !any_bit_set(&selected, base_id, count) {
                         pending_skip_reads += count as u64;
-                        pending_skip_bases += sum_skipped(base_id, count);
+                        pending_skip_bases += sum_skipped(base_id, count)?;
                         need_seek = true;
                         continue;
                     }
@@ -1165,17 +1370,28 @@ impl Replay {
         let (tx, rx) = crossbeam_channel::bounded(8);
         let thread = std::thread::spawn(move || -> Result<()> {
             if let Some(batches) = mem_batches {
-                for &(count, ref flat) in batches.iter() {
+                // Packed batches are copied out of the cache a few at a time on the thread pool
+                // and sent in the cache's order: one thread copying them one by one is all a
+                // pass waits for once its reads are checked in a second or two.
+                let ahead = if decode { 1 } else { 4 };
+                for group in batches.chunks(ahead) {
                     let tw = std::time::Instant::now();
-                    let sb = decode_flat_batch(flat, count, None, 0, decode)?;
-                    let batch: Vec<Entry> = sb.items.into_iter().map(|(_, e)| e).collect();
+                    let decoded: Vec<Vec<Entry>> = group
+                        .par_iter()
+                        .map(|&(count, ref flat)| -> Result<Vec<Entry>> {
+                            let sb = decode_flat_batch(flat, count, None, 0, decode)?;
+                            Ok(sb.items.into_iter().map(|(_, e)| e).collect())
+                        })
+                        .collect::<Result<_>>()?;
                     crate::recruit::PROF_READER_WORK_NS.fetch_add(
                         tw.elapsed().as_nanos() as u64,
                         std::sync::atomic::Ordering::Relaxed,
                     );
                     let ts = std::time::Instant::now();
-                    if tx.send(batch).is_err() {
-                        return Ok(());
+                    for batch in decoded {
+                        if tx.send(batch).is_err() {
+                            return Ok(());
+                        }
                     }
                     crate::recruit::PROF_READER_SEND_NS.fetch_add(
                         ts.elapsed().as_nanos() as u64,
@@ -1398,7 +1614,7 @@ mod tests {
 
         let direct = crate::seedfree::DepthGate::long_reads(std::slice::from_ref(&fq)).unwrap();
         let (replay, sketch, stage) =
-            Replay::build_with_gate_sketch(&cache_dir, std::slice::from_ref(&fq)).unwrap();
+            Replay::build_with_gate_sketch_within(&cache_dir, std::slice::from_ref(&fq), TEST_RAM, true).unwrap();
         assert_eq!(stage.stage, "shared_cache_and_sketch");
         assert!(replay.prebuilt && replay.ready);
         assert!(replay.is_in_memory());
@@ -1492,6 +1708,227 @@ mod tests {
         assert_eq!(index, entries.len());
         cache.remove().unwrap();
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn calls_select_the_reads_a_full_stream_would_keep_in_ram_and_on_disk() {
+        use crate::recruit::Call;
+        let dir = std::env::temp_dir().join(format!("ovasm-select-calls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fq = dir.join("reads.fq");
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut fastq = String::new();
+        for i in 0..300usize {
+            let len = 40 + (i * 37) % 900;
+            let seq: String = (0..len)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    b"ACGT"[((s >> 60) & 3) as usize] as char
+                })
+                .collect();
+            fastq.push_str(&format!("@read{i}\n{seq}\n+\n{}\n", "I".repeat(len)));
+        }
+        std::fs::write(&fq, fastq).unwrap();
+        let (mut ram, _, _) =
+            Replay::build_with_gate_sketch_within(&dir.join("ram"), std::slice::from_ref(&fq), TEST_RAM, true).unwrap();
+        assert!(ram.is_in_memory());
+        // the same reads in a cache on disk, in several batches
+        let mut disk = Replay::new(&dir.join("disk")).unwrap();
+        let (rx, reader) = source_batches(std::slice::from_ref(&fq));
+        for batch in rx {
+            for part in batch.chunks(50) {
+                disk.store(part).unwrap();
+            }
+        }
+        reader.join().unwrap().unwrap();
+        disk.finish().unwrap();
+        assert!(!disk.is_in_memory());
+        for cache in [&mut ram, &mut disk] {
+            cache.calls = (0..300)
+                .map(|i| match i % 7 {
+                    0 => Call::Organelle(1),
+                    1 => Call::NumtCandidate(0),
+                    2 => Call::Organelle(3),
+                    3 => Call::TandemArray(2),
+                    _ => Call::Other,
+                })
+                .collect();
+            cache.extra_partial = (0..300).map(|i| u8::from(i % 11 == 0)).collect();
+            let picks: [&dyn Fn(Call, u8) -> bool; 4] = [
+                &|call, _| matches!(call, Call::Organelle(m) | Call::TandemArray(m) if m & 2 != 0),
+                &|call, extra| matches!(call, Call::NumtCandidate(_)) || extra != 0,
+                &|_, _| false,
+                &|_, _| true,
+            ];
+            for pick in picks {
+                let (rx, reader) = cache.batches_lazy();
+                let want: Vec<(usize, Vec<u8>, Option<Vec<u8>>, usize)> = rx
+                    .iter()
+                    .flatten()
+                    .enumerate()
+                    .filter(|(rid, _)| pick(cache.calls[*rid], cache.extra_partial[*rid]))
+                    .map(|(rid, e)| (rid, e.rec.id, e.packed, e.len))
+                    .collect();
+                reader.join().unwrap().unwrap();
+                let (rx, reader) = cache.batches_lazy_selected(cache.select_calls(pick));
+                let (mut got, mut reads, mut bases) = (Vec::new(), 0u64, 0u64);
+                for sb in rx {
+                    reads += sb.skipped_reads + sb.items.len() as u64;
+                    bases += sb.skipped_bases;
+                    for (rid, e) in sb.items {
+                        bases += e.len as u64;
+                        got.push((rid, e.rec.id, e.packed, e.len));
+                    }
+                }
+                reader.join().unwrap().unwrap();
+                assert_eq!(got, want, "the selected stream is the full stream's selected reads, in order");
+                assert_eq!(reads, 300);
+                assert_eq!(bases, cache.read_lengths().iter().map(|&l| u64::from(l)).sum::<u64>());
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_ram_cache_is_asked_for_and_the_environment_overrides_it() {
+        // not asked for: on disk
+        assert_eq!(ram_budgets(0, None, None), (0, 0));
+        // --ram-cache-gb 15.5: the budgets of the time the cache was in memory by default
+        assert_eq!(ram_budgets(15_872 << 20, None, None), (11 << 30, 15_872 << 20));
+        assert_eq!(ram_budgets(31 << 30, None, None), (22 << 30, 31 << 30));
+        // the environment's megabytes override the option, each its own budget
+        assert_eq!(ram_budgets(0, None, Some(3100)), (2200 << 20, 3100 << 20));
+        assert_eq!(ram_budgets(31 << 30, Some(512), None), (512 << 20, 31 << 30));
+        assert_eq!(ram_budgets(31 << 30, Some(0), Some(0)), (0, 0));
+        // a sequence budget alone turns the cache on: the total grows to 31/22 of it
+        assert_eq!(ram_budgets(0, Some(2200), None), (2200 << 20, 3100 << 20));
+        assert_eq!(ram_budgets(0, Some(0), None), (0, 0));
+        assert_eq!(ram_budgets(1 << 20, Some(2200), None), (2200 << 20, 3100 << 20));
+        // ...and that cache is built in memory
+        let (seq, total) = ram_budgets(0, Some(2200), None);
+        assert!(seq > 0 && total >= seq);
+
+        let dir = std::env::temp_dir().join(format!("ovasm-ram-cache-choice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fq = dir.join("reads.fq");
+        let mut fastq = String::new();
+        for i in 0..60usize {
+            let seq: String = (0..300).map(|j| b"ACGT"[(i * 7 + j * 3 + j / 5 + i * j) % 4] as char).collect();
+            fastq.push_str(&format!("@r{i}\n{seq}\n+\n{}\n", "F".repeat(300)));
+        }
+        std::fs::write(&fq, fastq).unwrap();
+        let inputs = std::slice::from_ref(&fq);
+        let (on_disk, _, _) = Replay::build_with_gate_sketch_within(&dir.join("disk"), inputs, Some((0, 0)), true).unwrap();
+        assert!(!on_disk.is_in_memory() && !on_disk.has_qual_cache() && on_disk.ram_bytes() == 0);
+        assert!(dir.join("disk/sequence.bin").exists());
+        let (in_ram, _, _) = Replay::build_with_gate_sketch_within(&dir.join("ram"), inputs, TEST_RAM, true).unwrap();
+        assert!(in_ram.is_in_memory() && in_ram.has_qual_cache());
+        // the same reads either way
+        let read = |cache: &Replay| -> Vec<(Vec<u8>, Vec<u8>)> {
+            let (rx, reader) = cache.batches();
+            let all = rx.iter().flatten().map(|e| (e.rec.id, e.rec.seq)).collect();
+            reader.join().unwrap().unwrap();
+            all
+        };
+        assert_eq!(read(&on_disk), read(&in_ram));
+        assert_eq!(read(&on_disk).len(), 60);
+        // a sequence budget alone builds it in memory too
+        let (in_ram_seq, _, _) =
+            Replay::build_with_gate_sketch_within(&dir.join("ram-seq"), inputs, Some(ram_budgets(0, Some(64), None)), true).unwrap();
+        assert!(in_ram_seq.is_in_memory() && in_ram_seq.has_qual_cache());
+        // placeholder qualities: the sequences in memory, no qualities held
+        let (no_quals, _, _) = Replay::build_with_gate_sketch_within(&dir.join("ram-noq"), inputs, TEST_RAM, false).unwrap();
+        assert!(no_quals.is_in_memory() && !no_quals.has_qual_cache());
+        assert_eq!(read(&no_quals), read(&in_ram));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn qualities_round_trip_through_their_streams_and_only_the_selected_come_back() {
+        let mut s = 7u64;
+        let mut next = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as usize
+        };
+        let entries: Vec<Entry> = (0..400usize)
+            .map(|i| {
+                let len = match i % 9 {
+                    0 => 0,
+                    1 => 70_000,
+                    _ => 200 + next() % 30_000,
+                };
+                let qual = (i % 13 != 5).then(|| (0..len).map(|_| b'!' + (next() % 60) as u8).collect::<Vec<u8>>());
+                Entry { rec: Rec { id: format!("q{i}").into_bytes(), seq: vec![b'A'; len], qual }, packed: None, len }
+            })
+            .collect();
+        for batch in [&entries[..], &entries[..1], &entries[..0], &entries[5..6], &entries[100..140]] {
+            let blob = encode_quals(batch).unwrap();
+            let streams = u32::from_le_bytes(blob[..4].try_into().unwrap()) as usize;
+            if batch.len() == 400 {
+                assert!(streams > 20, "the whole batch is in many streams ({streams})");
+            }
+            let all = decode_quals_selected(&blob, batch.len(), None).unwrap();
+            assert_eq!(all, batch.iter().map(|e| e.rec.qual.clone()).collect::<Vec<_>>());
+            // a selection is by read number: the batch's first read's and the read's place in it
+            for (base_id, every) in [(0usize, 3usize), (1234, 7), (77, 1), (5, 1000), (9, 61)] {
+                let mut bits = vec![0u8; (base_id + batch.len()).div_ceil(8) + 1];
+                for j in (0..batch.len()).filter(|j| j % every == 0) {
+                    bits[(base_id + j) >> 3] |= 1 << ((base_id + j) & 7);
+                }
+                let got = decode_quals_selected(&blob, batch.len(), Some((&bits, base_id))).unwrap();
+                let want: Vec<Option<Vec<u8>>> = batch
+                    .iter()
+                    .enumerate()
+                    .map(|(j, e)| if j % every == 0 { e.rec.qual.clone() } else { None })
+                    .collect();
+                assert_eq!(got, want, "first read {base_id}, every {every}th of {}", batch.len());
+            }
+            assert!(decode_quals_selected(&blob, batch.len() + 1, None).is_err());
+            assert!(decode_quals_selected(&blob[..blob.len() - 1], batch.len(), None).is_err());
+        }
+    }
+
+    #[test]
+    fn a_failed_spill_keeps_the_cache_in_memory_and_a_good_one_reads_the_same_from_disk() {
+        let dir = std::env::temp_dir().join(format!("ovasm-spill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fq = dir.join("reads.fq");
+        let mut fastq = String::new();
+        for i in 0..80usize {
+            let seq: String = (0..200 + i).map(|j| b"ACGT"[(i * 5 + j * 7 + j / 3) % 4] as char).collect();
+            fastq.push_str(&format!("@s{i}\n{seq}\n+\n{}\n", "G".repeat(200 + i)));
+        }
+        std::fs::write(&fq, fastq).unwrap();
+        let read = |cache: &Replay| -> Vec<(Vec<u8>, Vec<u8>)> {
+            let (rx, reader) = cache.batches();
+            let all = rx.iter().flatten().map(|e| (e.rec.id, e.rec.seq)).collect();
+            reader.join().unwrap().unwrap();
+            all
+        };
+        let (mut cache, _, _) =
+            Replay::build_with_gate_sketch_within(&dir.join("cache"), std::slice::from_ref(&fq), TEST_RAM, true).unwrap();
+        assert!(cache.is_in_memory());
+        let want = read(&cache);
+        // a file in the way: the spill fails, and the cache is still whole in memory
+        std::fs::write(cache.dir().join("sequence.bin"), b"not ours").unwrap();
+        assert!(cache.set_defer_remove(true).is_err());
+        assert!(cache.is_in_memory());
+        assert!(!cache.defer_remove);
+        assert_eq!(read(&cache), want);
+        std::fs::remove_file(cache.dir().join("sequence.bin")).unwrap();
+        // the spill writes a cache `open_ready` reads back the same
+        cache.set_defer_remove(true).unwrap();
+        assert!(!cache.is_in_memory() && cache.defer_remove);
+        assert_eq!(read(&cache), want);
+        let reopened = Replay::open_ready(cache.dir().to_path_buf()).unwrap();
+        assert_eq!(read(&reopened), want);
+        // a selection over a cache that lacks the read lengths is an error, not a wrong count
+        assert!(skipped_bases(&[], 0, 3).is_err());
+        assert_eq!(skipped_bases(&[4, 5, 6], 1, 2).unwrap(), 11);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

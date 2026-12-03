@@ -36,7 +36,6 @@ mod master;
 mod metrics;
 mod methylation;
 mod ovseed_recruit;
-mod minimizer_index;
 mod pan;
 mod pan_external;
 mod pan_backend;
@@ -943,6 +942,25 @@ struct RunArgs {
     /// Never cache the reads for recruitment (see --recruit-cache).
     #[arg(long, conflicts_with = "recruit_cache", hide_short_help = true)]
     no_recruit_cache: bool,
+    /// Keep the recruitment intermediates of a finished run: recruit/numt_candidates.fastq, the
+    /// read pools of recruit/source_candidates/ and the passes' files (tens of GB on a large
+    /// library). By default a run whose status is complete or partial removes those it recorded
+    /// after writing its results and lists them in summary.json (intermediates_removed); the
+    /// recruited reads (recruit/<organelle>.fastq), every report and every smaller file stay, and
+    /// a failed or no_molecule run keeps everything.
+    #[arg(long)]
+    keep_intermediates: bool,
+    /// Keep the HiFi recruitment cache (the reads' packed sequences and their qualities) in up
+    /// to this many GiB of memory instead of on disk: the passes and the final outputs then read
+    /// no file, for that much more peak memory (15.5 held the reads of up to ~15 GB of
+    /// .fastq.gz and runs peaked at 17-19 GB). 0, the default, keeps the cache on disk. The
+    /// results are the same either way. OVASM_REPLAY_TOTAL_RAM_MB and OVASM_REPLAY_RAM_MB
+    /// (megabytes; all, and the sequences' share) override it; OVASM_REPLAY_RAM_MB alone raises
+    /// the total to 31/22 of it when that is more. With --placeholder-qualities no qualities are
+    /// held, and the cache is written to disk for the later steps that reread it: a disk too
+    /// full for it then stops the run with that error.
+    #[arg(long, default_value_t = 0.0, value_name = "GiB", hide_short_help = true)]
+    ram_cache_gb: f64,
     /// Write placeholder FASTQ qualities ('I', Phred Q40) for the recruited reads instead of
     /// restoring the input qualities, which saves the final .fastq.gz pass when HiFi recruitment
     /// reads its cache. The qualities are placeholder values (Q40): do not use the recruited
@@ -1143,6 +1161,7 @@ fn run(args: RunArgs) -> Result<()> {
 }
 
 fn run_inner(mut args: RunArgs) -> Result<()> {
+    replay::set_ram_cache_gb(args.ram_cache_gb);
     let run_started = std::time::Instant::now();
     if let Some(n) = args.threads {
         rayon::ThreadPoolBuilder::new()
@@ -1354,7 +1373,9 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
                     )?,
                 };
                 if let Some(dir) = cache_dir {
-                    let (r, s, st) = replay::Replay::build_with_gate_sketch(&dir, &args.reads)?;
+                    // placeholder qualities (`--no-restore-qualities` below) want none cached
+                    let quals = !(args.placeholder_qualities && !args.keep_recruit_qualities);
+                    let (r, s, st) = replay::Replay::build_with_gate_sketch_for(&dir, &args.reads, quals)?;
                     (Some(r), Some(s), Some(st))
                 } else {
                     (None, None, None)
@@ -1476,6 +1497,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
     }
     let out = args.out.clone();
     let json_out = args.json;
+    let keep_intermediates = args.keep_intermediates;
     let phase = if args.resolve_pooled_haplotypes && args.read_type == pipeline::ReadType::Hifi {
         assemble::PooledPhaseInput::HiFi(&[])
     } else {
@@ -1545,6 +1567,15 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&result)?);
     }
     let report = report?;
+    let status = result["status"].as_str().unwrap_or("failed");
+    // never fails the run: its results are written (warnings go to stderr and summary.json)
+    let freed = pipeline::finish_intermediates(&out, status, keep_intermediates);
+    if freed > 0 {
+        eprintln!(
+            "[ovasm] run: removed {:.2} GB of recruitment intermediates, listed in summary.json (--keep-intermediates keeps them)",
+            freed as f64 / 1e9
+        );
+    }
     eprintln!(
         "[ovasm] run: {} -> {}; peak RSS {}",
         result["status"].as_str().unwrap_or(""),
@@ -3478,6 +3509,9 @@ mod tests {
         };
         // default (v5 behaviour): real qualities are restored
         assert!(!hifi(&[]).placeholder_qualities);
+        // intermediates go at the end of a run unless asked for
+        assert!(!hifi(&[]).keep_intermediates);
+        assert!(hifi(&["--keep-intermediates"]).keep_intermediates);
         // the old opt-in flag still parses and changes nothing
         let a = hifi(&["--keep-recruit-qualities"]);
         assert!(a.keep_recruit_qualities && !a.placeholder_qualities);

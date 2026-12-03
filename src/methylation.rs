@@ -43,12 +43,17 @@ static BAM_FILTERED_READS: AtomicU64 = AtomicU64::new(0);
 static BAM_FILTERED_BASES: AtomicU64 = AtomicU64::new(0);
 
 /// Scope guard for recruitment-time BAM methylation filtering.
-pub struct BamFilterGuard;
+///
+/// Restores the previous `BamIngestFilter` on drop so callers can nest activations or temporarily
+/// suspend filtering via `suspend_bam_ingest_filter`.
+pub struct BamFilterGuard {
+    prev: BamIngestFilter,
+}
 
 impl Drop for BamFilterGuard {
     fn drop(&mut self) {
         if let Ok(mut g) = ACTIVE_BAM_FILTER.lock() {
-            *g = BamIngestFilter::default();
+            *g = self.prev;
         }
     }
 }
@@ -56,13 +61,31 @@ impl Drop for BamFilterGuard {
 pub fn activate_bam_ingest_filter(max_cg_methylation: Option<f64>, min_cpgs: usize) -> BamFilterGuard {
     BAM_FILTERED_READS.store(0, Ordering::Relaxed);
     BAM_FILTERED_BASES.store(0, Ordering::Relaxed);
+    let mut prev = BamIngestFilter::default();
     if let Ok(mut g) = ACTIVE_BAM_FILTER.lock() {
+        prev = *g;
         *g = BamIngestFilter {
             max_cg_methylation,
             min_cpgs: min_cpgs.max(1),
         };
     }
-    BamFilterGuard
+    BamFilterGuard { prev }
+}
+
+/// Temporarily suspend any active BAM methylation ingest filter (for example while sketching the
+/// true unfiltered nuclear peak depth) without resetting filtered counters, restoring it on drop.
+pub fn suspend_bam_ingest_filter() -> BamFilterGuard {
+    let mut prev = BamIngestFilter::default();
+    if let Ok(mut g) = ACTIVE_BAM_FILTER.lock() {
+        prev = *g;
+        *g = BamIngestFilter::default();
+    }
+    BamFilterGuard { prev }
+}
+
+/// Return true when BAM ingestion currently filters hypermethylated reads.
+pub fn bam_ingest_filter_active() -> bool {
+    current_bam_filter().max_cg_methylation.is_some()
 }
 
 pub fn bam_ingest_filtered_counts() -> (u64, u64) {
@@ -2911,6 +2934,83 @@ mod tests {
         assert_eq!(ins_rep["reads"]["clean_organelle_reads"], json!(21));
         assert_eq!(ins_rep["reads"]["numt_nupt_hypermethylated_reads"], json!(0));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suspend_bam_ingest_filter_restores_active_cutoff_and_reads_unfiltered_bam() {
+        static TEST_BAM_FILTER_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = TEST_BAM_FILTER_LOCK.lock().unwrap();
+
+        let dir = std::env::temp_dir().join(format!("ovasm_bam_suspend_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_cpg_mm_ml = |seq: &[u8], ml_val: u8| -> (String, Vec<u8>) {
+            let mut deltas = Vec::new();
+            let mut skip = 0usize;
+            let mut mls = Vec::new();
+            for i in 0..seq.len() {
+                if seq[i] == b'C' {
+                    if i + 1 < seq.len() && seq[i + 1] == b'G' {
+                        deltas.push(skip.to_string());
+                        mls.push(ml_val);
+                        skip = 0;
+                    } else {
+                        skip += 1;
+                    }
+                }
+            }
+            (format!("C+m?,{};", deltas.join(",")), mls)
+        };
+
+        let unit = b"ACGTCGATCGATCGTACGATCGTAGCTAGCATCGATCGTAGCTAGCATCGATCGTAGCTA";
+        let mut seq = Vec::with_capacity(unit.len() * 10);
+        for _ in 0..10 {
+            seq.extend_from_slice(unit);
+        }
+        let (org_mm, org_ml) = make_cpg_mm_ml(&seq, 10);
+        let (nuc_mm, nuc_ml) = make_cpg_mm_ml(&seq, 240);
+        let bam_path = dir.join("mix.bam");
+        write_synthetic_bam(
+            &bam_path,
+            &[
+                ("org_1", 4, &seq, Some(&org_mm), Some(&org_ml)),
+                ("nuc_1", 4, &seq, Some(&nuc_mm), Some(&nuc_ml)),
+                ("nuc_2", 4, &seq, Some(&nuc_mm), Some(&nuc_ml)),
+            ],
+        );
+
+        assert!(!bam_ingest_filter_active());
+        let outer = activate_bam_ingest_filter(Some(0.40), 5);
+        assert!(bam_ingest_filter_active());
+
+        let mut kept_filtered = Vec::new();
+        for_each_bam_rec(&bam_path, |r| kept_filtered.push(r.id)).unwrap();
+        assert_eq!(kept_filtered, vec![b"org_1".to_vec()]);
+        let (cnt_before, _) = bam_ingest_filtered_counts();
+        assert_eq!(cnt_before, 2);
+
+        {
+            let _suspend = suspend_bam_ingest_filter();
+            assert!(!bam_ingest_filter_active());
+            let mut kept_unfiltered = Vec::new();
+            for_each_bam_rec(&bam_path, |r| kept_unfiltered.push(r.id)).unwrap();
+            assert_eq!(kept_unfiltered.len(), 3);
+        }
+
+        // Restored after _suspend drops, without resetting filtered count.
+        assert!(bam_ingest_filter_active());
+        assert_eq!(current_bam_filter().max_cg_methylation, Some(0.40));
+        assert_eq!(bam_ingest_filtered_counts().0, 2);
+
+        let mut kept_resumed = Vec::new();
+        for_each_bam_rec(&bam_path, |r| kept_resumed.push(r.id)).unwrap();
+        assert_eq!(kept_resumed, vec![b"org_1".to_vec()]);
+        assert_eq!(bam_ingest_filtered_counts().0, 4);
+
+        drop(outer);
+        assert!(!bam_ingest_filter_active());
         let _ = fs::remove_dir_all(&dir);
     }
 }
