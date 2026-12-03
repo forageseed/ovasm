@@ -2944,6 +2944,26 @@ fn new_sequence_at_depth(depths: &mut [u32], own: f64) -> bool {
     let (mid, upper) = (q(0.5), q(0.75));
     (LEFTOVER_DEPTH.0 * own..=LEFTOVER_DEPTH.1 * own).contains(&mid) && upper <= ONE_COPY_SPREAD * mid
 }
+
+/// An extension that could add more sequence than the entire established
+/// target needs a tighter depth band. Local extensions can still use the
+/// ordinary band, which tolerates the depths of distinct mitochondrial circles.
+fn established_leftovers_at_depth(
+    depths: &mut [u32],
+    own: f64,
+    genomic_kmers: usize,
+    established_bases: u64,
+) -> bool {
+    if !new_sequence_at_depth(depths, own) {
+        return false;
+    }
+    if genomic_kmers as f64 * own <= established_bases as f64 {
+        return true;
+    }
+    let (median, upper) = depth_mid_upper(depths);
+    2 * u64::from(upper) <= 3 * u64::from(median)
+}
+
 /// Whether leftover `seq` stands at target `t`'s depth, the band `(lo, hi)`: judged by the
 /// sequence it would add, its k-mers the bait lacks, where the sketch samples enough of them
 /// (`LEFTOVER_NEW_MIN_SAMPLES`), else by the whole read. A leftover holds a block of the bait,
@@ -5752,8 +5772,10 @@ pub(crate) fn run_with_options_and_gate(
                             );
                         }
                         let solid = genomic;
-                        let at_depth = new_sequence_at_depth(&mut new_depths, own);
                         let outgrow = leftovers_outgrow_their_depth(solid, picked_bases, longest, own);
+                        let at_depth = outgrow && established_leftovers_at_depth(
+                            &mut new_depths, own, solid, res.recruited[t].bases,
+                        );
                         if outgrow && at_depth {
                             let (mid, upper) = depth_mid_upper(&new_depths);
                             let w = format!(
@@ -8976,6 +8998,29 @@ mod tests {
         // nucleus or more: always above the floor
         let (nuclear, target): (f64, f64) = (17.0, 51.0);
         assert!((nuclear / 2.0).max(MIN_GENOMIC_DEPTH) < LEFTOVER_DEPTH.0 * target);
+    }
+
+    #[test]
+    fn whole_target_scale_leftovers_need_a_tighter_depth_band() {
+        let depths = |median, upper| {
+            let mut sampled = vec![median; 24];
+            sampled.extend([upper; 16]);
+            sampled
+        };
+        let (own, established) = (1163.0, 147_742_185);
+        assert!(new_sequence_at_depth(&mut depths(1053, 1860), own));
+        assert!(!established_leftovers_at_depth(
+            &mut depths(1053, 1860), own, 135_344, established,
+        ));
+        assert!(established_leftovers_at_depth(
+            &mut depths(1053, 1860), own, 125_000, established,
+        ));
+        assert!(established_leftovers_at_depth(
+            &mut depths(1000, 1500), own, 135_344, established,
+        ));
+        assert!(!established_leftovers_at_depth(
+            &mut depths(1000, 1501), own, 135_344, established,
+        ));
     }
 
     #[test]
