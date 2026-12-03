@@ -20,9 +20,13 @@ appends the new run to its log.
 ## Repeat pairing evidence from original reads
 
 Run `ovasm check repeats --assembly <organelle-output> --reads <original.fastq.gz>
---out <report.json>` to examine exact two-copy repeats in the assembly's
+--out <report.json>` to examine two-copy repeats in the assembly's
 representative and candidate paths. The check finds repeats from 100 bp by
 default, including those within graph segments or across a circular origin.
+It joins nearby collinear exact matches across substitutions and extends
+their ends along the same ungapped alignment. The combined span may have
+at most 3% substitutions. `substitutions` counts the differing bases over
+`repeat_bp`.
 It measures the four possible flank pairings with single reads on both anchors.
 Reads compatible with both configurations are counted as ambiguous.
 
@@ -30,9 +34,9 @@ The report includes observed crossings, library-based expected crossings when
 the assembly graph provides a usable calibration, and the minority fraction.
 Where no reads cross, the fraction is unavailable. If just one pairing is
 observed, the report gives a one-sided 95% upper bound for the unobserved
-pairing. These are local read fractions. Exact copies with indistinguishable
-flanks remain unresolved. This check reads the assembly and writes the
-requested report.
+pairing. These are local read fractions. Copies with indistinguishable flanks
+remain unresolved. Run this check to obtain separate evidence for repeats
+that the assembly graph missed. The command writes only the requested report.
 
 ## Assessment written by the assembly
 
