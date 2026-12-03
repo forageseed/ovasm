@@ -20,7 +20,7 @@ The default minimum translation is 80 amino acids. Use `--min-protein-orf` to in
 Format 3 replaces `protein` with `protein_profiles`. A profile is keyed by `landplants`, `metazoa` or `fungi` and holds its `families`, a `default_genetic_code`, the allowed `genetic_codes`, and optionally a set of `core_families` per organelle. A profile stores one set of peptide representatives. All allowed tables can use that set. Pick the organism's profile explicitly, and override the table when the mitochondrial annotation calls for it.
 
 ```shell
-ovasm seedlib detect --library seeddb/cross-kingdom-motifs.v4.ovseed.json \
+ovasm seedlib detect --library seeddb/full-eukaryota.ovseed \
   --reads vertebrate.fastq.gz --profile hifi --detector protein \
   --lineage metazoa --genetic-code 2 --out family-detection
 ```
@@ -41,10 +41,10 @@ The CLR matcher translates both strands. A pair requires two non-overlapping mot
 
 Three detectors can be compared on one CLR input. `dna` with `--method gapped` uses the DNA windows. `cross-frame-protein` uses the motif pairs. `combined` scans both on the same input pass and gives extra weight when both support the same organelle on one read. Competing protein targets at overlapping loci do not vote independently. Across distinct loci, a tied top score or a search limit leaves the read unassigned.
 
-Use `seeddb/cross-kingdom-motifs.v4.ovseed.json` for short motif and combined detection, or for v4 first-round bait. Both pack builders read `data/lineage_panels.excluded_genera.txt` and combine it with explicit `--exclude-genus` options. Repeated `--dna-library` options add audited DNA panels. The build records excluded genera, source fingerprints, and the retained DNA donor genera. Shared-core motifs are screened against nuclear proteins and the other organelle so overlapping annotations of the same mitochondrial locus can support source identification.
+Use `seeddb/full-eukaryota.ovseed` for short motif and combined detection, or for v4 first-round bait. Both pack builders read `data/lineage_panels.excluded_genera.txt` and combine it with explicit `--exclude-genus` options. Repeated `--dna-library` options add audited DNA panels. The build records excluded genera, source fingerprints, and the retained DNA donor genera. Shared-core motifs are screened against nuclear proteins and the other organelle so overlapping annotations of the same mitochondrial locus can support source identification.
 
 ```shell
-ovasm seedlib detect --library seeddb/cross-kingdom-motifs.v4.ovseed.json --reads clr.fastq.gz \
+ovasm seedlib detect --library seeddb/full-eukaryota.ovseed --reads clr.fastq.gz \
   --profile clr --detector combined --lineage landplants --out clr-detection
 ```
 
@@ -67,7 +67,7 @@ A profile with a declared core can stop the prescan at a batch boundary after ev
 With explicit v4 plant HiFi bait, an exhausted prescan and a nuclear k-mer depth estimate of 1–2 permit a final check of partial mitochondrial matches. Each retained read matches the exported original header and sequence, passes the ordinary hit-rate and low-complexity rules, has at least 60% mitochondrial bait coverage, and has two separate reliable gene-family loci within mitochondrial bait blocks. Competing bait blocks and explicit source exclusions still apply. These records join the final assembly pool subject to the normal output limits. The report links their evidence in `recruit/ovseed-shallow-mitochondrion.jsonl`, and their original bases and qualities are preserved. Recruitment finishes before those records join the output. The remaining partial pool is available to the existing graph-end rescue.
 
 ```shell
-ovasm seedlib prepare --ovseed seeddb/cross-kingdom-motifs.v4.ovseed.json \
+ovasm seedlib prepare --ovseed seeddb/full-eukaryota.ovseed \
   --reads reads.fastq.gz --profile hifi --lineage landplants \
   --organelle plastid --out inspect-ovseed-bait
 ```
@@ -82,7 +82,7 @@ Build the v5 guard pack with the existing eukaryotic pack and the accessioned ba
 
 ~~~sh
 python scripts/add_ovseed_bacterial_decoys.py \
-  --base seeddb/full-eukaryota.v5.ovseed.json \
+  --base full-eukaryota.base.ovseed \
   --genbank NC_003047.1.gb NC_008380.1.gb NC_004463.1.gb NC_002947.4.gb \
   --out seeddb/full-eukaryota.ovseed \
   --provenance bacterial-decoy-accessions.tsv
