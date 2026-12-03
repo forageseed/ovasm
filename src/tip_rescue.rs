@@ -282,56 +282,66 @@ pub fn collect_prioritized(
         let mut taken: Vec<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
         while !frontier.is_empty() && rescue.rounds < MAX_ROUNDS && !rescue.capped {
             rescue.rounds += 1;
-            let mut round: Vec<(usize, Vec<u8>, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+            let round_start = taken.len();
             let mut reader = needletail::parse_fastx_file(pool)
                 .with_context(|| format!("cannot read {}", pool.display()))?;
-            let mut chunk: Vec<(usize, Vec<u8>, Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(CHUNK);
+            let mut chunk = Vec::with_capacity(CHUNK);
             let mut i = 0usize;
-            let scan = |chunk: &mut Vec<(usize, Vec<u8>, Vec<u8>, Option<Vec<u8>>)>,
-                            round: &mut Vec<(usize, Vec<u8>, Vec<u8>, Option<Vec<u8>>)>| {
+            while !rescue.capped {
+                while chunk.len() < CHUNK {
+                    let Some(rec) = reader.next() else { break };
+                    let rec = rec.context("bad record in the NUMT candidate pool")?;
+                    if !taken_idx.contains(&i) {
+                        chunk.push((i, rec.id().to_vec(), rec.seq().to_vec(), rec.qual().map(<[u8]>::to_vec)));
+                    }
+                    i += 1;
+                }
+                if chunk.is_empty() {
+                    break;
+                }
                 let hits: Vec<bool> = chunk
                     .par_iter()
-                    .map(|r| shared(&r.2, &frontier) >= MIN_SHARED)
+                    .map(|(_, _, seq, _)| shared(seq, &frontier) >= MIN_SHARED)
                     .collect();
-                for (r, h) in chunk.drain(..).zip(hits) {
-                    if h {
-                        round.push(r);
+                // Admit hits in pool order. The budget keeps the prefix even
+                // when a later, shorter hit would fit in the remaining bases.
+                for ((idx, id, seq, qual), hit) in chunk.drain(..).zip(hits) {
+                    if !hit {
+                        continue;
                     }
-                }
-            };
-            while let Some(rec) = reader.next() {
-                let rec = rec.context("bad record in the NUMT candidate pool")?;
-                if !taken_idx.contains(&i) {
-                    chunk.push((i, rec.id().to_vec(), rec.seq().to_vec(), rec.qual().map(<[u8]>::to_vec)));
-                    if chunk.len() == CHUNK {
-                        scan(&mut chunk, &mut round);
+                    if rescue.bases + seq.len() as u64 > max_bases {
+                        rescue.capped = true;
+                        break;
                     }
+                    rescue.bases += seq.len() as u64;
+                    rescue.reads += 1;
+                    taken_idx.insert(idx);
+                    taken.push((id, seq, qual));
                 }
-                i += 1;
             }
-            scan(&mut chunk, &mut round);
-            if round.is_empty() {
+            if rescue.capped {
+                // Retain input error checking without storing or matching the
+                // rest of a pool whose rescue already reached its budget.
+                while let Some(rec) = reader.next() {
+                    rec.context("bad record in the NUMT candidate pool")?;
+                }
+                break;
+            }
+            if taken.len() == round_start || rescue.rounds == MAX_ROUNDS {
                 break;
             }
             let support = nuclear_depth
                 .map_or(MIN_SUPPORT, |d| MIN_SUPPORT.max((SUPPORT_NUCLEAR_FOLD * d).floor() as u32 + 1));
             let mut held: FxHashMap<u64, u32> = FxHashMap::default();
-            for (idx, id, seq, qual) in round {
-                if rescue.bases + seq.len() as u64 > max_bases {
-                    rescue.capped = true;
-                    break;
-                }
-                rescue.bases += seq.len() as u64;
-                rescue.reads += 1;
-                taken_idx.insert(idx);
-                let novel: FxHashSet<u64> = CanonicalKmers::new(&seq, RESCUE_K)
+            // Count new frontier words only after a round that can be extended.
+            for (_, seq, _) in &taken[round_start..] {
+                let novel: FxHashSet<u64> = CanonicalKmers::new(seq, RESCUE_K)
                     .map(|(_, km)| km)
                     .filter(|km| !graph.contains(km))
                     .collect();
                 for km in novel {
                     *held.entry(km).or_insert(0) += 1;
                 }
-                taken.push((id, seq, qual));
             }
             let mut grown: FxHashSet<u64> =
                 held.into_iter().filter(|h| h.1 >= support).map(|h| h.0).collect();
@@ -459,6 +469,30 @@ mod tests {
         let none = collect(&g, &p, &[], None, None, &o, u64::MAX).unwrap();
         assert_eq!((none.open_ends, none.reads), (0, 0));
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cap_keeps_the_same_pool_prefix_across_scan_chunks() {
+        let anchor = dna(1300, 123);
+        let longer = [&anchor[..], &dna(700, 456)].concat();
+        let mut reads = vec![anchor.as_slice(); CHUNK];
+        // The longer hit would overflow the budget; the following hit would
+        // fit, but it comes after the first overflow.
+        reads.extend([longer.as_slice(), &anchor[..1100]]);
+        let dir = std::env::temp_dir().join(format!("ovasm-tip-cap-order-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (g, p, o) = (dir.join("a.gfa"), dir.join("pool.fq"), dir.join("out.fq"));
+        fs::write(&g, format!("H\tVN:Z:1.0\nS\tu0\t{}\n", String::from_utf8_lossy(&anchor))).unwrap();
+        fs::write(&p, fastq(&reads)).unwrap();
+
+        let cap = (CHUNK * anchor.len() + 1100) as u64;
+        let result = collect(&g, &p, &[], None, None, &o, cap).unwrap();
+        assert!(result.capped);
+        assert_eq!(result.rounds, 1);
+        assert_eq!(result.reads, CHUNK);
+        assert_eq!(result.bases, (CHUNK * anchor.len()) as u64);
+        assert_eq!(fs::read_to_string(&o).unwrap(), fastq(&reads[..CHUNK]));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
