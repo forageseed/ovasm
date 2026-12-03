@@ -80,6 +80,43 @@ fn tigs(path: &Path, out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
+fn pooled(assembly: &Path, report: &Value, out: &mut impl Write) -> io::Result<()> {
+    let Some(bubbles) = report["bubbles"].as_array() else { return Ok(()) };
+    writeln!(out, "\nPooled or heteroplasmic reads")?;
+    writeln!(out, "WARNING: {}", text(&report["interpretation"]))?;
+    writeln!(out, "{}", text(&report["read_policy"]))?;
+    writeln!(out, "Allelic bubbles\t{}", bubbles.len())?;
+    writeln!(out, "Density per 100 kb of pre-clean unitigs\t{}", text(&report["bubbles_per_100kb"]))?;
+    writeln!(out, "Total variable bases\t{}", text(&report["total_variant_span_bp"]))?;
+    writeln!(out, "Bubble\tEntrance\tExit\tAllele 1\tAllele 2\tDepth 1\tDepth 2\tMinor fraction")?;
+    for (i, row) in bubbles.iter().enumerate() {
+        writeln!(out, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", i + 1, text(&row["entrance"]),
+            text(&row["exit"]), text(&row["alleles"][0]), text(&row["alleles"][1]),
+            text(&row["allele_depths"][0]), text(&row["allele_depths"][1]), text(&row["minor_fraction"]))?;
+    }
+    if let Some(blocks) = report["phase_blocks"].as_array().filter(|items| !items.is_empty()) {
+        const NAME: &str = "pooled-haplotypes.fasta";
+        let mut fasta = BufWriter::new(File::create(assembly.join(NAME))?);
+        for (index, block) in blocks.iter().enumerate() {
+            for haplotype in ["primary", "secondary"] {
+                let sequence = block[haplotype]["sequence"].as_str().unwrap_or_default().as_bytes();
+                writeln!(fasta, ">pooled.block{}.{} length={} closed_graph={}",
+                    index + 1, haplotype, sequence.len(), text(&block["closed_graph"]))?;
+                for line in sequence.chunks(80) {
+                    fasta.write_all(line)?;
+                    fasta.write_all(b"\n")?;
+                }
+            }
+        }
+        fasta.flush()?;
+        writeln!(out, "Read-backed phase blocks\t{} ({NAME}; original read witnesses in assembly.json)", blocks.len())?;
+        if report["unphased_polishing_skipped"].as_bool() == Some(true) {
+            writeln!(out, "Unphased consensus edits skipped to preserve linked alleles.")?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn write(dir: &Path, run: &Value) -> io::Result<()> {
     let mut out = BufWriter::new(File::create(dir.join(NAME))?);
     writeln!(out, "OVASM organelle assembly report")?;
@@ -140,6 +177,7 @@ pub(crate) fn write(dir: &Path, run: &Value) -> io::Result<()> {
             let summary = optional_json(&assembly.join("summary.json"));
             let solve = optional_json(&assembly.join("linearization.json"));
             let assessment = optional_json(&assembly.join("assessment.json"));
+            pooled(&assembly, &summary["pooled_or_heteroplasmic"], &mut out)?;
             writeln!(out, "Assembly k\t{}", text(&organelle["k"]))?;
             if let Some(depth) = assessment["depth"]["single_copy_depth"].as_f64() {
                 writeln!(out, "Single-copy graph k-mer depth\t{depth:.3}")?;

@@ -220,6 +220,9 @@ enum OvseedProfile {
 
 #[derive(clap::Args)]
 pub struct LongOptions {
+    /// Use R10 original reads to phase clusters of allelic bubbles in the corrected-read graph.
+    #[arg(long)]
+    resolve_pooled_haplotypes: bool,
     /// Organelle to assemble; `both` recruits once and assembles each into <out>/<organelle>/.
     #[arg(long, value_enum)]
     organelle: OrganelleChoice,
@@ -2645,7 +2648,15 @@ fn assemble(
         )?,
     };
     log(&format!("assembling the corrected {organelle} reads from k {assemble_k}"));
-    let mut summary = pipeline::run(&pipeline::RunConfig {
+    let phase = if o.resolve_pooled_haplotypes && used_r10 {
+        crate::assemble::PooledPhaseInput::R10(&r.raw)
+    } else {
+        if o.resolve_pooled_haplotypes {
+            log("read-backed pooled resolution requires R10 correction; graph diagnosis remains available");
+        }
+        crate::assemble::PooledPhaseInput::Off
+    };
+    let mut summary = pipeline::run_with_pooled(&pipeline::RunConfig {
         reads: vec![r.corrected.clone()],
         high_error: high_error.is_some(),
         organelle: organelle_choice,
@@ -2696,7 +2707,7 @@ fn assemble(
         shared_depth_gate: None,
         shared_replay: None,
         placeholder_recruit_qualities: false,
-    })?;
+    }, phase)?;
     // homopolymer runs from the reads (see `hp_polish`): the molecules the stages wrote are kept
     // beside as molecules.unpolished.fasta. With short reads of the sample (`run hybrid`) those
     // judge the runs: they read homopolymers right, and the hybrid correction has already set
@@ -2737,6 +2748,9 @@ fn assemble(
     } else {
         Value::Null
     };
+    if o.resolve_pooled_haplotypes && used_r10 && molecules.exists() {
+        crate::pooled_phase::resolve_molecules(dir, &molecules, &r.raw, true, &mut summary)?;
+    }
     let mut short_evidence = Value::Null;
     if let Some(sr) = r.short["reads"].as_str() {
         let sr = PathBuf::from(sr);

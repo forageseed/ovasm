@@ -283,7 +283,7 @@ pub(crate) fn write_json(path: &Path, value: &Value) -> Result<()> {
         .with_context(|| format!("cannot write {}", path.display()))
 }
 
-fn path_str(p: &Path) -> String {
+pub(crate) fn path_str(p: &Path) -> String {
     p.display().to_string()
 }
 
@@ -740,6 +740,7 @@ struct GraphAttempts<'a> {
     /// `assemble graph --depth-reference` (`RunConfig::depth_reference`).
     depth_reference: Option<&'a Path>,
     experimental_deep_bubble_fraction: Option<f64>,
+    pooled_phase: crate::assemble::PooledPhaseInput<'a>,
     /// `solve linearize --master-circle` (`master_circle_rule`).
     master_circle: bool,
     rescued_repeat_copies: bool,
@@ -913,6 +914,12 @@ impl Attempts for GraphAttempts<'_> {
         }
         if let Some(fraction) = self.experimental_deep_bubble_fraction {
             asm = asm.opt("--experimental-deep-bubble-fraction", fraction.to_string());
+        }
+        if self.pooled_phase.enabled() {
+            asm = asm.arg("--resolve-pooled-haplotypes");
+            if let crate::assemble::PooledPhaseInput::R10(originals) = self.pooled_phase {
+                asm = asm.each("--pooled-r10-reads", originals);
+            }
         }
         if let Some(k) = k {
             asm = asm.opt("--k", k.to_string());
@@ -3265,6 +3272,7 @@ fn try_local_k_stepdown_close(
             nuclear_share: None,
             depth_reference: None,
             experimental_deep_bubble_fraction: None,
+            pooled_phase: Default::default(),
             master_circle: false,
             rescued_repeat_copies: false,
             finished_plastid_words: None,
@@ -3538,6 +3546,7 @@ fn rescue_autonomous_closed_circles(
         nuclear_share: None,
         depth_reference: None,
         experimental_deep_bubble_fraction: None,
+        pooled_phase: Default::default(),
         master_circle: false,
         rescued_repeat_copies: false,
         finished_plastid_words: None,
@@ -5007,6 +5016,7 @@ fn shallow_gate_retry(
     organelle: &'static str,
     sr_min_graph_bases: Option<u64>,
     experimental_deep_bubble_fraction: Option<f64>,
+    pooled_phase: crate::assemble::PooledPhaseInput<'_>,
 ) -> Result<Value> {
     let attempt = |dir: &Path, fold: Option<f64>| -> Result<Value> {
         let mut c = cfg.clone();
@@ -5022,7 +5032,7 @@ fn shallow_gate_retry(
         let mut plastid_bait = crate::graph_end_addback::Words::default();
         let mut recruited = recruit_all(&c, &[organelle], &mut files, &mut gate, &mut plastid_bait)?;
         let r = recruited.remove(organelle).expect("one entry per organelle")?;
-        assemble_organelle(&c, organelle, &r, &c.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, &[], gate.as_deref(), None, None)
+        assemble_organelle(&c, organelle, &r, &c.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, pooled_phase, &[], gate.as_deref(), None, None)
     };
     let mut open = 0;
     let mut skipped = false;
@@ -5350,6 +5360,7 @@ fn assemble_organelle(
     mut files: BTreeMap<String, String>,
     sr_min_graph_bases: Option<u64>,
     experimental_deep_bubble_fraction: Option<f64>,
+    pooled_phase: crate::assemble::PooledPhaseInput<'_>,
     other_reads: &[PathBuf],
     shared_gate: Option<&crate::seedfree::DepthGate>,
     finished_plastid: Option<&FinishedPlastid<'_>>,
@@ -5432,6 +5443,7 @@ fn assemble_organelle(
             .or_else(|| cfg.seeds.get(organelle).and_then(|v| v.first()))
             .map(PathBuf::as_path),
         experimental_deep_bubble_fraction,
+        pooled_phase,
         master_circle: master_circle_rule(cfg, organelle),
         rescued_repeat_copies: false,
         finished_plastid_words: finished_plastid.map(|pt| &pt.words).or(recruited_plastid_words.as_ref()),
@@ -5796,6 +5808,9 @@ fn assemble_organelle(
         bail!("no k gave the {organelle} reads an assembly graph (every node under the threshold)");
     }
     let assembly = read_json(&dir.join("assembly.json"))?;
+    let has_pooled_phases = assembly["pooled_or_heteroplasmic"]["phase_blocks"]
+        .as_array()
+        .is_some_and(|blocks| !blocks.is_empty());
     let evidence = read_json(&dir.join("evidence.json"))?;
     let mut linear = read_json(&dir.join("linearization.json"))?;
     if cfg.recover_mito_paths {
@@ -5847,7 +5862,9 @@ fn assemble_organelle(
     // by the model on a tie or a split.
     // a single molecule's gap between the ends of its longest anchor, from the reads across it
     // where the graph laid it otherwise (`span_fill`); before the polish, which then sees it
-    let span_fill = if cfg.read_type == ReadType::Hifi && dir.join("molecules.fasta").exists() {
+    // The legacy edits vote on spans independently. On a resolved pool that
+    // could replace a phased allele with a different individual's allele.
+    let span_fill = if !has_pooled_phases && cfg.read_type == ReadType::Hifi && dir.join("molecules.fasta").exists() {
         let span_guard = StageGuard::start("span_fill");
         let anchors = crate::span_fill::anchors_of(&graph, &linear)?;
         let molecules_fa = dir.join("molecules.fasta");
@@ -5880,7 +5897,7 @@ fn assemble_organelle(
     } else {
         None
     };
-    let homopolymer_polish = if cfg.read_type == ReadType::Hifi
+    let homopolymer_polish = if !has_pooled_phases && cfg.read_type == ReadType::Hifi
         && (assembly["uncorrected_shallow"].as_bool() == Some(true)
             || (assembly["corrected_reads"].is_string()
                 && assembly["node_depth"].as_f64().is_some_and(|d| d < SHALLOW_CORRECTED_MAX_DEPTH)))
@@ -5926,7 +5943,7 @@ fn assemble_organelle(
     };
     // stretches most of the reads hold otherwise (`tile_polish`): a low-count path through a short
     // repeat at a fallback k or node threshold, which neither of the above sees
-    let tile_polish = if cfg.read_type == ReadType::Hifi && dir.join("molecules.fasta").exists() {
+    let tile_polish = if !has_pooled_phases && cfg.read_type == ReadType::Hifi && dir.join("molecules.fasta").exists() {
         let tile_guard = StageGuard::start("tile_polish");
         let molecules_fa = dir.join("molecules.fasta");
         let before = dir.join("molecules.pretile.fasta");
@@ -6331,6 +6348,20 @@ fn assemble_organelle(
     }
     report["status"] = json!(status);
     report["status_reason"] = json!(status_reason);
+    if let Some(pooled) = assembly.get("pooled_or_heteroplasmic") {
+        log("allelic bubbles suggest pooled or heteroplasmic reads; see assembly-report.txt");
+        report["pooled_or_heteroplasmic"] = pooled.clone();
+        if has_pooled_phases {
+            report["pooled_or_heteroplasmic"]["unphased_polishing_skipped"] = json!(true);
+        }
+    }
+    if matches!(pooled_phase, crate::assemble::PooledPhaseInput::HiFi(_))
+        && status == "assembled"
+        && fasta.is_file()
+        && !recruited.reads.is_empty()
+    {
+        crate::pooled_phase::resolve_molecules(dir, &fasta, &recruited.reads, false, &mut report)?;
+    }
     let timing = overall_guard.finish();
     report["elapsed_seconds"] = json!(timing.elapsed_seconds);
     report["cpu_seconds"] = json!(timing.cpu_seconds);
@@ -6555,7 +6586,11 @@ fn validate(cfg: &RunConfig) -> Result<()> {
 /// that is `{"organelles": {name: summary or {"error": ...}}}` and each organelle's own
 /// summary is in its directory.
 pub fn run(cfg: &RunConfig) -> Result<Value> {
-    let mut report = run_with_sr_evidence_floor(cfg, None)?;
+    run_with_pooled(cfg, crate::assemble::PooledPhaseInput::Off)
+}
+
+pub(crate) fn run_with_pooled(cfg: &RunConfig, phase: crate::assemble::PooledPhaseInput<'_>) -> Result<Value> {
+    let mut report = run_assembly(cfg, None, None, phase)?;
     withhold_failed(&cfg.out, &mut report)?;
     Ok(report)
 }
@@ -6575,6 +6610,15 @@ impl Drop for RetainedReplayCache {
 }
 
 pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_bases: Option<u64>, experimental_deep_bubble_fraction: Option<f64>) -> Result<Value> {
+    run_assembly(cfg, sr_min_graph_bases, experimental_deep_bubble_fraction, crate::assemble::PooledPhaseInput::Off)
+}
+
+fn run_assembly(
+    cfg: &RunConfig,
+    sr_min_graph_bases: Option<u64>,
+    experimental_deep_bubble_fraction: Option<f64>,
+    pooled_phase: crate::assemble::PooledPhaseInput<'_>,
+) -> Result<Value> {
     if let Some(f) = experimental_deep_bubble_fraction {
         if cfg.read_type != ReadType::Sr || !(f > 0.0 && f <= 1.0) { bail!("experimental deep bubble fraction requires short reads and a value in (0, 1]"); }
     }
@@ -6612,7 +6656,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
     };
     if let [organelle] = organelles {
         if shallow_retry_applies(cfg) {
-            let report = shallow_gate_retry(cfg, organelle, sr_min_graph_bases, experimental_deep_bubble_fraction);
+            let report = shallow_gate_retry(cfg, organelle, sr_min_graph_bases, experimental_deep_bubble_fraction, pooled_phase);
             if report.is_ok() {
                 pipeline_guard.finish();
             }
@@ -6668,7 +6712,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
         let r = recruited
             .remove(organelle)
             .expect("one entry per organelle")?;
-        let report = assemble_organelle(cfg, organelle, &r, &cfg.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, &[], shared_gate.as_deref(), None, retained_replay_dir.as_deref());
+        let report = assemble_organelle(cfg, organelle, &r, &cfg.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, pooled_phase, &[], shared_gate.as_deref(), None, retained_replay_dir.as_deref());
         if report.is_ok() {
             pipeline_guard.finish();
         }
@@ -6692,7 +6736,7 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
             .remove(organelle)
             .expect("one entry per organelle")
             .and_then(|r| {
-                assemble_organelle(cfg, organelle, &r, &cfg.out.join(organelle), files.clone(), sr_min_graph_bases, experimental_deep_bubble_fraction, &other_reads, shared_gate.as_deref(), finished_plastid.as_ref(), retained_replay_dir.as_deref())
+                assemble_organelle(cfg, organelle, &r, &cfg.out.join(organelle), files.clone(), sr_min_graph_bases, experimental_deep_bubble_fraction, pooled_phase, &other_reads, shared_gate.as_deref(), finished_plastid.as_ref(), retained_replay_dir.as_deref())
             });
         match result {
             Ok(report) => {
@@ -7562,7 +7606,7 @@ mod tests {
         let test_profiles = std::cell::RefCell::new(Vec::new());
         let mut attempts = GraphAttempts {reads: &reads, read_context: None, dir: &dir,
             read_type: ReadType::Hifi, filter: None, nuclear_share: None, depth_reference: None,
-            experimental_deep_bubble_fraction: None, master_circle: true, rescued_repeat_copies: false, high_error: false, finished_plastid_words: None, tip_recovery_plastid: None, profiles: &test_profiles, unitig_cap: None};
+            experimental_deep_bubble_fraction: None, pooled_phase: Default::default(), master_circle: true, rescued_repeat_copies: false, high_error: false, finished_plastid_words: None, tip_recovery_plastid: None, profiles: &test_profiles, unitig_cap: None};
         let mol = dir.join("molecules.fasta");
         let iso = crate::linearize::isoform_fasta_path(&mol);
         assert!(ATTEMPT_FILES.contains(&iso.file_name().unwrap().to_str().unwrap()));
@@ -7593,7 +7637,7 @@ mod tests {
         let reads=Vec::new();
         let test_profiles=std::cell::RefCell::new(Vec::new());
         let mut attempts=GraphAttempts {reads:&reads,read_context:None,dir:&dir,
-            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,master_circle:false,rescued_repeat_copies:false,high_error:false,finished_plastid_words:None,tip_recovery_plastid:None,profiles:&test_profiles,unitig_cap:None};
+            read_type:ReadType::Hifi,filter:None,nuclear_share:None,depth_reference:None,experimental_deep_bubble_fraction:None,pooled_phase:Default::default(),master_circle:false,rescued_repeat_copies:false,high_error:false,finished_plastid_words:None,tip_recovery_plastid:None,profiles:&test_profiles,unitig_cap:None};
         // Restoring a retry must restore its family, including the absence of one.
         let family=dir.join("molecules.configurations.fasta");
         fs::write(&family,"best family").unwrap();
@@ -8641,7 +8685,7 @@ mod tests {
             discovered: true,
             recruitment: Value::Null,
         };
-        let s = assemble_organelle(&cfg, "mitochondrion", &recruited, &cfg.out, BTreeMap::new(), None, None, &[], None, None, None)
+        let s = assemble_organelle(&cfg, "mitochondrion", &recruited, &cfg.out, BTreeMap::new(), None, None, Default::default(), &[], None, None, None)
             .unwrap();
         let filter = &s["component_filter"];
         assert_eq!(filter["kept_components"], json!(1), "{filter}");

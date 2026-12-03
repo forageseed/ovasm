@@ -44,6 +44,7 @@ mod pan_posterior;
 mod panel;
 mod phase;
 mod plastid_layout;
+mod pooled_phase;
 mod protein_seed;
 mod pipeline;
 mod primary;
@@ -840,6 +841,9 @@ fn identify(args: IdentifyArgs) -> Result<()> {
 
 #[derive(clap::Args)]
 struct RunArgs {
+    /// Use original long reads to select coherent pooled haplotypes within supported phase blocks.
+    #[arg(long)]
+    resolve_pooled_haplotypes: bool,
     /// Reads: FASTQ/FASTA, optionally .gz; several files after one -i, or -i repeated.
     ///
     /// Read files (FASTQ/FASTA, optionally .gz); repeat for several.
@@ -1514,7 +1518,12 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
     let out = args.out.clone();
     let json_out = args.json;
     let keep_intermediates = args.keep_intermediates;
-    let report = pipeline::run(&pipeline::RunConfig {
+    let phase = if args.resolve_pooled_haplotypes && args.read_type == pipeline::ReadType::Hifi {
+        assemble::PooledPhaseInput::HiFi(&[])
+    } else {
+        assemble::PooledPhaseInput::Off
+    };
+    let report = pipeline::run_with_pooled(&pipeline::RunConfig {
         reads: args.reads,
         high_error: false,
         organelle: args.organelle,
@@ -1564,7 +1573,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
         shared_depth_gate,
         shared_replay: shared_replay.clone(),
         placeholder_recruit_qualities: args.placeholder_qualities && !args.keep_recruit_qualities,
-    });
+    }, phase);
     if report.is_ok() {
         if let Some(cell) = &shared_replay {
             if let Ok(mut guard) = cell.lock() {
@@ -1724,6 +1733,12 @@ fn correct(args: CorrectArgs) -> Result<()> {
 
 #[derive(clap::Args)]
 struct AssembleArgs {
+    /// Select locally coherent haplotype branches using independent original reads.
+    #[arg(long, conflicts_with = "cleaning_audit_only")]
+    resolve_pooled_haplotypes: bool,
+    /// R10 original reads for phasing a base graph assembled from corrected reads.
+    #[arg(long = "pooled-r10-reads", requires = "resolve_pooled_haplotypes", hide = true)]
+    pooled_r10_reads: Vec<PathBuf>,
     /// Record cleaning proposals without deleting unitigs (diagnostic, default off).
     #[arg(long)]
     cleaning_audit_only: bool,
@@ -1829,7 +1844,16 @@ fn assemble_with_mtpt(args: AssembleArgs, mtpt: Option<&graph_end_addback::MtptR
         assemble::Coordinates::Bases
     };
     let automatic_k = args.k.is_none() && args.s != 0;
-    let report = assemble::run_engine(
+    let raw_hifi = (args.resolve_pooled_haplotypes && args.pooled_r10_reads.is_empty())
+        .then(|| args.reads.clone());
+    let phase = if let Some(reads) = &raw_hifi {
+        assemble::PooledPhaseInput::HiFi(reads)
+    } else if args.resolve_pooled_haplotypes {
+        assemble::PooledPhaseInput::R10(&args.pooled_r10_reads)
+    } else {
+        assemble::PooledPhaseInput::Off
+    };
+    let report = assemble::run_engine_with_pooled(
         args.reads,
         assemble::EngineParams {
             cleaning_audit_only: args.cleaning_audit_only,
@@ -1847,6 +1871,7 @@ fn assemble_with_mtpt(args: AssembleArgs, mtpt: Option<&graph_end_addback::MtptR
         },
         &args.out,
         &args.out_json,
+        phase,
     )?;
     let r = match report {
         assemble::EngineReport::HomopolymerRuns(r) => {

@@ -1648,6 +1648,12 @@ fn sites_compatible(
             g[su as usize][sv as usize] += 1;
         }
     }
+    four_gamete_link(g)
+}
+
+/// Shared by R10 correction and phased assembly bubbles. An edge needs both
+/// complementary pairs and little support for the opposite pairing.
+pub(crate) fn four_gamete_link(g: [[u32; 2]; 2]) -> Option<(i32, bool)> {
     let n_span = g[0][0] + g[0][1] + g[1][0] + g[1][1];
     if n_span < 6 {
         return None;
