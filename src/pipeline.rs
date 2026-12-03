@@ -5377,8 +5377,10 @@ fn assemble_organelle(
         master_circle: master_circle_rule(cfg, organelle),
         rescued_repeat_copies: false,
         finished_plastid_words: finished_plastid.map(|pt| &pt.words).or(recruited_plastid_words.as_ref()),
+        // Methylation profiles use the original graph-cleaning target. The indexed tip
+        // protection is for the optional mitochondrial assembly path without profiling.
         tip_recovery_plastid: finished_plastid
-            .filter(|_| cfg.recover_mito_paths && organelle == "mitochondrion")
+            .filter(|_| cfg.recover_mito_paths && !cfg.methylation && organelle == "mitochondrion")
             .map(|pt| pt.molecules_path.as_path()),
         profiles: &attempt_profiles,
         unitig_cap: None,
