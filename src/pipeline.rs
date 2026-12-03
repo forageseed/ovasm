@@ -535,9 +535,20 @@ fn sr_ladder_with_evidence_floor(a: &mut impl Attempts, floor: Option<u64>, clos
     // 1,717 bp (no piece), neither accepted, and k 55 was kept for its fewer pieces, though both
     // graphs held 99% of the mitochondrion.
     let held = |o: &Outcome| if o.accepted() { floor } else { o.molecule_bases.min(floor) };
+    // Different k values spell different lengths at repeats and open ends. In a pan
+    // mitochondrial assembly, give a graph at least 95% of the read-covered reference
+    // span full credit when its accepted molecules reach the full span in total length.
+    // A slightly longer graph should not outrank an assembly that delivers fewer pieces.
+    let covered = |o: &Outcome| {
+        if !closed && o.accepted() && o.total_length >= floor - floor / 20 && o.molecule_bases >= floor {
+            floor
+        } else {
+            o.total_length.min(floor)
+        }
+    };
     let better = |o: &Outcome, b: &Outcome| {
-        (qualifies(o), o.accepted(), o.total_length.min(floor), held(o), std::cmp::Reverse(o.pieces), std::cmp::Reverse(if closed { o.open_ends } else { 0 }), o.molecule_bases, o.k)
-            > (qualifies(b), b.accepted(), b.total_length.min(floor), held(b), std::cmp::Reverse(b.pieces), std::cmp::Reverse(if closed { b.open_ends } else { 0 }), b.molecule_bases, b.k)
+        (qualifies(o), o.accepted(), covered(o), held(o), std::cmp::Reverse(o.pieces), std::cmp::Reverse(if closed { o.open_ends } else { 0 }), o.molecule_bases, o.k)
+            > (qualifies(b), b.accepted(), covered(b), held(b), std::cmp::Reverse(b.pieces), std::cmp::Reverse(if closed { b.open_ends } else { 0 }), b.molecule_bases, b.k)
     };
     let mut tried: Vec<Outcome> = Vec::new();
     let mut best = 0usize;
@@ -5810,7 +5821,11 @@ fn assemble_organelle(
     if let Some(floor) = sr_min_graph_bases {
         write_json(&dir.join("pan_retry_floor.json"), &json!({
             "floor_bases": floor, "chosen": ladder.chosen, "accepted": ladder.accepted,
-            "basis": "uniquely placed reference bases covered by complete target reads: an attempt qualifies at half of them and attempts are ranked by how many of them their graph holds; a retry guard, not a genome size, proof of origin or completeness",
+            "basis": if organelle == "mitochondrion" {
+                "acceptance requires a graph holding at least half the reference span covered by complete target reads; full ranking credit at 95% graph span also requires accepted molecules with total length at least the full span"
+            } else {
+                "uniquely placed reference bases covered by complete target reads: an attempt qualifies at half of them and attempts are ranked by how many of them their graph holds; a retry guard, not a genome size, proof of origin or completeness"
+            },
             "attempts": ladder.tried.iter().map(|o| json!({"k": o.k, "graph_bases": o.total_length,
                 "molecules": o.molecules, "molecule_bases": o.molecule_bases,
                 "passes_floor": o.total_length >= floor / 2})).collect::<Vec<_>>(),
@@ -8051,6 +8066,13 @@ mod tests {
         let mut e = Sized { outcomes: rice715, calls: vec![] };
         let r = sr_ladder_with_evidence_floor(&mut e, Some(357_616), false).unwrap();
         assert!(r.accepted);
+        assert_eq!(r.result().k, 99);
+        // A shorter k can inflate the graph while producing less sequence in many
+        // more fragments. The read-covered pan span is 372,097 bp.
+        let hp436 = vec![o(127, 357_399, 21, 355_308), o(99, 357_538, 2, 376_023),
+                         o(77, 359_126, 29, 355_337), o(55, 361_667, 38, 356_105)];
+        let mut f = Sized { outcomes: hp436, calls: vec![] };
+        let r = sr_ladder_with_evidence_floor(&mut f, Some(372_097), false).unwrap();
         assert_eq!(r.result().k, 99);
         // rice SAMEA115396710's plastid: k 127 one linear molecule in a graph with an open end
         // (the junction from the LSC into the inverted repeat lost), k 99 one in a closed graph

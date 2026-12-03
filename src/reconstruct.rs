@@ -2840,8 +2840,13 @@ pub fn run(cfg: &Config) -> Result<Value> {
         let plastid_competition = if o == "mitochondrion" {
             let mito = r.bait_sequences(frontier::K);
             let mut plastid = references["plastid"].bait_sequences(frontier::K);
-            if organelles.get("plastid").is_some_and(|report| report["final"]["status"] == "complete") {
-                plastid.extend(read_fasta(&cfg.out.join("plastid.fasta"))?);
+            let observed_plastid = cfg.out.join("plastid.reads.fasta");
+            if observed_plastid.is_file() && organelles.get("plastid").is_some_and(|report| {
+                report["de_novo"]["k_accepted"] == true
+                    && report["final"]["status"].as_str().is_some_and(|status| !status.starts_with("failed_"))
+            }) {
+                // The reads layer excludes sequence filled from the pan reference.
+                plastid.extend(read_fasta(&observed_plastid)?);
             }
             Some(crate::components::PanPlastid::new(
                 mito.iter().map(|(_, seq)| seq.as_slice()),
