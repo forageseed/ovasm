@@ -200,6 +200,8 @@ pub struct RunConfig {
     pub methylation_bam: Vec<PathBuf>,
     /// Optional recruitment-time max per-read CG 5mC fraction for BAM inputs (`--max-read-methylation`).
     pub max_read_methylation: Option<f64>,
+    /// Use additional original-read evidence to recover mitochondrial paths.
+    pub recover_mito_paths: bool,
     /// Optional shared HiFi depth gate built by `protein_seed` or `recruit` to avoid re-reading inputs.
     pub shared_depth_gate: Option<std::sync::Arc<crate::seedfree::DepthGate>>,
     /// Optional shared sequence replay cache pre-built before `protein_seed`.
@@ -1566,6 +1568,7 @@ impl Drop for UndownsampledPools {
 
 struct FinishedPlastid<'a> {
     words: crate::graph_end_addback::Words,
+    molecule_words: crate::graph_end_addback::Words,
     bait: crate::graph_end_addback::Words,
     calibration: crate::graph_end_addback::Words,
     plastid_pool: PathBuf,
@@ -2649,6 +2652,105 @@ fn closed_component_kmers31(gfa_path: &Path) -> Result<FxHashSet<u64>> {
     Ok(closed_kmers)
 }
 
+#[derive(serde::Deserialize)]
+struct RescueLinkEvidence {
+    from: String,
+    to: String,
+    reads: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct RescueGraphEvidence {
+    links: Vec<RescueLinkEvidence>,
+}
+
+struct ReadBackedCycle {
+    path: String,
+    seq: Vec<u8>,
+    min_link_reads: u64,
+}
+
+/// Recover simple cycles in the subgraph left by the mitochondrial depth band and original-read
+/// link evidence. A competing path left after filtering makes the cycle unresolved.
+fn read_backed_mito_cycles(
+    graph: &crate::evidence::Graph,
+    depths: &FxHashMap<String, f64>,
+    link_evidence: RescueGraphEvidence,
+    min_depth: f64,
+    min_link_reads: u64,
+) -> Vec<ReadBackedCycle> {
+    use crate::evidence::{flip, revcomp, Oriented};
+
+    let index = |(segment, forward): Oriented| 2 * segment + usize::from(forward);
+    let label = |(segment, forward): Oriented| {
+        format!("{}{}", graph.names[segment], if forward { '+' } else { '-' })
+    };
+    let supported: FxHashMap<(String, String), u64> = link_evidence.links.into_iter()
+        .map(|edge| ((edge.from, edge.to), edge.reads)).collect();
+    let depth_ok: Vec<_> = graph.names.iter()
+        .map(|name| depths.get(name).is_some_and(|&d| d >= min_depth)).collect();
+    let mut arcs = vec![Vec::new(); 2 * graph.names.len()];
+    let mut incoming = vec![0usize; arcs.len()];
+    for (&(from, to), &overlap) in graph.links.iter().zip(&graph.overlaps) {
+        if !depth_ok[from.0] || !depth_ok[to.0]
+            || overlap >= graph.seqs[from.0].len() || overlap >= graph.seqs[to.0].len()
+        {
+            continue;
+        }
+        let reads = supported.get(&(label(from), label(to)))
+            .or_else(|| supported.get(&(label(flip(to)), label(flip(from)))))
+            .copied().unwrap_or(0);
+        if reads < min_link_reads {
+            continue;
+        }
+        arcs[index(from)].push((to, overlap, reads));
+        incoming[index(to)] += 1;
+        if (from, to) != (flip(to), flip(from)) {
+            arcs[index(flip(to))].push((flip(from), overlap, reads));
+            incoming[index(flip(from))] += 1;
+        }
+    }
+    let mut visited = vec![false; arcs.len()];
+    let mut out = Vec::new();
+    for segment in 0..graph.names.len() {
+        let start = (segment, true);
+        let mut current = start;
+        let mut walk = Vec::new();
+        let mut segments = FxHashSet::default();
+        let mut length = 0usize;
+        while !visited[index(current)] && incoming[index(current)] == 1 && arcs[index(current)].len() == 1 {
+            let (next, overlap, reads) = arcs[index(current)][0];
+            visited[index(current)] = true;
+            visited[index(flip(current))] = true;
+            if !segments.insert(current.0) {
+                break;
+            }
+            length += graph.seqs[next.0].len() - overlap;
+            walk.push((next, overlap, reads));
+            current = next;
+            if current == start || length > 500_000 {
+                break;
+            }
+        }
+        if current != start || walk.len() < 2 || !(5_000..=500_000).contains(&length) {
+            continue;
+        }
+        let mut seq = Vec::with_capacity(length);
+        for &((u, forward), overlap, _) in &walk {
+            let bases = &graph.seqs[u];
+            if forward {
+                seq.extend_from_slice(&bases[overlap..]);
+            } else {
+                seq.extend_from_slice(&revcomp(bases)[overlap..]);
+            }
+        }
+        let path = walk.iter().map(|&(node, _, _)| label(node)).collect::<Vec<_>>().join(",");
+        let min_link_reads = walk.iter().map(|&(_, _, reads)| reads).min().unwrap_or(0);
+        out.push(ReadBackedCycle { path, seq, min_link_reads });
+    }
+    out
+}
+
 struct OpenComponent {
     comp_id: usize,
     bp: u64,
@@ -3400,6 +3502,34 @@ fn rescue_autonomous_closed_circles(
     let panel_p = crate::panel::PanelParams::default();
     let mut mols = parse_fasta_records(&mol_path)?;
     let mut extra_verified_pools: Vec<PathBuf> = vec![cand_fq.clone()];
+    if cfg.recover_mito_paths {
+        let graph = parse_gfa(&gfa_path)?;
+        let depths = parse_gfa_dp_tags(&fs::read_to_string(&gfa_path)?);
+        let evidence = serde_json::from_reader(fs::File::open(asm_dir.join("evidence.json"))?)?;
+        let min_depth = (0.50 * d_mt).max(2.0 * d_nuc);
+        let min_reads = (0.08 * d_mt).ceil().max(3.0) as u64;
+        let cycles = read_backed_mito_cycles(&graph, &depths, evidence, min_depth, min_reads);
+        let mut audit = BufWriter::new(fs::File::create(sub_dir.join("read-backed-circles.tsv"))?);
+        writeln!(audit, "path\tbp\tminimum_link_reads")?;
+        for cycle in cycles {
+            let words = crate::kmer::CanonicalKmers::new(&cycle.seq, 31);
+            let mut match_existing = 0;
+            let mut n_words = 0;
+            for (_, km) in words {
+                match_existing += usize::from(closed_kmers.contains(&km));
+                n_words += 1;
+            }
+            if n_words == 0 || 20 * match_existing >= 19 * n_words {
+                continue;
+            }
+            writeln!(audit, "{}\t{}\t{}", cycle.path, cycle.seq.len(), cycle.min_link_reads)?;
+            for (_, km) in crate::kmer::CanonicalKmers::new(&cycle.seq, 31) {
+                closed_kmers.insert(km);
+            }
+            mols.push((format!("read_backed_circle circular=true path={}", cycle.path), cycle.seq));
+        }
+        audit.flush()?;
+    }
 
     let open_comps: Vec<OpenComponent> = extract_open_components_gfa(&gfa_path, 10_000, 600_000)?
         .into_iter()
@@ -3637,6 +3767,123 @@ fn component_profile_detailed(
     gate.profile_detailed_at(&joined, min_depth)
 }
 
+#[derive(Default)]
+struct BridgeSpan {
+    first: usize,
+    last: usize,
+    hits: usize,
+}
+
+impl BridgeSpan {
+    fn add(&mut self, pos: usize) {
+        if self.hits == 0 {
+            self.first = pos;
+        } else if pos < self.last + 21 {
+            return;
+        }
+        self.last = pos;
+        self.hits += 1;
+    }
+
+    fn anchored(&self) -> bool {
+        self.hits >= 8 && self.last - self.first >= 500
+    }
+}
+
+#[derive(Default)]
+struct PlastidFragmentEvidence {
+    informative: FxHashSet<Vec<u8>>,
+    mt_bridges: FxHashSet<Vec<u8>>,
+}
+
+/// A near-complete match to the delivered plastid nominates a whole, disconnected graph
+/// component. Distinct plastid and mitochondrial anchor blocks on the same original read
+/// protect it even when the assembler did not place the graph edge.
+fn detached_plastid_evidence(
+    graph: &crate::evidence::Graph,
+    comps: &[Vec<usize>],
+    plastid: &FinishedPlastid<'_>,
+    depths: &FxHashMap<String, f64>,
+    mitochondrial_floor: f64,
+    reads_used: &[PathBuf],
+) -> Result<FxHashMap<usize, PlastidFragmentEvidence>> {
+    use crate::kmer::CanonicalKmers;
+    use rayon::prelude::*;
+
+    let pure = |seq: &[u8]| {
+        let mut total = 0;
+        let mut matched = 0;
+        for (_, word) in CanonicalKmers::new(seq, 21) {
+            total += 1;
+            matched += usize::from(plastid.molecule_words.contains(&word));
+        }
+        total > 0 && matched * 100 >= total * 98
+    };
+    let mut candidates: FxHashMap<_, _> = comps.iter().enumerate().filter_map(|(i, comp)| {
+        (comp.iter().map(|&u| graph.seqs[u].len()).sum::<usize>() >= 1_000
+            && comp.iter().all(|&u| pure(&graph.seqs[u]) &&
+                !crate::graph_end_addback::diagnostic_markers(&graph.seqs[u], &plastid.molecule_words)))
+            .then(|| (i, PlastidFragmentEvidence::default()))
+    }).collect();
+    if candidates.is_empty() {
+        return Ok(candidates);
+    }
+    let mut marker_owner = FxHashMap::<u64, Option<usize>>::default();
+    for (i, comp) in comps.iter().enumerate() {
+        let pt = candidates.contains_key(&i);
+        if !pt && !component_gfa_depth(comp, &graph.names, &graph.seqs, depths)
+            .is_some_and(|depth| depth >= mitochondrial_floor)
+        {
+            continue;
+        }
+        for &u in comp {
+            for (_, word) in CanonicalKmers::new(&graph.seqs[u], 21).step_by(31) {
+                if plastid.molecule_words.contains(&word) != pt {
+                    continue;
+                }
+                marker_owner.entry(word).and_modify(|owner| *owner = None).or_insert(Some(i));
+            }
+        }
+    }
+    if !marker_owner.values().any(|owner| owner.is_some_and(|i| !candidates.contains_key(&i))) {
+        // No independent mitochondrial anchor could have been tested.
+        return Ok(FxHashMap::default());
+    }
+    let paths = reads_used.iter().chain(plastid.pools)
+        .filter(|p| fs::metadata(p).is_ok_and(|m| m.len() > 0))
+        .cloned().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+    let (batches, reader) = crate::recruit::read_batches(&paths);
+    for batch in batches {
+        let hits: Vec<_> = batch.par_iter().map(|r| {
+            let mut matches = FxHashMap::<usize, BridgeSpan>::default();
+            for (pos, word) in CanonicalKmers::new(&r.seq, 21) {
+                if let Some(&Some(owner)) = marker_owner.get(&word) {
+                    matches.entry(owner).or_default().add(pos);
+                }
+            }
+            matches.iter().filter_map(|(&i, pt)| {
+                if !candidates.contains_key(&i) || !pt.anchored() { return None; }
+                let informative = pt.first >= 500 || r.seq.len() >= pt.last + 521;
+                let mt_bridge = matches.iter().any(|(&j, mt)| {
+                    !candidates.contains_key(&j) && mt.anchored()
+                        && (pt.last + 21 <= mt.first || mt.last + 21 <= pt.first)
+                });
+                (informative || mt_bridge).then_some((i, mt_bridge))
+            }).collect::<Vec<_>>()
+        }).collect();
+        for (r, hits) in batch.iter().zip(hits) {
+            for (i, mt_bridge) in hits {
+                let id = crate::recruit::sample_name(&r.id, true);
+                let candidate = candidates.get_mut(&i).expect("indexed plastid fragment");
+                candidate.informative.insert(id.to_vec());
+                if mt_bridge { candidate.mt_bridges.insert(id.to_vec()); }
+            }
+        }
+    }
+    reader.join().expect("plastid fragment reader panicked")?;
+    Ok(candidates)
+}
+
 fn prune_contaminant_mt_components(
     cfg: &RunConfig,
     reads_used: &[PathBuf],
@@ -3644,6 +3891,7 @@ fn prune_contaminant_mt_components(
     has_filter: bool,
     vet: &MtVetContext<'_>,
     ladder: &mut Ladder,
+    finished_plastid: Option<&FinishedPlastid<'_>>,
 ) -> Result<bool> {
     let graph_path = if has_filter && dir.join("assembly.filtered.gfa").exists() {
         dir.join("assembly.filtered.gfa")
@@ -3666,11 +3914,18 @@ fn prune_contaminant_mt_components(
         ..crate::panel::PanelParams::default()
     };
     let eval_min_d = standalone_component_min_depth(vet.d_mt, vet.d_nuc);
+    let detached = if let Some(plastid) = finished_plastid.filter(|_| cfg.recover_mito_paths) {
+        detached_plastid_evidence(&g, &comps, plastid, &dp_map,
+            (0.4 * vet.d_mt).max(2.5 * vet.d_nuc), reads_used)?
+    } else {
+        FxHashMap::default()
+    };
+    let mut detached_audit = Vec::new();
 
     let mut removed_names: FxHashSet<String> = FxHashSet::default();
     let mut kept_comps = 0usize;
     let mut pending_logs: Vec<String> = Vec::new();
-    for comp in &comps {
+    for (i, comp) in comps.iter().enumerate() {
         let comp_bp: usize = comp.iter().map(|&u| g.seqs[u].len()).sum();
         let seg_slices: Vec<&[u8]> = comp.iter().map(|&u| g.seqs[u].as_slice()).collect();
         let (mt_rep, pt_rep) = crate::panel::sequence_genes(seg_slices.iter().copied(), &panel, &panel_p);
@@ -3708,7 +3963,7 @@ fn prune_contaminant_mt_components(
         } else {
             None
         };
-        if let Some(reason) = classify_standalone_mt_component(
+        let legacy = classify_standalone_mt_component(
             comp_bp,
             prof,
             gfa_dp,
@@ -3720,7 +3975,27 @@ fn prune_contaminant_mt_components(
             has_rdna,
             seg_gc,
             vet.mt_gc,
-        ) {
+        );
+        let reason = if let Some(evidence) = detached.get(&i) {
+            let reason = if !evidence.mt_bridges.is_empty() {
+                None
+            } else if mt_rep.genes == 0 && evidence.informative.len() >= 3 {
+                Some("detached_finished_plastid")
+            } else {
+                legacy
+            };
+            detached_audit.push(json!({
+                "segments": comp.iter().map(|&u| &g.names[u]).collect::<Vec<_>>(),
+                "bp": comp_bp,
+                "informative_original_reads": evidence.informative.len(),
+                "original_reads_bridging_to_mitochondrial_graph": evidence.mt_bridges.len(),
+                "decision": reason.unwrap_or("retained"),
+            }));
+            reason
+        } else {
+            legacy
+        };
+        if let Some(reason) = reason {
             pending_logs.push(format!(
                 "tri-seed component prune: removed {} segment(s) ({comp_bp} bp, depth={}, gfa_dp={}, other={other_frac:.3}): {reason}",
                 comp.len(),
@@ -3733,6 +4008,12 @@ fn prune_contaminant_mt_components(
         } else {
             kept_comps += 1;
         }
+    }
+    if !detached_audit.is_empty() {
+        write_json(&dir.join("detached-plastid.json"), &json!({
+            "reads": "untrimmed recruited originals before the assembly depth cap, plus assembly pools",
+            "components": detached_audit,
+        }))?;
     }
     if removed_names.is_empty() || kept_comps == 0 {
         return Ok(false);
@@ -5394,6 +5675,7 @@ fn assemble_organelle(
             filter.is_some(),
             &vet,
             &mut ladder,
+            finished_plastid,
         )?;
         stage_profiles.push(prune_guard.finish());
     }
@@ -5444,6 +5726,14 @@ fn assemble_organelle(
     let assembly = read_json(&dir.join("assembly.json"))?;
     let evidence = read_json(&dir.join("evidence.json"))?;
     let mut linear = read_json(&dir.join("linearization.json"))?;
+    if cfg.recover_mito_paths {
+        for path in [dir.join("detached-plastid.json"),
+            dir.join(AUTONOMOUS_CIRCLE_RESCUE_DIR).join("read-backed-circles.tsv")] {
+            if path.is_file() {
+                files.insert(file_name(&path), path_str(&path));
+            }
+        }
+    }
     // the graph evidence, molecules and the unified graph are about
     let graph = if filter.is_some() {
         dir.join("assembly.filtered.gfa")
@@ -6080,6 +6370,12 @@ fn component_filter_summary(report: &Value) -> Value {
 }
 
 fn validate(cfg: &RunConfig) -> Result<()> {
+    if cfg.recover_mito_paths
+        && (cfg.read_type != ReadType::Hifi || cfg.seed_lineage != crate::seeddb::Lineage::Landplants
+            || cfg.organelle == OrganelleChoice::Plastid)
+    {
+        bail!("--recover-mito-paths requires land-plant HiFi input and a mitochondrial target");
+    }
     if cfg.read_source_exclusions.is_some()
         && (cfg.read_set != ReadSet::WholeGenome || cfg.recruit != RecruitBy::Seeds)
     {
@@ -6318,6 +6614,8 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
                         let molecules = parse_fasta_records(Path::new(fasta))?;
                         let mut words = crate::graph_end_addback::plastid_words(&molecules);
                         if !words.is_empty() {
+                            let molecule_words = if cfg.recover_mito_paths { words.clone() }
+                                else { Default::default() };
                             let calibration = crate::graph_end_addback::pool_calibration(&molecules);
                             if let Some(graph) = report["files"]["filtered_assembly_graph"].as_str()
                                 .or_else(|| report["files"]["assembly_graph"].as_str())
@@ -6326,7 +6624,8 @@ pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_ba
                             }
                             let plastid_pool = crate::recruit::pre_downsample_path(&cfg.out.join("recruit"), "plastid");
                             finished_plastid = Some(FinishedPlastid {
-                                words, bait: std::mem::take(&mut plastid_bait), calibration, plastid_pool, pools: &pools.0,
+                                words, molecule_words, bait: std::mem::take(&mut plastid_bait),
+                                calibration, plastid_pool, pools: &pools.0,
                             });
                         }
                     }
@@ -7896,6 +8195,7 @@ mod tests {
             methylation: false,
             methylation_bam: Vec::new(),
             max_read_methylation: None,
+            recover_mito_paths: false,
             shared_depth_gate: None,
             shared_replay: None,
             placeholder_recruit_qualities: false,
@@ -8535,6 +8835,32 @@ mod tests {
         assert_eq!(lin["components"][0]["best"]["molecules"][0]["length"], json!(1600));
         assert_eq!(lin["components"][0]["best"]["molecules"][0]["circular"], json!(false));
         assert_eq!(lin["components"][0]["best"]["molecules"][0]["local_k"], json!(501));
+    }
+
+    #[test]
+    fn supported_cycle_can_close_beside_a_shallow_open_end() {
+        let graph = crate::evidence::Graph {
+            names: ["a", "b", "tip"].into_iter().map(str::to_owned).collect(),
+            seqs: vec![vec![b'A'; 3_000], vec![b'C'; 3_000], vec![b'G'; 300]],
+            links: vec![((0, true), (1, true)), ((1, true), (0, true)), ((1, true), (2, true))],
+            overlaps: vec![0; 3],
+        };
+        let with_support = |closing| RescueGraphEvidence {
+            links: [("a+", "b+", 20), ("b+", "a+", closing), ("b+", "tip+", 18)]
+                .into_iter().map(|(from, to, reads)| RescueLinkEvidence {
+                    from: from.to_owned(), to: to.to_owned(), reads,
+                }).collect(),
+        };
+        let mut depths = [("a".to_owned(), 90.0), ("b".to_owned(), 92.0), ("tip".to_owned(), 11.0)]
+            .into_iter().collect();
+        let cycles = read_backed_mito_cycles(&graph, &depths, with_support(22), 40.0, 8);
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].path, "b+,a+");
+        assert_eq!(cycles[0].seq.len(), 6000);
+        assert_eq!(cycles[0].min_link_reads, 20);
+        assert!(read_backed_mito_cycles(&graph, &depths, with_support(7), 40.0, 8).is_empty());
+        depths.insert("tip".to_owned(), 45.0);
+        assert!(read_backed_mito_cycles(&graph, &depths, with_support(22), 40.0, 8).is_empty());
     }
 
     /// Review C41: closing A long (linear.1) and dropping A short (linear.3, path c+) also drops

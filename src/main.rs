@@ -1056,6 +1056,9 @@ struct RunArgs {
     /// Maximum per-read CG 5mC fraction allowed during BAM read ingestion (e.g. 0.40 to drop hypermethylated NUMTs/NUPTs).
     #[arg(long, hide_short_help = true)]
     max_read_methylation: Option<f64>,
+    /// Recover read-supported mitochondrial paths in complex land-plant HiFi assemblies.
+    #[arg(long, hide_short_help = true)]
+    recover_mito_paths: bool,
     /// Threads (default: all cores); -T as PMAT2.
     #[arg(short = 't', short_alias = 'T', long, value_parser = clap::value_parser!(u16).range(1..=256))]
     threads: Option<u16>,
@@ -1540,6 +1543,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
         methylation: args.methylation,
         methylation_bam: args.methylation_bam,
         max_read_methylation: args.max_read_methylation,
+        recover_mito_paths: args.recover_mito_paths,
         shared_depth_gate,
         shared_replay: shared_replay.clone(),
         placeholder_recruit_qualities: args.placeholder_qualities && !args.keep_recruit_qualities,

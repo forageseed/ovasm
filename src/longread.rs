@@ -2642,6 +2642,7 @@ fn assemble(
             long.iter().filter(|p| crate::methylation::is_bam_path(p)).cloned().collect()
         },
         max_read_methylation: o.max_read_methylation,
+        recover_mito_paths: false,
         shared_depth_gate: None,
         shared_replay: None,
         placeholder_recruit_qualities: false,
