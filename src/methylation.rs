@@ -2748,7 +2748,8 @@ mod tests {
         assert_eq!(first_bam_read_lengths(&bam, 10).unwrap(), [seq.len(), seq.len(), 6]);
         let filter = BamIngestFilter { max_cg_methylation: Some(0.4), min_cpgs: 5 };
         let mut retained = Vec::new();
-        visit_bam_records(&bam, filter, true, |r| {
+        // Replay selection is independent of the ingest guard's process-wide counters.
+        visit_bam_records(&bam, filter, false, |r| {
             retained.push((r.id, r.seq, r.qual));
             Ok(true)
         }).unwrap();
