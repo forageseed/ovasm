@@ -17,12 +17,14 @@
 //! and of those that enter it from either side (each aligned, anchored at its flank, to the
 //! median spanning read, base by base by majority, twice). Nothing is done where the laid gap
 //! already has the reads' length, where fewer than `MIN_SPANNING` reads span it or they do not
-//! agree, or where the anchor is under `MIN_ANCHOR_SHARE` of the molecule.
+//! agree, or where the anchor is too short. A closed path in a discordant array
+//! can still be polished within its own length class, using only exact changes
+//! supported by a majority of full-span reads in that class.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
 use crate::evidence::revcomp;
@@ -40,6 +42,8 @@ const PLACE_TOL: i64 = 20;
 pub const MIN_SPANNING: usize = 2;
 /// Share of the spanning reads whose gap has the majority length.
 const AGREE_SHARE: f64 = 0.75;
+/// Maximum offset from a laid gap for its own, closely matching length class.
+const SAME_SPAN_TOL: usize = 50;
 /// Least share of the molecule the anchor must be.
 const MIN_ANCHOR_SHARE: f64 = 0.6;
 /// Longest gap rebuilt.
@@ -521,6 +525,127 @@ fn header_tokens(h: &str, len: usize, n: usize) -> String {
     out.join(" ")
 }
 
+// The same length class can still carry different bases from the graph's laid path.
+// Compare exact alleles there: several different deletions in one repeat are
+// not votes for any one replacement.
+fn polish_span_alleles(backbone: &[u8], spanning: &[&[u8]]) -> Vec<u8> {
+    type Edit = (usize, usize, Vec<u8>);
+    let mut votes: FxHashMap<Edit, usize> = FxHashMap::default();
+    for &read in spanning {
+        let Some(ops) = align(read, backbone, Ends::Global) else { continue };
+        let mut seen = FxHashSet::default();
+        let (mut q, mut t) = (0, 0);
+        let mut change: Option<(usize, usize)> = None;
+        let save = |change: Option<(usize, usize)>, q_end: usize, t_end: usize, seen: &mut FxHashSet<Edit>| {
+            let Some((q_start, t_start)) = change else { return };
+            let alt = &read[q_start..q_end];
+            if t_start < K || t_end > backbone.len().saturating_sub(K)
+                || alt.len().max(t_end - t_start) > SAME_SPAN_TOL
+                || alt.iter().any(|&b| code(b).is_none())
+            {
+                return;
+            }
+            let (mut start, mut end, mut allele) = (t_start, t_end, alt.to_vec());
+            // Equivalent placements in a repeated word must share one vote.
+            if start == end {
+                if !allele.is_empty() {
+                    while start > K && allele.last() == Some(&backbone[start - 1]) {
+                        start -= 1;
+                        end -= 1;
+                        allele.rotate_right(1);
+                    }
+                }
+            } else if allele.is_empty() {
+                while start > K && backbone[start - 1] == backbone[end - 1] {
+                    start -= 1;
+                    end -= 1;
+                }
+            }
+            if backbone[start..end] != allele {
+                seen.insert((start, end, allele));
+            }
+        };
+        for op in ops {
+            match op {
+                Op::Pair(i, j) if read[i] == backbone[j] || code(read[i]).is_none() => {
+                    save(change.take(), q, t, &mut seen);
+                    q += 1;
+                    t += 1;
+                }
+                Op::Pair(_, _) => {
+                    change.get_or_insert((q, t));
+                    q += 1;
+                    t += 1;
+                }
+                Op::Ins(_) => {
+                    change.get_or_insert((q, t));
+                    q += 1;
+                }
+                Op::Del(_) => {
+                    change.get_or_insert((q, t));
+                    t += 1;
+                }
+            }
+        }
+        save(change, q, t, &mut seen);
+        for edit in seen {
+            *votes.entry(edit).or_default() += 1;
+        }
+    }
+    let mut edits: Vec<_> = votes.into_iter().filter_map(|(e, n)| (2 * n > spanning.len()).then_some(e)).collect();
+    edits.sort_unstable();
+    if edits.windows(2).any(|e| e[0].1 > e[1].0 || e[0].0 == e[1].0) {
+        return backbone.to_vec();
+    }
+    let mut result = Vec::with_capacity(backbone.len());
+    let mut at = 0;
+    for (start, end, alt) in edits {
+        result.extend_from_slice(&backbone[at..start]);
+        result.extend_from_slice(&alt);
+        at = end;
+    }
+    result.extend_from_slice(&backbone[at..]);
+    result
+}
+
+fn polish_disagreeing_span(
+    hay: &[u8], anchor: &[u8], laid: usize, median: usize, agree: &[Vec<u8>],
+) -> Option<(Vec<u8>, usize)> {
+    // The graph has already selected a circle in the read length class. Polish
+    // within that class, never rebuild it to a different repeat-copy length
+    // using partial spans or reads from another class.
+    if laid > MAX_GAP || laid.abs_diff(median) > SAME_SPAN_TOL {
+        return None;
+    }
+    let reads: Vec<_> = agree.iter().filter(|s| s.len().abs_diff(laid) <= SAME_SPAN_TOL)
+        .map(|s| s.as_slice()).collect();
+    if reads.len() < crate::tile_polish::MIN_READS as usize {
+        return None;
+    }
+    let start = hay.windows(anchor.len()).position(|w| w == anchor)? + anchor.len();
+    let backbone = hay.get(start..start + laid)?;
+    let gap = polish_span_alleles(backbone, &reads);
+    (gap != backbone && gap.len().abs_diff(laid) <= SAME_SPAN_TOL).then_some((gap, reads.len()))
+}
+
+fn write_filled_gap(
+    mut rep: FillReport, out: &Path, header: &str, anchor: &[u8], gap: &[u8],
+    agreeing: usize, reason: &str,
+) -> Result<Option<FillReport>> {
+    rep.filled_gap = Some(gap.len());
+    rep.filled = true;
+    rep.agreeing = agreeing;
+    rep.reason = reason.into();
+    let seq = [anchor, gap].concat();
+    let mut text = format!(">{}\n", header_tokens(header, seq.len(), agreeing));
+    for c in seq.chunks(80) {
+        text.push_str(std::str::from_utf8(c)?);
+        text.push('\n');
+    }
+    std::fs::write(out, text)?;
+    Ok(Some(rep))
+}
+
 /// Rebuild the gap of the single molecule of `fasta` (see the module); `anchors` are the
 /// linearization's anchor segments (name, sequence). Writes `out` only when the gap is rebuilt
 /// and returns the report either way (None: not a single molecule).
@@ -697,6 +822,9 @@ pub fn fill(fasta: &Path, anchors: &[(String, Vec<u8>)], reads: &[PathBuf], out:
     rep.majority_gap = Some(median);
     rep.agreeing = agree.len();
     if (agree.len() as f64) < AGREE_SHARE * rep.spanning_gaps.len() as f64 || agree.len() < MIN_SPANNING {
+        if let Some((gap, n)) = rep.laid_gap.and_then(|laid| polish_disagreeing_span(&hay, &anchor, laid, median, &agree)) {
+            return write_filled_gap(rep, out, header, &anchor, &gap, n, "gap polished within the laid length class");
+        }
         rep.reason = "the reads across the gap disagree on its length".into();
         return Ok(Some(rep));
     }
@@ -735,17 +863,7 @@ pub fn fill(fasta: &Path, anchors: &[(String, Vec<u8>)], reads: &[PathBuf], out:
         rep.reason = "the reads' consensus is the laid gap".into();
         return Ok(Some(rep));
     }
-    rep.filled_gap = Some(gap.len());
-    rep.filled = true;
-    rep.reason = "gap rebuilt from the reads".into();
-    let seq = [anchor.as_slice(), gap.as_slice()].concat();
-    let mut text = format!(">{}\n", header_tokens(header, seq.len(), agree.len()));
-    for c in seq.chunks(80) {
-        text.push_str(std::str::from_utf8(c)?);
-        text.push('\n');
-    }
-    std::fs::write(out, text)?;
-    Ok(Some(rep))
+    write_filled_gap(rep, out, header, &anchor, &gap, agree.len(), "gap rebuilt from the reads")
 }
 
 #[cfg(test)]
@@ -913,6 +1031,58 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!again.filled);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_mixture_of_repeat_lengths_does_not_vote_for_a_single_indel() {
+        let mut seed = 971;
+        let backbone = random(600, &mut seed);
+        let mut expected = backbone.clone();
+        expected[100] = if backbone[100] == b'A' { b'C' } else { b'A' };
+        let mut reads = Vec::new();
+        for i in 0..8 {
+            let mut s = expected.clone();
+            if i < 6 {
+                let insert = if i < 3 { b"T".as_slice() } else { b"TT".as_slice() };
+                s.splice(300..300, insert.iter().copied());
+            }
+            reads.push(s);
+        }
+        let refs: Vec<_> = reads.iter().map(|s| s.as_slice()).collect();
+        assert_eq!(polish_span_alleles(&backbone, &refs), expected);
+    }
+
+    #[test]
+    fn a_closed_path_is_polished_within_its_length_class() {
+        let mut seed = 481;
+        let anchor = random(6000, &mut seed);
+        let mut gap = random(1400, &mut seed);
+        let mut draft = gap.clone();
+        draft[500] = if gap[500] == b'A' { b'C' } else { b'A' };
+        let circle = [anchor.as_slice(), draft.as_slice()].concat();
+        let dir = std::env::temp_dir().join(format!("ovasm-span-polish-class-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = format!(">linear circular=true length={}\n{}\n", circle.len(), String::from_utf8(circle).unwrap());
+        std::fs::write(dir.join("m.fa"), input).unwrap();
+        let mut fq = String::new();
+        let mut add = |i: usize, g: &[u8]| {
+            let seq = [&anchor[5000..], g, &anchor[..1000]].concat();
+            fq.push_str(&format!("@r{i}\n{}\n+\n{}\n", std::str::from_utf8(&seq).unwrap(), "I".repeat(seq.len())));
+        };
+        for i in 0..7 { add(i, &gap); }
+        let truth = [anchor.as_slice(), gap.as_slice()].concat();
+        gap.splice(250..250, random(603, &mut seed));
+        for i in 7..12 { add(i, &gap); }
+        std::fs::write(dir.join("r.fq"), fq).unwrap();
+        let anchors = [("u0".into(), anchor)];
+        let out = dir.join("o.fa");
+        let rep = fill(&dir.join("m.fa"), &anchors, &[dir.join("r.fq")], &out).unwrap().unwrap();
+        assert!(rep.filled, "{rep:?}");
+        assert_eq!(rep.reason, "gap polished within the laid length class");
+        let seq: String = std::fs::read_to_string(&out).unwrap().lines().skip(1).collect();
+        assert_eq!(seq.len(), truth.len());
+        assert!([seq.as_bytes(), seq.as_bytes()].concat().windows(truth.len()).any(|w| w == truth.as_slice()));
         std::fs::remove_dir_all(&dir).ok();
     }
 
