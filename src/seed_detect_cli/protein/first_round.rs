@@ -3,7 +3,9 @@
 mod competition;
 mod evidence;
 
-pub(crate) use competition::{ComponentAnchor, ComponentSignal, ShortGuard, EXCLUSIONS as GUARD_EXCLUSIONS};
+pub(crate) use competition::{ComponentSignal, ShortGuard, EXCLUSIONS as GUARD_EXCLUSIONS};
+#[cfg(test)]
+pub(crate) use competition::ComponentAnchor;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
