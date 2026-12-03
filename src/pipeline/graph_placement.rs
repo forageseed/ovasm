@@ -592,4 +592,18 @@ L\t{sample}u1\t+\t{sample}u3\t+\t0M\tev:i:38\n");
         assert_eq!(unresolved[0]["segment"], format!("{SAMPLE}.u3"));
         assert_eq!(unresolved[0]["reason"], "low_depth_unpublished");
     }
+
+    #[test]
+    #[ignore = "invoked explicitly against staged server output directories"]
+    fn partition_dir_from_env() {
+        let dir = Path::new(&std::env::var("OVASM_TEST_PARTITION_DIR").unwrap()).to_path_buf();
+        let organelle = std::env::var("OVASM_TEST_ORGANELLE").unwrap_or_else(|_| "mitochondrion".into());
+        let sample = std::env::var("OVASM_TEST_SAMPLE").unwrap();
+        let native = dir.join("assembly.filtered.gfa");
+        let native = if native.is_file() { native } else { dir.join("assembly.gfa") };
+        let evidence = read_json(&dir.join("evidence.json")).unwrap();
+        let linear = read_json(&dir.join("linearization.json")).unwrap();
+        let res = partition(&dir, &organelle, &native, &dir.join("molecules.fasta"), &sample, &evidence, &linear).unwrap();
+        println!("{}", serde_json::to_string_pretty(&res).unwrap());
+    }
 }
