@@ -712,7 +712,13 @@ impl ComponentFilter {
     }
 
     fn guard_artifacts(&self) -> &'static [&'static str] {
-        if self.short_guard.is_some() { &[components::EXCLUDED_GFA, components::EXCLUDED_BINS] } else { &[] }
+        if self.short_guard.is_some() {
+            &[components::EXCLUDED_GFA, components::EXCLUDED_BINS]
+        } else if self.pan_plastid.is_some() {
+            &[components::EXCLUDED_GFA]
+        } else {
+            &[]
+        }
     }
 
     fn clear_guard_artifacts(&self, dir: &Path) -> Result<()> {
