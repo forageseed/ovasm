@@ -55,9 +55,9 @@ struct PhaseConfig {
 impl PhaseConfig {
     fn for_mode(r10: bool) -> Self {
         if r10 {
-            Self { r10: true, k: 15, max_drift: 0.14, slack_bp: 64, max_hp_run: 6, max_flank_mm: 1 }
+            Self { r10: true, k: 15, max_drift: 0.14, slack_bp: 250, max_hp_run: 6, max_flank_mm: 1 }
         } else {
-            Self { r10: false, k: 19, max_drift: 0.06, slack_bp: 32, max_hp_run: 10, max_flank_mm: 0 }
+            Self { r10: false, k: 19, max_drift: 0.06, slack_bp: 400, max_hp_run: 10, max_flank_mm: 0 }
         }
     }
 }
@@ -164,7 +164,7 @@ fn chain_anchors(mut raw: Vec<Anchor>, cfg: PhaseConfig) -> Option<Vec<Anchor>> 
             }
             let dr = cur.read_pos - p.read_pos;
             let dm = cur.mol_pos - p.mol_pos;
-            if dr > 2_000 || dm > 2_000 {
+            if dr > 4_000 || dm > 4_000 {
                 continue;
             }
             let tol = cfg.slack_bp + ((dr.max(dm) as f64) * cfg.max_drift) as usize;
@@ -231,6 +231,80 @@ fn anchor_read_to_mol(
     }
     let anchors = chain_anchors(hits, cfg)?;
     Some(AlignedRead { forward, seq, anchors })
+}
+
+fn alignment_identity(aligned: &AlignedRead, mol: &MoleculeRecord, k: usize) -> (usize, usize) {
+    let mol_len = mol.seq.len();
+    if mol_len == 0 {
+        return (0, 0);
+    }
+    let mut last_m = 0usize;
+    let mut mm = 0usize;
+    let mut cmp = 0usize;
+    for win in aligned.anchors.windows(2) {
+        let (a, b) = (win[0], win[1]);
+        let start_m = a.mol_pos.max(last_m);
+        let shift = start_m - a.mol_pos;
+        let start_r = a.read_pos + shift;
+        let end_m = b.mol_pos + k;
+        let end_r = b.read_pos + k;
+        if start_m >= end_m || start_r >= end_r || end_r > aligned.seq.len() {
+            continue;
+        }
+        let dr = end_r - start_r;
+        let dm = end_m - start_m;
+        if dr == dm && dr <= 450 {
+            for off in 0..dr {
+                cmp += 1;
+                if !aligned.seq[start_r + off].eq_ignore_ascii_case(&mol.seq[(start_m + off) % mol_len]) {
+                    mm += 1;
+                }
+            }
+            last_m = end_m;
+        }
+    }
+    (mm, cmp)
+}
+
+fn select_read_alignments(
+    raw_seq: &[u8],
+    mols: &[MoleculeRecord],
+    indices: &[FxHashMap<u64, (usize, bool)>],
+    cfg: PhaseConfig,
+) -> Vec<(usize, AlignedRead)> {
+    let max_mm_permille = if cfg.r10 { 45 } else { 25 };
+    let mut candidates: Vec<(usize, AlignedRead, usize, usize)> = Vec::new();
+    for (mol_idx, (mol, idx)) in mols.iter().zip(indices).enumerate() {
+        let Some(aligned) = anchor_read_to_mol(raw_seq, mol, idx, cfg) else {
+            continue;
+        };
+        let (mm, cmp) = alignment_identity(&aligned, mol, cfg.k);
+        if cmp < 200 || mm * 1000 > cmp * max_mm_permille {
+            continue;
+        }
+        candidates.push((mol_idx, aligned, mm, cmp));
+    }
+    if candidates.len() <= 1 {
+        return candidates.into_iter().map(|(i, a, _, _)| (i, a)).collect();
+    }
+    let best_rate = candidates
+        .iter()
+        .map(|(_, _, mm, cmp)| *mm as f64 / *cmp as f64)
+        .fold(f64::INFINITY, f64::min);
+    let best_matches = candidates
+        .iter()
+        .map(|(_, _, mm, cmp)| cmp.saturating_sub(*mm))
+        .max()
+        .unwrap_or(0);
+    candidates
+        .into_iter()
+        .filter(|(_, _, mm, cmp)| {
+            let rate = *mm as f64 / *cmp as f64;
+            let matches = cmp.saturating_sub(*mm);
+            rate <= best_rate + 0.012 && matches * 3 >= best_matches
+        })
+        .map(|(i, a, _, _)| (i, a))
+        .collect()
 }
 
 /// Small banded global alignment across a short indel interval (returns read->ref pairs for matched bases).
@@ -714,6 +788,30 @@ fn phase_molecule(
         }
         let (phase1, phase2) = if has_consistent_wrap {
             (p1_full, p2_full)
+        } else if mol.circular && comp.len() >= 2 {
+            let positions: Vec<usize> = comp.iter().map(|&s| sites[s].pos).collect();
+            let wrap_gap = positions[0] + mol_len - positions[positions.len() - 1];
+            let mut max_gap = wrap_gap;
+            let mut split_after = None;
+            for i in 0..(positions.len() - 1) {
+                let gap = positions[i + 1] - positions[i];
+                if gap > max_gap {
+                    max_gap = gap;
+                    split_after = Some(i);
+                }
+            }
+            if let Some(g) = split_after {
+                let start = positions[g + 1];
+                let end = positions[g];
+                (
+                    [&p1_full[start..], &p1_full[..=end]].concat(),
+                    [&p2_full[start..], &p2_full[..=end]].concat(),
+                )
+            } else {
+                let lo = positions[0];
+                let hi = positions[positions.len() - 1];
+                (p1_full[lo..=hi].to_vec(), p2_full[lo..=hi].to_vec())
+            }
         } else {
             let lo = sites[*comp.first().unwrap()].pos;
             let hi = sites[*comp.last().unwrap()].pos;
@@ -774,11 +872,9 @@ pub(crate) fn resolve_molecules(
             }
             reads_scanned += 1;
             let mut any_aligned = false;
-            for (mol_idx, (mol, idx)) in mols.iter().zip(&indices).enumerate() {
-                if let Some(aligned) = anchor_read_to_mol(&read.seq, mol, idx, cfg) {
-                    any_aligned = true;
-                    tally_read_pileup(&aligned, &mol.seq, &mut pileups[mol_idx], cfg.k);
-                }
+            for (mol_idx, aligned) in select_read_alignments(&read.seq, &mols, &indices, cfg) {
+                any_aligned = true;
+                tally_read_pileup(&aligned, &mols[mol_idx].seq, &mut pileups[mol_idx], cfg.k);
             }
             if any_aligned {
                 reads_aligned += 1;
@@ -819,16 +915,14 @@ pub(crate) fn resolve_molecules(
             if !seen2.insert(read.id.clone()) {
                 continue;
             }
-            for (mol_idx, (mol, idx)) in mols.iter().zip(&indices).enumerate() {
+            for (mol_idx, aligned) in select_read_alignments(&read.seq, &mols, &indices, cfg) {
                 let sites = &sites_by_mol[mol_idx];
                 if sites.len() < 2 {
                     continue;
                 }
-                if let Some(aligned) = anchor_read_to_mol(&read.seq, mol, idx, cfg) {
-                    let calls = call_read_sites(&aligned, mol, sites, cfg);
-                    if calls.len() >= 2 {
-                        read_obs[mol_idx].push(calls);
-                    }
+                let calls = call_read_sites(&aligned, &mols[mol_idx], sites, cfg);
+                if calls.len() >= 2 {
+                    read_obs[mol_idx].push(calls);
                 }
             }
         }
@@ -1186,5 +1280,106 @@ mod tests {
         };
         let sites = call_het_sites(&mol, &pileup, PhaseConfig::for_mode(true));
         assert!(sites.is_empty(), "6.7x R10 strand skew must be rejected, got {} sites", sites.len());
+    }
+
+    #[test]
+    fn divergent_numt_fragment_does_not_receive_cross_mapped_chrm_reads() {
+        let dir = std::env::temp_dir().join(format!("ovasm-pooled-numt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (main_seq, _) = synthetic_parents(10_000, 112233, &[]);
+        // Diverged ~10% NUMT-like fragment spanning 5 kb of main_seq.
+        let mut numt = main_seq[1_000..6_000].to_vec();
+        for i in (5..numt.len()).step_by(10) {
+            numt[i] = match numt[i] { b'A' => b'C', b'C' => b'G', b'G' => b'T', _ => b'A' };
+        }
+        let mol_fa = dir.join("molecules.fasta");
+        write_fasta_records(
+            &mol_fa,
+            [
+                ("linear.1 circular=false length=10000", main_seq.as_slice()),
+                ("linear.2 circular=false length=5000", numt.as_slice()),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        let before = fs::read(&mol_fa).unwrap();
+        let mut reads = Vec::new();
+        for i in 0..80 {
+            let start = (i * 80) % 7_000;
+            let mut r = main_seq[start..start + 3_000].to_vec();
+            if i % 2 == 1 {
+                r = revcomp(&r);
+            }
+            reads.push((format!("m{i}"), r));
+        }
+        // Small cohort of reads matching the NUMT itself (~15% abundance relative to main).
+        for i in 0..12 {
+            let start = (i * 150) % 2_500;
+            let mut r = numt[start..start + 2_500].to_vec();
+            if i % 2 == 1 {
+                r = revcomp(&r);
+            }
+            reads.push((format!("n{i}"), r));
+        }
+        let fq = dir.join("numt.fastq");
+        write_fq(&fq, &reads);
+        let mut report = json!({});
+        resolve_molecules(&dir, &mol_fa, &[fq], true, &mut report).unwrap();
+        assert_eq!(report["pooled_or_heteroplasmic"]["het_sites"], json!(0));
+        assert_eq!(fs::read(&mol_fa).unwrap(), before);
+        assert!(!dir.join("molecules.phased.fasta").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hifi_chaining_bridges_180bp_inter_haplotype_indel_into_single_block() {
+        let dir = std::env::temp_dir().join(format!("ovasm-pooled-indel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let snps: Vec<usize> = vec![
+            1_000, 2_000, 3_500, 5_000, 6_500, 8_000, 9_500,
+            11_000, 12_500, 14_000, 15_500, 17_000, 18_500,
+        ];
+        let (p1, p2) = synthetic_parents(20_000, 889900, &snps);
+        let mut p2_del = Vec::with_capacity(p2.len() - 180);
+        p2_del.extend_from_slice(&p2[..10_000]);
+        p2_del.extend_from_slice(&p2[10_180..]);
+        let mut chimeric = p1.clone();
+        for (idx, &pos) in snps.iter().enumerate() {
+            if idx % 2 == 1 {
+                chimeric[pos] = p2[pos];
+            }
+        }
+        let mol_fa = dir.join("molecules.fasta");
+        write_fasta_records(
+            &mol_fa,
+            [("m1 circular=true length=20000", chimeric.as_slice())].into_iter(),
+        )
+        .unwrap();
+        let mut reads = Vec::new();
+        for i in 0..240 {
+            let mut r = if i % 2 == 0 {
+                circular_slice(&p1, (i * 190) % p1.len(), 3_500)
+            } else {
+                circular_slice(&p2_del, (i * 190) % p2_del.len(), 3_500)
+            };
+            if (i / 2) % 2 == 1 {
+                r = revcomp(&r);
+            }
+            reads.push((format!("ind{i}"), r));
+        }
+        let fq = dir.join("indel.fastq");
+        write_fq(&fq, &reads);
+        let mut report = json!({});
+        resolve_molecules(&dir, &mol_fa, &[fq], false, &mut report).unwrap();
+        assert_eq!(report["pooled_or_heteroplasmic"]["circular_phased"], json!(true));
+        assert_eq!(report["pooled_or_heteroplasmic"]["phase_blocks"].as_array().unwrap().len(), 1);
+        let out_mols = read_fasta(&mol_fa).unwrap();
+        assert_eq!(out_mols[0].seq, p1);
+        let phased = read_fasta(&dir.join("molecules.phased.fasta")).unwrap();
+        assert_eq!(phased.len(), 2);
+        assert!(phased.iter().any(|r| r.seq == p1));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
