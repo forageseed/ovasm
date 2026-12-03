@@ -10,7 +10,9 @@ RUN cargo build --locked --release \
     && install -Dm755 target/release/ovasm /image/usr/local/bin/ovasm \
     && install -Dm644 seeddb/full-eukaryota.ovseed /image/usr/local/share/ovasm/seeddb/full-eukaryota.ovseed \
     && install -Dm644 LICENSE /image/usr/local/share/ovasm/LICENSE \
-    && install -dm1777 /image/tmp
+    && install -dm1777 /image/tmp \
+    && install -dm755 /image/work \
+    && chown 65532:65532 /image/work
 
 FROM scratch
 COPY --from=build /image/ /
