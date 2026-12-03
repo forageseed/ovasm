@@ -2600,6 +2600,9 @@ mod tests {
     use flate2::write::GzEncoder;
     use flate2::Compression;
 
+    // Tests that filter BAM records share the process-wide ingest counters.
+    static TEST_BAM_FILTER_LOCK: Mutex<()> = Mutex::new(());
+
     fn pack_bam_seq(seq: &[u8]) -> Vec<u8> {
         let code = |b: u8| -> u8 {
             match b.to_ascii_uppercase() {
@@ -2715,6 +2718,7 @@ mod tests {
     #[test]
     fn modbam_cache_replays_exact_records_and_filters_only_the_requested_view() {
         use bam_cache::{Detail, Quality};
+        let _lock = TEST_BAM_FILTER_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("ovasm_meth_cache_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let bam = dir.join("reads.bam");
@@ -2748,8 +2752,7 @@ mod tests {
         assert_eq!(first_bam_read_lengths(&bam, 10).unwrap(), [seq.len(), seq.len(), 6]);
         let filter = BamIngestFilter { max_cg_methylation: Some(0.4), min_cpgs: 5 };
         let mut retained = Vec::new();
-        // Replay selection is independent of the ingest guard's process-wide counters.
-        visit_bam_records(&bam, filter, false, |r| {
+        visit_bam_records(&bam, filter, true, |r| {
             retained.push((r.id, r.seq, r.qual));
             Ok(true)
         }).unwrap();
@@ -3063,7 +3066,6 @@ mod tests {
 
     #[test]
     fn suspend_bam_ingest_filter_restores_active_cutoff_and_reads_unfiltered_bam() {
-        static TEST_BAM_FILTER_LOCK: Mutex<()> = Mutex::new(());
         let _lock = TEST_BAM_FILTER_LOCK.lock().unwrap();
 
         let dir = std::env::temp_dir().join(format!("ovasm_bam_suspend_{}", std::process::id()));
