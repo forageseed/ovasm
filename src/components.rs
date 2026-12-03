@@ -860,9 +860,6 @@ pub(crate) fn run_with_short_guard(
             .and_then(|t| crate::unify::depth(t, g.seqs[s].len()))
             .map(|d| d.0)
     };
-    let mut links: Vec<(usize, usize)> = g.links.iter().map(|&(a, b)| (a.0, b.0)).collect();
-    if guard.is_some() || pan_plastid.is_some() { protect_physical_tracks(&text, &g.names, &mut links); }
-    let parts = components_of(g.names.len(), &links);
     // one stretch is a gene on assembled sequence, which holds each gene once
     let ip = PanelParams {
         k: p.k,
@@ -871,11 +868,33 @@ pub(crate) fn run_with_short_guard(
         min_gene_segments: 1,
         ..PanelParams::default()
     };
+    let mut links: Vec<(usize, usize)> = g.links.iter().map(|&(a, b)| (a.0, b.0)).collect();
+    let native_links = links.len();
+    if guard.is_some() || pan_plastid.is_some() {
+        protect_physical_tracks(&text, &g.names, &mut links);
+    }
+    let plastid_branches = if let Some((competition, reads)) =
+        pan_plastid.filter(|_| target_is_mito).zip(paired_reads)
+    {
+        let has_mt_gene = |part: &[usize]| {
+            sequence_genes(part.iter().map(|&s| g.seqs[s].as_slice()), panel, &ip).0.genes > 0
+        };
+        let excluded = competition.unanchored_branches(
+            &g, &links[..native_links], &links[native_links..], &depth_of, reads, has_mt_gene,
+        )?;
+        links.retain(|(a, b)| excluded.contains(a) == excluded.contains(b));
+        excluded
+    } else {
+        FxHashSet::default()
+    };
+    let parts = components_of(g.names.len(), &links);
     // segment ends with a link: (segment, right end?); `L a + b +` joins a's right end to b's left
     let mut linked_ends: FxHashSet<(usize, bool)> = FxHashSet::default();
     for &((a, fa), (b, fb)) in &g.links {
-        linked_ends.insert((a, fa));
-        linked_ends.insert((b, !fb));
+        if plastid_branches.contains(&a) == plastid_branches.contains(&b) {
+            linked_ends.insert((a, fa));
+            linked_ends.insert((b, !fb));
+        }
     }
     let mut stats = Vec::new();
     let mut genes = Vec::new();
@@ -1041,6 +1060,9 @@ pub(crate) fn run_with_short_guard(
             }
             GuardEvidence { status, host_depth_ratio: ratio.filter(|r| r.is_finite()), signal }
         });
+        if plastid_branches.contains(&part[0]) {
+            (kept, reason) = (false, "pan_plastid_spillover_branch");
+        }
         if !kept {
             removed.extend(part.iter().map(|&s| g.names[s].as_str()));
         }
@@ -1107,7 +1129,7 @@ pub(crate) fn run_with_short_guard(
     fs::create_dir_all(out_gfa.parent().unwrap_or(Path::new(".")))?;
     fs::write(out_gfa, filtered)?;
     // the safety net's removed components, kept apart for whoever wants to look at them
-    let excluded_gfa = if (p.gene_free_safety_net || guard.is_some()) && !removed.is_empty() {
+    let excluded_gfa = if (p.gene_free_safety_net || guard.is_some() || pan_plastid.is_some()) && !removed.is_empty() {
         let kept_segments: FxHashSet<&str> = components
             .iter()
             .filter(|c| c.kept)
@@ -1771,36 +1793,42 @@ mod tests {
         let graph_linked = sample(123, 530);
         let shared = sample(124, 530);
         let shallow = sample(125, 530);
+        let spillover_branch = sample(126, 700);
+        let read_linked = sample(127, 730);
         let pan = PanPlastid::new(
             [&mito, &shared].into_iter().map(|s| s.as_bytes()),
-            [&detached, &mate_linked, &graph_linked, &shared, &shallow]
+            [&detached, &mate_linked, &graph_linked, &shared, &shallow, &spillover_branch, &read_linked]
                 .into_iter().map(|s| s.as_bytes()),
         );
         let gfa = dir.join("native.gfa");
         fs::write(&gfa, format!(
             "S\tmt\t{mito}\tdp:f:32\nS\tdetached\t{detached}\tdp:f:210\n\
              S\tmate\t{mate_linked}\tdp:f:210\nS\tgraph\t{graph_linked}\tdp:f:210\n\
-             S\tshared\t{shared}\tdp:f:210\nS\tshallow\t{shallow}\tdp:f:40\nL\tmt\t+\tgraph\t+\t0M\n"
+             S\tshared\t{shared}\tdp:f:210\nS\tshallow\t{shallow}\tdp:f:40\n\
+             S\tspill\t{spillover_branch}\tdp:f:210\nS\tjunction\t{read_linked}\tdp:f:210\n\
+             L\tmt\t+\tgraph\t+\t0M\nL\tshared\t+\tspill\t+\t0M\nL\tshared\t+\tjunction\t+\t0M\n"
         )).unwrap();
         let reads = dir.join("reads.fastq");
         let qual = "I".repeat(150);
         fs::write(&reads, format!(
-            "@bridge/1\n{}\n+\n{qual}\n@bridge/2\n{}\n+\n{qual}\n",
-            &mito[..150], &mate_linked[..150],
+            "@bridge/1\n{}\n+\n{qual}\n@bridge/2\n{}\n+\n{qual}\n@junction\n{}{}\n+\n{qual}\n",
+            &mito[..150], &mate_linked[..150], &mito[..75], &read_linked[..75],
         )).unwrap();
         let out = dir.join("kept.gfa");
         let report = run_with_short_guard(
             &gfa, "mitochondrion", &panel(), &ComponentParams::default(),
             &out, &dir.join("components.json"), None, None, Some(&pan), Some(&[reads]),
         ).unwrap();
-        assert_eq!(report.removed_components, 1);
-        assert_eq!(report.removed_length, detached.len());
-        let excluded = report.components.iter().find(|c| !c.kept).unwrap();
-        assert_eq!(excluded.segments, ["detached"]);
-        assert_eq!(excluded.reason, "pan_plastid_spillover");
+        assert_eq!(report.removed_components, 2);
+        assert_eq!(report.removed_length, detached.len() + spillover_branch.len());
+        for (name, why) in [("detached", "pan_plastid_spillover"), ("spill", "pan_plastid_spillover_branch")] {
+            let excluded = report.components.iter().find(|c| c.segments == [name]).unwrap();
+            assert!(!excluded.kept);
+            assert_eq!(excluded.reason, why);
+        }
         let output = fs::read_to_string(out).unwrap();
         assert!(output.lines().any(|line| line == "L\tmt\t+\tgraph\t+\t0M"));
-        for name in ["mt", "mate", "graph", "shared", "shallow"] {
+        for name in ["mt", "mate", "graph", "shared", "shallow", "junction"] {
             assert!(output.lines().any(|line| line.starts_with(&format!("S\t{name}\t"))));
         }
     }
