@@ -26,6 +26,7 @@ const WORD_MASK: u64 = (1 << (5 * WORD)) - 1;
 const MAX_UNSUPPORTED_BP: usize = 66;
 const MIN_COVERED_BP: usize = 99;
 const STRONG_SINGLE_BP: usize = 300;
+const STRONG_ONT_SINGLE_BP: usize = 150;
 const MIN_SHORT_LOCUS_BP: usize = 63;
 const STRONG_SHORT_LOCUS_BP: usize = 105;
 
@@ -119,7 +120,7 @@ impl Index {
     pub(super) fn new(profiles: &Profiles, decoys: &Pack, host: Lineage, primary_code: u8, noisy: bool) -> Result<Self> {
         ensure!(decoys.genetic_code == 11 && !decoys.families.is_empty(),
             "the bacterial competition layer needs table 11 and at least one decoy family");
-        let mut codes = BTreeSet::from([1u8, 2, 4, 5, 11, primary_code]);
+        let mut codes = BTreeSet::from([1u8, 2, 3, 4, 5, 11, primary_code]);
         codes.extend(profiles.0.values().map(|p| p.default_genetic_code));
         let code_bits: BTreeMap<_, _> = codes.iter().enumerate().map(|(i, &code)| (code, 1u32 << i)).collect();
         let mut by_table = BTreeMap::<[u8; 64], u32>::new();
@@ -181,7 +182,7 @@ impl Index {
 
     pub(super) fn scan_ont(&self, read: &[u8]) -> Decision {
         match self.collinear.as_ref().and_then(|index| index.scan(read, &self.translations, &self.markers)) {
-            Some(loci) => self.decide(loci),
+            Some(loci) => self.decide_with(loci, STRONG_ONT_SINGLE_BP, true),
             None => Decision { conflicts: true, ..Decision::default() },
         }
     }
@@ -189,7 +190,7 @@ impl Index {
     pub(super) fn scan_short(&self, read: &[u8]) -> Decision {
         // Keep one conservative mate-level call and unassigned winning loci for
         // the fragment vote. The mate coordinates are never concatenated.
-        self.decide_with(self.exact_loci(read, MIN_SHORT_LOCUS_BP), STRONG_SHORT_LOCUS_BP)
+        self.decide_with(self.exact_loci(read, MIN_SHORT_LOCUS_BP), STRONG_SHORT_LOCUS_BP, false)
     }
 
     fn exact_loci(&self, read: &[u8], min_covered_bp: usize) -> Vec<Locus> {
@@ -243,10 +244,10 @@ impl Index {
     }
 
     fn decide(&self, loci: Vec<Locus>) -> Decision {
-        self.decide_with(loci, STRONG_SINGLE_BP)
+        self.decide_with(loci, STRONG_SINGLE_BP, false)
     }
 
-    fn decide_with(&self, mut loci: Vec<Locus>, strong_single_bp: usize) -> Decision {
+    fn decide_with(&self, mut loci: Vec<Locus>, strong_single_bp: usize, ont: bool) -> Decision {
         loci.sort_unstable_by_key(|hit| (Reverse(hit.covered), hit.start, hit.end, hit.marker));
         let mut winners: Vec<Locus> = Vec::new();
         for &hit in &loci {
@@ -281,7 +282,11 @@ impl Index {
         let candidate = source(best);
         let conflicts = winners.iter().copied().any(|h| source(h) != candidate);
         let two = winners.iter().copied().any(|other| source(other) == candidate && independent(best, other));
-        let strong = best.covered >= strong_single_bp && 3 * best.covered >= 2 * (best.end - best.start);
+        let strong = if ont {
+            best.covered >= strong_single_bp && 9 * best.covered >= 2 * (best.end - best.start)
+        } else {
+            best.covered >= strong_single_bp && 3 * best.covered >= 2 * (best.end - best.start)
+        };
         let winner = (!conflicts && (candidate.is_host(self.host) || two || strong)).then_some(candidate);
         Decision { winner, conflicts, loci: winners, ..Decision::default() }
     }
@@ -308,6 +313,14 @@ impl Index {
         let winner = (consistent_mates || decisions.iter().any(|call| call.winner == Some(source))).then_some(source);
         (winner, false)
     }
+
+    fn short_bait_veto(&self, source: Source) -> bool {
+        match source {
+            Source::Bacteria => true,
+            Source::Organelle { plastid: true, lineage } => !self.host.has_plastid() && lineage != self.host,
+            Source::Organelle { plastid: false, .. } => false,
+        }
+    }
 }
 
 /// Exact assembled-sequence competition for the opt-in short-read graph pass.
@@ -321,9 +334,9 @@ pub(crate) struct ShortGuard {
 pub(crate) struct ComponentAnchor {
     pub(crate) segment: String,
     pub(crate) source: String,
-    family: String,
-    interval: [usize; 2],
-    covered_bp: usize,
+    pub(crate) family: String,
+    pub(crate) interval: [usize; 2],
+    pub(crate) covered_bp: usize,
 }
 
 #[derive(Serialize)]
@@ -335,7 +348,13 @@ pub(crate) struct ComponentSignal {
     pub(crate) foreign_source: Option<String>,
     pub(crate) independent_foreign_families: bool,
     pub(crate) strongest_foreign_bp: usize,
-    anchors: Vec<ComponentAnchor>,
+    pub(crate) anchors: Vec<ComponentAnchor>,
+}
+
+impl ComponentSignal {
+    pub(crate) fn strongest_anchor_bp(&self) -> usize {
+        self.anchors.iter().map(|a| a.covered_bp).max().unwrap_or(0)
+    }
 }
 
 impl ShortGuard {
@@ -375,18 +394,52 @@ impl ShortGuard {
     ) -> ComponentSignal {
         let target = Source::from_target(self.index.host, organelle);
         let mut loci = Vec::<(&str, Locus)>::new();
+        let mut raw_loci = Vec::<(&str, Locus)>::new();
+        let mut raw_host = false;
         let mut conflict = false;
         for (segment, seq) in segments {
-            let call = self.index.scan(seq);
+            let raw = self.index.exact_loci(seq, MIN_COVERED_BP);
+            raw_host |= raw.iter().any(|&hit| self.index.markers[hit.marker].source.is_host(self.index.host));
+            raw_loci.extend(raw.iter().copied().map(|hit| (segment, hit)));
+            let call = self.index.decide(raw);
             conflict |= call.conflicts;
             loci.extend(call.loci.into_iter().map(|locus| (segment, locus)));
         }
         let source = |hit: Locus| self.index.markers[hit.marker].source;
         let host_marker = loci.iter().any(|&(_, hit)| source(hit).is_host(self.index.host));
         let host_target_marker = loci.iter().any(|&(_, hit)| Some(source(hit)) == target);
+        if loci.is_empty() && !raw_loci.is_empty() && !raw_host {
+            raw_loci.sort_unstable_by_key(|&(_, hit)| (Reverse(hit.covered), hit.start, hit.end, hit.marker));
+            for (segment, hit) in raw_loci {
+                if !loci.iter().any(|&(seg, prev)| seg == segment && prev.overlaps(hit)) {
+                    loci.push((segment, hit));
+                }
+            }
+        }
         let foreign: Vec<_> = loci.iter().copied().filter(|&(_, hit)| !source(hit).is_host(self.index.host)).collect();
-        let foreign_type = foreign.first().map(|&(_, hit)| source(hit));
-        conflict |= foreign.iter().any(|&(_, hit)| Some(source(hit)) != foreign_type);
+        let mut by_source: BTreeMap<String, (Source, usize)> = BTreeMap::new();
+        let mut total_foreign_bp = 0usize;
+        for &(_, hit) in &foreign {
+            let src = source(hit);
+            let entry = by_source.entry(src.label()).or_insert((src, 0));
+            entry.1 += hit.covered;
+            total_foreign_bp += hit.covered;
+        }
+        let dominant = by_source.values().max_by_key(|(src, bp)| (*bp, Reverse(src.label()))).copied();
+        let all_foreign_plastid_in_non_plastid_host = !self.index.host.has_plastid()
+            && !foreign.is_empty()
+            && foreign.iter().all(|&(_, hit)| matches!(source(hit), Source::Organelle { plastid: true, .. }));
+        let foreign_type = dominant.and_then(|(src, bp)| {
+            let clear = by_source.len() <= 1
+                || all_foreign_plastid_in_non_plastid_host
+                || bp * 10 >= total_foreign_bp * 7;
+            clear.then_some(src)
+        });
+        if !host_marker && foreign_type.is_some() {
+            conflict = false;
+        } else {
+            conflict |= foreign.iter().any(|&(_, hit)| Some(source(hit)) != foreign_type);
+        }
         let foreign_source = (!conflict && !host_marker).then_some(foreign_type).flatten().map(Source::label);
         let independent_foreign_families = foreign_source.is_some() && foreign.iter().enumerate().any(|(i, &(seg, a))| {
             foreign[..i].iter().any(|&(other, b)| (seg != other || a.disjoint(b))
@@ -482,7 +535,7 @@ impl Output {
             if conflicts { "ambiguous".into() } else { "unassigned".into() });
         *self.counts.entry(label.clone()).or_default() += 1;
         let Some(source) = winner else { return Ok(false); };
-        let excluded_from_primary = !source.is_host(index.host);
+        let excluded_from_primary = !source.is_host(index.host) && index.short_bait_veto(source);
         self.short_vetoes += usize::from(excluded_from_primary);
         let mates: Vec<_> = records.iter().flatten().map(|(record, call)| json!({
             "read_id": record.id, "file_index": record.file_index, "ordinal": record.ordinal,
@@ -657,14 +710,84 @@ mod tests {
     #[test]
     fn both_mates_vote_and_any_host_or_unresolved_conflict_protects_the_fragment() {
         let idx = index();
-        let weak_fungus = idx.decide_with(vec![hit(3, 0, 87)], STRONG_SHORT_LOCUS_BP);
-        let second_fungus = idx.decide_with(vec![hit(4, 0, 87)], STRONG_SHORT_LOCUS_BP);
-        let host = idx.decide_with(vec![hit(1, 0, 90)], STRONG_SHORT_LOCUS_BP);
-        let tie = idx.decide_with(vec![hit(1, 0, 90), hit(5, 0, 90)], STRONG_SHORT_LOCUS_BP);
+        let weak_fungus = idx.decide_with(vec![hit(3, 0, 87)], STRONG_SHORT_LOCUS_BP, false);
+        let second_fungus = idx.decide_with(vec![hit(4, 0, 87)], STRONG_SHORT_LOCUS_BP, false);
+        let host = idx.decide_with(vec![hit(1, 0, 90)], STRONG_SHORT_LOCUS_BP, false);
+        let tie = idx.decide_with(vec![hit(1, 0, 90), hit(5, 0, 90)], STRONG_SHORT_LOCUS_BP, false);
         assert_eq!(idx.short_fragment(&[&weak_fungus]), (None, false));
         assert_eq!(idx.short_fragment(&[&weak_fungus, &second_fungus]).0.map(Source::label).as_deref(), Some("fungi.mitochondrion"));
         assert_eq!(idx.short_fragment(&[&weak_fungus, &host]), (None, true));
         assert_eq!(idx.short_fragment(&[&weak_fungus, &tie]), (None, true));
+        assert!(idx.short_bait_veto(Source::Bacteria));
+        assert!(!idx.short_bait_veto(Source::Organelle { lineage: Lineage::Fungi, plastid: false }));
+        assert!(!idx.short_bait_veto(Source::Organelle { lineage: Lineage::Chlorophyta, plastid: true }));
+    }
+
+    #[test]
+    fn divergent_ont_fungi_table3_read_is_excluded_and_host_is_protected() {
+        let fungus = Source::Organelle { lineage: Lineage::Fungi, plastid: false };
+        let plant = Source::Organelle { lineage: Lineage::Landplants, plastid: false };
+        let mut codes = BTreeSet::from([1u8, 3, 4, 11]);
+        codes.clear();
+        codes.extend([1u8, 3, 4, 11]);
+        let mut by_table = BTreeMap::<[u8; 64], u32>::new();
+        let bits: BTreeMap<_, _> = codes.iter().enumerate().map(|(i, &c)| (c, 1u32 << i)).collect();
+        for (&code, &bit) in &bits {
+            *by_table.entry(genetic_code(code).unwrap()).or_default() |= bit;
+        }
+        let translations = by_table.into_iter().map(|(t, mask)| Translation { codons: Codons::new(t), mask }).collect();
+        let mut idx = Index { host: Lineage::Landplants, markers: Vec::new(), words: FxHashMap::default(),
+            collinear: Some(collinear::WordIndex::default()), translations };
+        let mut state = 99u64;
+        let protein: String = (0..220).map(|_| {
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+            char::from(b"ARNDCEQGHILKMFPSYTV"[(state % 18) as usize])
+        }).collect();
+        let host_prot: String = (0..180).map(|_| {
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+            char::from(b"ACDEFGHIKLMNPQRSTVWY"[(state % 20) as usize])
+        }).collect();
+        idx.add_marker(fungus, "cox2", bits[&3], [protein.as_str()].into_iter()).unwrap();
+        idx.add_marker(plant, "cox1", bits[&1], [host_prot.as_str()].into_iter()).unwrap();
+        idx.collinear.as_mut().unwrap().finish();
+        // Keep ~10 exact 6-aa blocks separated by mutated codons (~27% aa identity over 640 bp) using Table 3 codons.
+        let acids3 = genetic_code(3).unwrap();
+        let bases = b"ACGT";
+        let mut mutated = protein.as_bytes().to_vec();
+        for (i, b) in mutated.iter_mut().enumerate() {
+            let block_pos = i % 20;
+            if block_pos >= 7 {
+                *b = if *b == b'A' { b'G' } else { b'A' };
+            }
+        }
+        let dna: Vec<u8> = mutated.iter().flat_map(|&a| {
+            let p = acids3.iter().position(|&aa| aa == a).unwrap();
+            [bases[p / 16], bases[p / 4 % 4], bases[p % 4]]
+        }).collect();
+        let call = idx.scan_ont(&dna);
+        assert!(call.excludes(Lineage::Landplants), "expected divergent table-3 fungal read excluded");
+        // Adding a host locus must protect the read cleanly.
+        let combined = [dna.as_slice(), &to_dna(&host_prot)].concat();
+        assert!(!idx.scan_ont(&combined).excludes(Lineage::Landplants));
+    }
+
+    #[test]
+    fn short_guard_signal_resolves_dominant_non_host_plastid_tie() {
+        let mut idx = Index { host: Lineage::Fungi, markers: Vec::new(), words: FxHashMap::default(),
+            collinear: None,
+            translations: vec![Translation { codons: Codons::new(genetic_code(11).unwrap()), mask: 1 }] };
+        let dom = "ARNDCEQGHILKMFPSTWYV".repeat(5);
+        let sub = "VYWTSPFMKLIHGQECDNRA".repeat(3);
+        let plant_pt = Source::Organelle { lineage: Lineage::Landplants, plastid: true };
+        let algae_pt = Source::Organelle { lineage: Lineage::Chlorophyta, plastid: true };
+        idx.add_marker(plant_pt, "atpa", 1, [dom.as_str()].into_iter()).unwrap();
+        idx.add_marker(algae_pt, "psba", 1, [sub.as_str()].into_iter()).unwrap();
+        let guard = ShortGuard { index: idx, export_bins: false, guard_only: false };
+        let seq = [to_dna(&dom), b"NNNN".to_vec(), to_dna(&sub)].concat();
+        let sig = guard.signal("mitochondrion", [("u1", seq.as_slice())].into_iter());
+        assert!(!sig.conflict);
+        assert_eq!(sig.foreign_source.as_deref(), Some("landplants.plastid"));
+        assert!(sig.independent_foreign_families);
     }
 
 }

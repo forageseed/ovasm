@@ -663,6 +663,7 @@ impl ComponentFilter {
     /// the full report to `json`.
     fn keep_target(
         &self, graph: &Path, kept: &Path, json: &Path, other: Option<&crate::graph_end_addback::Words>,
+        paired_reads: Option<&[PathBuf]>,
     ) -> Result<ComponentsReport> {
         let report = components::run_with_short_guard(
             graph,
@@ -673,6 +674,7 @@ impl ComponentFilter {
             json,
             other,
             self.short_guard.as_ref(),
+            paired_reads,
         )?;
         if report.removed_components > 0 {
             log(&format!(
@@ -924,7 +926,8 @@ impl Attempts for GraphAttempts<'_> {
         let (graph, total_length, unitigs) = match self.filter {
             Some(f) => {
                 let stage = StageGuard::start("filter");
-                let kept = f.keep_target(&graph, &filtered, &components_json, self.finished_plastid_words)?;
+                let paired = (self.read_type == ReadType::Sr && f.short_guard.is_some()).then_some(self.reads);
+                let kept = f.keep_target(&graph, &filtered, &components_json, self.finished_plastid_words, paired)?;
                 stage.finish_with(json!({
                     "graph": file_name(&filtered),
                     "kept_bp": kept.kept_length,
@@ -2085,7 +2088,8 @@ fn run_replicates(
         let graph = match filter {
             Some(f) => {
                 let kept = d.join("assembly.filtered.gfa");
-                f.keep_target(&assembled, &kept, &d.join("components.json"), None)?;
+                let paired = (cfg.read_type == ReadType::Sr && f.short_guard.is_some()).then_some(sub_reads);
+                f.keep_target(&assembled, &kept, &d.join("components.json"), None, paired)?;
                 kept
             }
             None => assembled,

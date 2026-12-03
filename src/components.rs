@@ -580,6 +580,217 @@ fn guard_call(signal: &ComponentSignal, target_gene: bool, ratio: Option<f64>) -
     }
 }
 
+fn exclude_foreign_component<'a>(
+    component: &mut ComponentReport,
+    status: &'static str,
+    reason: &'static str,
+    foreign_source: Option<String>,
+    parts_i: &[usize],
+    g: &'a crate::evidence::Graph,
+    removed: &mut FxHashSet<&'a str>,
+) {
+    if let Some(ck) = &mut component.cross_kingdom {
+        ck.status = status;
+        if let Some(src) = foreign_source {
+            ck.signal.foreign_source = Some(src);
+        }
+    }
+    component.kept = false;
+    component.reason = reason;
+    component.target_assignment = "excluded";
+    removed.extend(parts_i.iter().map(|&s| g.names[s].as_str()));
+}
+
+fn hash_pair_name(name: &[u8]) -> u64 {
+    use std::hash::Hasher as _;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write(name);
+    h.finish()
+}
+
+fn read_unique_component(seq: &[u8], kmer_comp: &FxHashMap<u64, u32>) -> Option<usize> {
+    if kmer_comp.is_empty() || seq.len() < 31 {
+        return None;
+    }
+    let mut found: Option<usize> = None;
+    for (_, kmer) in crate::kmer::CanonicalKmers::new(seq, 31) {
+        let Some(&cid) = kmer_comp.get(&kmer) else { continue; };
+        let cid = cid as usize;
+        match found {
+            None => found = Some(cid),
+            Some(prev) if prev == cid => {}
+            Some(_) => return None,
+        }
+    }
+    found
+}
+
+fn apply_short_guard_propagation<'a>(
+    components: &mut [ComponentReport],
+    removed: &mut FxHashSet<&'a str>,
+    g: &'a crate::evidence::Graph,
+    parts: &[Vec<usize>],
+    paired_reads: Option<&[PathBuf]>,
+) -> Result<()> {
+    // Pass 2: components predicting an already-confirmed foreign source with zero host evidence.
+    let mut confirmed_sources: FxHashSet<String> = components.iter()
+        .filter_map(|c| c.cross_kingdom.as_ref())
+        .filter(|e| e.status == "foreign_component")
+        .filter_map(|e| e.signal.foreign_source.clone())
+        .collect();
+    if confirmed_sources.is_empty() {
+        return Ok(());
+    }
+    for i in 0..components.len() {
+        let c = &components[i];
+        if !c.kept || !c.target_genes.is_empty() {
+            continue;
+        }
+        let Some(ck) = &c.cross_kingdom else { continue; };
+        let anchor_bp = ck.signal.strongest_foreign_bp.max(ck.signal.strongest_anchor_bp());
+        let matches_confirmed = ck.status == "insufficient_foreign_evidence_at_component_depth"
+            && anchor_bp >= 99
+            && ck.signal.foreign_source.as_ref().is_some_and(|s| confirmed_sources.contains(s));
+        if matches_confirmed {
+            exclude_foreign_component(
+                &mut components[i],
+                "foreign_component",
+                "cross_kingdom_confirmed_foreign_source",
+                None,
+                &parts[i],
+                g,
+                removed,
+            );
+        }
+    }
+
+    // Pass 3: paired-end mate-link propagation onto gene-free components with 0 host mate links.
+    let Some(paths) = paired_reads.filter(|p| !p.is_empty()) else { return Ok(()); };
+    let existing: Vec<PathBuf> = paths.iter().filter(|p| p.is_file()).cloned().collect();
+    if existing.is_empty() {
+        return Ok(());
+    }
+    let has_gene_free_kept = components.iter().any(|c| {
+        c.kept && c.target_genes.is_empty() && c.cross_kingdom.as_ref().is_some_and(|ck| {
+            !ck.signal.host_marker && matches!(
+                ck.status,
+                "no_foreign_evidence" | "insufficient_foreign_evidence_at_component_depth"
+                    | "no_depth_against_host_component"
+            )
+        })
+    });
+    if !has_gene_free_kept {
+        return Ok(());
+    }
+    const AMBIGUOUS: u32 = u32::MAX;
+    let mut kmer_comp: FxHashMap<u64, u32> = FxHashMap::default();
+    for (cid, part) in parts.iter().enumerate() {
+        let cid_u32 = cid as u32;
+        for &seg in part {
+            let seq = &g.seqs[seg];
+            if seq.len() < 31 { continue; }
+            for (_, kmer) in crate::kmer::CanonicalKmers::new(seq, 31) {
+                kmer_comp.entry(kmer)
+                    .and_modify(|prev| if *prev != cid_u32 { *prev = AMBIGUOUS; })
+                    .or_insert(cid_u32);
+            }
+        }
+    }
+    kmer_comp.retain(|_, &mut v| v != AMBIGUOUS);
+    if kmer_comp.is_empty() {
+        return Ok(());
+    }
+
+    let mut pair_first: FxHashMap<u64, u32> = FxHashMap::default();
+    let mut mate_links: FxHashMap<(usize, usize), usize> = FxHashMap::default();
+    let (rx, worker) = crate::recruit::read_batches(&existing);
+    for batch in rx {
+        for read in batch {
+            let key = hash_pair_name(crate::recruit::sample_name(&read.id, true));
+            let comp = read_unique_component(&read.seq, &kmer_comp)
+                .map_or(AMBIGUOUS, |c| c as u32);
+            if let Some(first) = pair_first.remove(&key) {
+                if first != AMBIGUOUS && comp != AMBIGUOUS && first != comp {
+                    let (a, b) = (first as usize, comp as usize);
+                    *mate_links.entry((a, b)).or_default() += 1;
+                    *mate_links.entry((b, a)).or_default() += 1;
+                }
+            } else {
+                pair_first.insert(key, comp);
+            }
+        }
+    }
+    worker.join().map_err(|_| anyhow::anyhow!("paired component reader panicked"))??;
+
+    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); components.len()];
+    for ((a, b), count) in mate_links {
+        adj[a].push((b, count));
+    }
+
+    loop {
+        let mut changed = false;
+        for i in 0..components.len() {
+            let c = &components[i];
+            if !c.kept || !c.target_genes.is_empty() || c.nuclear_rdna_bp > 0 {
+                continue;
+            }
+            let Some(ck) = &c.cross_kingdom else { continue; };
+            if ck.signal.host_marker || !matches!(
+                ck.status,
+                "no_foreign_evidence" | "insufficient_foreign_evidence_at_component_depth"
+                    | "no_depth_against_host_component"
+            ) {
+                continue;
+            }
+            let mut host_mates = 0usize;
+            let mut other_kept_mates = 0usize;
+            let mut by_source: BTreeMap<String, usize> = BTreeMap::new();
+            let mut total_foreign = 0usize;
+            for &(nb, cnt) in &adj[i] {
+                let nbc = &components[nb];
+                if nbc.kept {
+                    let protects_host = !nbc.target_genes.is_empty()
+                        || nbc.cross_kingdom.as_ref().is_some_and(|e| e.signal.host_marker || e.status == "host_evidence");
+                    if protects_host {
+                        host_mates += cnt;
+                    } else {
+                        other_kept_mates += cnt;
+                    }
+                } else if let Some(src) = nbc.cross_kingdom.as_ref()
+                    .filter(|e| e.status == "foreign_component")
+                    .and_then(|e| e.signal.foreign_source.as_ref())
+                {
+                    *by_source.entry(src.clone()).or_default() += cnt;
+                    total_foreign += cnt;
+                }
+            }
+            if host_mates > 0 || total_foreign < 3 {
+                continue;
+            }
+            let Some((dom_src, dom_cnt)) = by_source.into_iter().max_by(|(sa, ca), (sb, cb)| ca.cmp(cb).then_with(|| sb.cmp(sa))) else {
+                continue;
+            };
+            if dom_cnt * 10 >= (total_foreign + other_kept_mates) * 9 && confirmed_sources.contains(&dom_src) {
+                confirmed_sources.insert(dom_src.clone());
+                exclude_foreign_component(
+                    &mut components[i],
+                    "foreign_component",
+                    "cross_kingdom_foreign_mate_linked",
+                    Some(dom_src),
+                    &parts[i],
+                    g,
+                    removed,
+                );
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub fn run(
     gfa: &Path,
     organelle: &str,
@@ -603,13 +814,14 @@ pub fn run_with_other(
     out_json: &Path,
     other_words: Option<&FxHashSet<u64>>,
 ) -> Result<ComponentsReport> {
-    run_with_short_guard(gfa, organelle, panel, p, out_gfa, out_json, other_words, None)
+    run_with_short_guard(gfa, organelle, panel, p, out_gfa, out_json, other_words, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_with_short_guard(
     gfa: &Path, organelle: &str, panel: &Panel, p: &ComponentParams,
-    out_gfa: &Path, out_json: &Path, other_words: Option<&FxHashSet<u64>>, guard: Option<&ShortGuard>,
+    out_gfa: &Path, out_json: &Path, other_words: Option<&FxHashSet<u64>>,
+    guard: Option<&ShortGuard>, paired_reads: Option<&[PathBuf]>,
 ) -> Result<ComponentsReport> {
     let stage_guard = crate::metrics::StageGuard::start("components");
     let target_is_mito = match organelle {
@@ -846,6 +1058,11 @@ pub(crate) fn run_with_short_guard(
             target_assignment,
             cross_kingdom,
         });
+    }
+    if guard.is_some() {
+        apply_short_guard_propagation(
+            &mut components, &mut removed, &g, parts.as_slice(), paired_reads,
+        )?;
     }
     for (path, assignment) in [
         (&p.out_assigned_gfa, "candidate_target"),
@@ -1666,5 +1883,101 @@ mod origin_tests {
         o.associated_reads = 2;
         o.nuclear_covered_intervals = vec![(0, 9)];
         assert!(o.nuclear_only().is_err());
+    }
+}
+
+#[cfg(test)]
+mod short_guard_propagation_tests {
+    use super::*;
+    use crate::seed_detect_cli::first_round::{ComponentAnchor, ComponentSignal};
+
+    #[test]
+    fn confirmed_source_and_paired_mate_links_clean_foreign_without_touching_host() {
+        let dir = std::env::temp_dir().join(format!("ovasm-ck-prop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let host_seq = "ACGTACGTACTG".repeat(30);
+        let foreign_confirmed_seq = "TTGCAATTGCAACGT".repeat(24);
+        let foreign_insuff_seq = "GGATCCGGATCCAT".repeat(20);
+        let foreign_mate_seq = "CCGGTTAACCAAGG".repeat(20);
+        let bridged_seq = "GATTACAGATTACA".repeat(20);
+        let gfa = dir.join("g.gfa");
+        fs::write(&gfa, format!(
+            "H\tVN:Z:1.0\nS\th\t{host_seq}\nS\tf1\t{foreign_confirmed_seq}\n\
+             S\tf2\t{foreign_insuff_seq}\nS\tf3\t{foreign_mate_seq}\nS\tb\t{bridged_seq}\n"
+        )).unwrap();
+        let g = parse_gfa(&gfa).unwrap();
+        let fq = dir.join("paired.fastq");
+        let mut reads = String::new();
+        for i in 0..4 {
+            reads.push_str(&format!(
+                "@r{i}/1\n{r1}\n+\n{q1}\n@r{i}/2\n{r2}\n+\n{q2}\n",
+                r1 = &foreign_confirmed_seq[..60], q1 = "I".repeat(60),
+                r2 = &foreign_mate_seq[..60], q2 = "I".repeat(60),
+            ));
+            reads.push_str(&format!(
+                "@m{i}/1\n{r1}\n+\n{q1}\n@m{i}/2\n{r2}\n+\n{q2}\n",
+                r1 = &foreign_confirmed_seq[..60], q1 = "I".repeat(60),
+                r2 = &bridged_seq[..60], q2 = "I".repeat(60),
+            ));
+            reads.push_str(&format!(
+                "@h{i}/1\n{r1}\n+\n{q1}\n@h{i}/2\n{r2}\n+\n{q2}\n",
+                r1 = &host_seq[..60], q1 = "I".repeat(60),
+                r2 = &bridged_seq[..60], q2 = "I".repeat(60),
+            ));
+        }
+        fs::write(&fq, reads).unwrap();
+        let mk_comp = |id: usize, name: &str, kept: bool, status: &'static str, src: Option<&str>, anchor_bp: usize| ComponentReport {
+            id,
+            segments: vec![name.into()],
+            length: g.seqs[id].len(),
+            depth: Some(10.0),
+            depth_ratio: Some(1.0),
+            target_genes: if name == "h" { vec![("cox1".into(), 1)] } else { Vec::new() },
+            other_genes: Vec::new(),
+            kept,
+            reason: if kept { "reference" } else { "cross_kingdom_foreign_component" },
+            nuclear_rdna_bp: 0,
+            other_kmer_share: None,
+            read_origin_evidence: Vec::new(),
+            read_origin_status: None,
+            target_assignment: if kept { "candidate_target" } else { "excluded" },
+            cross_kingdom: Some(GuardEvidence {
+                status,
+                host_depth_ratio: Some(1.0),
+                signal: ComponentSignal {
+                    host_marker: name == "h",
+                    host_target_marker: name == "h",
+                    conflict: false,
+                    foreign_source: src.map(str::to_owned),
+                    independent_foreign_families: anchor_bp >= 600,
+                    strongest_foreign_bp: if anchor_bp >= 150 { anchor_bp } else { 0 },
+                    anchors: if anchor_bp > 0 {
+                        vec![ComponentAnchor {
+                            segment: name.into(),
+                            source: src.unwrap().into(),
+                            family: "atpa".into(),
+                            interval: [0, anchor_bp],
+                            covered_bp: anchor_bp,
+                        }]
+                    } else { Vec::new() },
+                },
+            }),
+        };
+        let mut comps = vec![
+            mk_comp(0, "h", true, "host_evidence", None, 0),
+            mk_comp(1, "f1", false, "foreign_component", Some("landplants.plastid"), 600),
+            mk_comp(2, "f2", true, "insufficient_foreign_evidence_at_component_depth", Some("landplants.plastid"), 120),
+            mk_comp(3, "f3", true, "no_foreign_evidence", None, 0),
+            mk_comp(4, "b", true, "no_foreign_evidence", None, 0),
+        ];
+        let parts: Vec<Vec<usize>> = (0..5).map(|i| vec![i]).collect();
+        let mut removed = FxHashSet::from_iter(["f1"]);
+        apply_short_guard_propagation(&mut comps, &mut removed, &g, &parts, Some(&[fq])).unwrap();
+        assert!(!comps[2].kept && comps[2].reason == "cross_kingdom_confirmed_foreign_source");
+        assert!(!comps[3].kept && comps[3].reason == "cross_kingdom_foreign_mate_linked");
+        assert!(comps[4].kept, "host-mate-linked component must stay protected");
+        assert!(comps[0].kept);
+        let _ = fs::remove_dir_all(dir);
     }
 }

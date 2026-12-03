@@ -10,10 +10,12 @@ use super::{Locus, Marker, Translation, STOP};
 const WIDTH: usize = 6;
 const WIDTH_BP: usize = 3 * WIDTH;
 const MASK: u64 = (1 << (5 * WIDTH)) - 1;
-const MAX_GAP: usize = 96;
+const MAX_GAP: usize = 150;
 const MAX_POSTINGS: usize = 32;
 const MAX_ANCHORS: usize = 32_768;
 const MIN_COVERED: usize = 96;
+const MIN_DIVERGENT_COVERED: usize = 120;
+const MIN_DIVERGENT_ANCHORS: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Posting {
@@ -31,6 +33,7 @@ struct Anchor {
 struct Chain {
     first: usize,
     covered: usize,
+    anchors: usize,
 }
 
 #[derive(Default)]
@@ -122,7 +125,7 @@ fn chain(anchors: &[Anchor], marker: usize) -> Vec<Locus> {
     let mut paths = Vec::<Chain>::with_capacity(anchors.len());
     let mut candidates = Vec::new();
     for (i, current) in anchors.iter().enumerate() {
-        let mut best = Chain { first: i, covered: WIDTH_BP };
+        let mut best = Chain { first: i, covered: WIDTH_BP, anchors: 1 };
         for (p, prior) in anchors[..i].iter().enumerate().rev() {
             let dq = current.read_bp - prior.read_bp;
             if dq > MAX_GAP {
@@ -141,13 +144,18 @@ fn chain(anchors: &[Anchor], marker: usize) -> Vec<Locus> {
             }
             let covered = paths[p].covered + dq.min(WIDTH_BP);
             if covered > best.covered {
-                best = Chain { first: paths[p].first, covered };
+                best = Chain { first: paths[p].first, covered, anchors: paths[p].anchors + 1 };
             }
         }
         paths.push(best);
         let start = anchors[best.first].read_bp;
         let end = current.read_bp + WIDTH_BP;
-        if best.covered >= MIN_COVERED && 2 * best.covered >= end - start {
+        let span = end - start;
+        let dense = best.covered >= MIN_COVERED && 2 * best.covered >= span;
+        let divergent = best.covered >= MIN_DIVERGENT_COVERED
+            && best.anchors >= MIN_DIVERGENT_ANCHORS
+            && 9 * best.covered >= 2 * span;
+        if dense || divergent {
             candidates.push(Locus { marker, start, end, covered: best.covered });
         }
     }
