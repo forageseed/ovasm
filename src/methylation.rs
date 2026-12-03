@@ -495,7 +495,7 @@ fn parse_aux_mm_ml(mut aux: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
 }
 
 /// Stream all primary non-QC-fail records from the original BAM.
-fn stream_original_bam(
+pub(crate) fn stream_original_bam(
     bam_path: &Path,
     need_mods: bool,
     mut cb: impl FnMut(BamRead) -> Result<bool>,

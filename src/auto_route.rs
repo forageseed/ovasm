@@ -177,7 +177,7 @@ impl<'a> Receipt<'a> {
 
 fn visit(path: &Path, mods: bool, mut record: impl FnMut(Rec, bool) -> Result<bool>) -> Result<()> {
     if crate::methylation::is_bam_path(path) {
-        return crate::methylation::for_each_bam_read(path, mods, |r| {
+        return crate::methylation::stream_original_bam(path, mods, |r| {
             let tagged = r.mm.is_some_and(|mm| !mm.is_empty()) && r.ml.is_some_and(|ml| !ml.is_empty());
             record(Rec { id: r.name, seq: r.seq, qual: r.qual }, tagged)
         });
