@@ -4325,7 +4325,8 @@ impl Drop for RemoveFastqOnDrop {
 /// The rescues' read files (graph-end add-back's too), deleted when the returned guard drops.
 fn cleanup_rescue_reads(dir: &Path) -> RemoveFastqOnDrop {
     RemoveFastqOnDrop(
-        [AUTONOMOUS_CIRCLE_RESCUE_DIR, LOCAL_OPEN_CLOSE_DIR, GRAPH_END_ADDBACK_DIR].map(|sub| dir.join(sub)).to_vec(),
+        [AUTONOMOUS_CIRCLE_RESCUE_DIR, LOCAL_OPEN_CLOSE_DIR, GRAPH_END_ADDBACK_DIR, CROSS_MOLECULE_ADDBACK_DIR]
+            .map(|sub| dir.join(sub)).to_vec(),
     )
 }
 
@@ -5202,6 +5203,7 @@ fn lower_gate_cache(cache: &Path) -> PathBuf {
 }
 
 const GRAPH_END_ADDBACK_DIR: &str = "graph-end-addback";
+const CROSS_MOLECULE_ADDBACK_DIR: &str = "cross-molecule-addback";
 
 /// The files whose sequence counts as represented when unplaced graph segments are exported:
 /// the representatives and their reported configurations (`linearize` writes both).
@@ -5407,30 +5409,109 @@ fn add_back_graph_end_round(
     }
     write_json(&sub.join("rescue.json"), &audit)?;
     if !kept { return Ok(None); }
+    install_addback_attempt(sub, attempts.dir, graph_name)?;
+    Ok(Some((outcome, with, report.mtpt_supported_ends > 0, report.bases)))
+}
+
+fn install_addback_attempt(sub: &Path, dir: &Path, graph_name: &str) -> Result<()> {
     // Linearization stores absolute FASTA paths; update them before installation.
     let linear_path = sub.join("linearization.json");
     let mut linear = read_json(&linear_path)?;
     let evidence_path = sub.join("evidence.json");
     let mut evidence = read_json(&evidence_path)?;
-    evidence["graph"] = json!(path_str(&attempts.dir.join(graph_name)));
+    evidence["graph"] = json!(path_str(&dir.join(graph_name)));
     write_json(&evidence_path, &evidence)?;
     linear["graph"] = evidence["graph"].clone();
-    linear["evidence"] = json!(path_str(&attempts.dir.join("evidence.json")));
+    linear["evidence"] = json!(path_str(&dir.join("evidence.json")));
     for (key, file) in [
         ("configurations_fasta", "molecules.configurations.fasta"),
         ("partial_fasta", "molecules.partial.fasta"),
     ] {
         if linear[key].is_string() {
-            linear[key] = json!(path_str(&attempts.dir.join(file)));
+            linear[key] = json!(path_str(&dir.join(file)));
         }
     }
     write_json(&linear_path, &linear)?;
     for f in ATTEMPT_FILES {
-        let (from, to) = (sub.join(f), attempts.dir.join(f));
+        let (from, to) = (sub.join(f), dir.join(f));
         if from.exists() { fs::rename(&from, &to)?; }
         else if to.exists() { fs::remove_file(&to)?; }
     }
-    Ok(Some((outcome, with, report.mtpt_supported_ends > 0, report.bases)))
+    Ok(())
+}
+
+fn add_back_cross_molecule_span(
+    attempts: &GraphAttempts<'_>,
+    initial: &Outcome,
+    plastid: &crate::graph_end_addback::Words,
+    pool: &Path,
+    bases: u64,
+) -> Result<Option<(Outcome, Vec<PathBuf>)>> {
+    use crate::cross_molecule_addback::{collect, MAX_POOL_BYTES};
+    if !(2..=6).contains(&initial.molecules)
+        || initial.open_ends != 0
+        || initial.circular_bases != initial.molecule_bases
+        || initial.molecule_bases > 2_000_000
+        || fs::metadata(pool)?.len() > MAX_POOL_BYTES
+    {
+        return Ok(None);
+    }
+    let before_path = attempts.dir.join("molecules.fasta");
+    let before = parse_fasta_records(&before_path)?;
+    let sub = attempts.dir.join(CROSS_MOLECULE_ADDBACK_DIR);
+    fs::create_dir_all(&sub)?;
+    let rescued = sub.join("reads.fastq");
+    let cap = (bases.saturating_mul(16) / 100).min(20_000_000);
+    let Some(selected) = collect(&before, plastid, pool, attempts.reads, &rescued, cap)? else {
+        return Ok(None);
+    };
+    log(&format!(
+        "cross-molecule add-back: {} spanning reads, {} bp interval, {} reads ({} bp) retained",
+        selected.witnesses, selected.span_bp, selected.reads, selected.bases,
+    ));
+    let mut with = attempts.reads.to_vec();
+    with.push(rescued);
+    let mut retry = GraphAttempts {
+        reads: &with, dir: &sub, rescued_repeat_copies: true, ..*attempts
+    };
+    let mut audit = json!({
+        "spanning_reads": selected.witnesses, "span_bp": selected.span_bp,
+        "added_reads": selected.reads, "added_bases": selected.bases,
+        "spanning_read_ids": selected.witness_ids,
+        "novel_words": selected.novel.len(), "kept": false,
+    });
+    let ladder = match k_ladder(&mut retry, true, Some(initial.k)) {
+        Ok(ladder) => ladder,
+        Err(error) => {
+            log(&format!("cross-molecule add-back retry failed: {error:#}"));
+            audit["error"] = json!(format!("{error:#}"));
+            write_json(&sub.join("rescue.json"), &audit)?;
+            return Ok(None);
+        }
+    };
+    let outcome = *ladder.result();
+    let after_path = sub.join("molecules.fasta");
+    let after = if ladder.accepted && after_path.is_file() {
+        parse_fasta_records(&after_path)?
+    } else {
+        Vec::new()
+    };
+    let embedded = selected.novel.intersection(&crate::graph_end_addback::plastid_words(&after)).count();
+    let kept = embedded * 4 >= selected.novel.len() * 3
+        && outcome.molecule_bases <= initial.molecule_bases + 3 * selected.span_bp as u64
+        && crate::graph_end_addback::preserves_mitochondrion(&before, &after, plastid);
+    audit["represented_novel_words"] = json!(embedded);
+    audit["kept"] = json!(kept);
+    log(&format!("cross-molecule add-back retry: {embedded} recovered words, kept={kept}"));
+    if kept {
+        let previous = sub.join("previous_molecules.fasta");
+        fs::copy(&before_path, &previous)?;
+        audit["previous_molecules"] = json!(path_str(&previous));
+        let graph_name = if attempts.filter.is_some() { "assembly.filtered.gfa" } else { "assembly.gfa" };
+        install_addback_attempt(&sub, attempts.dir, graph_name)?;
+    }
+    write_json(&sub.join("rescue.json"), &audit)?;
+    Ok(kept.then_some((outcome, with)))
 }
 
 /// Whether `assemble_organelle` reads the plastid's words from the recruited plastid reads
@@ -5673,6 +5754,29 @@ fn assemble_organelle(
         }
         stage_profiles.push(addback_guard.finish());
         crate::metrics::trim_allocator();
+    }
+    if graph_end_retry_accepted
+        && cfg.read_type == ReadType::Hifi
+        && cfg.seed_lineage == crate::seeddb::Lineage::Landplants
+        && !cfg.gated_recruit && !cfg.methylation && !cfg.recover_mito_paths
+    {
+        if let (Some(pool), Some(plastid), Some((_, bases))) = (&pool, finished_plastid, recruited.kept) {
+            let guard = StageGuard::start("cross_molecule_addback");
+            let current = GraphAttempts { reads: &reads_used, ..attempts };
+            if let Some((outcome, with)) = add_back_cross_molecule_span(
+                &current, ladder.result(), &plastid.words, pool, bases,
+            )? {
+                ladder.chosen = ladder.tried.len();
+                ladder.tried.push(outcome);
+                reads_used = with;
+            }
+            let audit = dir.join(CROSS_MOLECULE_ADDBACK_DIR).join("rescue.json");
+            if audit.is_file() {
+                files.insert("cross_molecule_addback".into(), path_str(&audit));
+            }
+            stage_profiles.push(guard.finish());
+            crate::metrics::trim_allocator();
+        }
     }
     let is_mt_hifi_landplant = cfg.read_type == ReadType::Hifi
         && organelle == "mitochondrion"

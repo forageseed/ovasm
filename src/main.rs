@@ -14,6 +14,7 @@ mod bait;
 mod chromosomes;
 mod close;
 mod components;
+mod cross_molecule_addback;
 mod correct;
 mod evidence;
 mod exact_placements;
