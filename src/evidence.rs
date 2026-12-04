@@ -1557,7 +1557,7 @@ fn extend_inverted_repeat_chains(
         let ((anchor, _), first) = ways.first_key_value()?;
         let ((other, _), second) = ways.last_key_value()?;
         if ways.len() != 2 || anchor != other || *anchor == from.0
-            || (repeat[*anchor])
+            || repeat[*anchor]
             || first.min(second) * 3 < *first.max(second)
             || [false, true].iter().any(|&strand| {
                 !ends.get(&(*anchor, strand)).is_some_and(|ways| {
@@ -1575,7 +1575,7 @@ fn extend_inverted_repeat_chains(
             let endpoint = (segment, strand);
             let Some((near, near_reads)) = flank(endpoint) else { continue };
             let mut path = Vec::new();
-            let mut seen = FxHashSet::default();
+            let mut seen = rustc_hash::FxHashSet::default();
             let mut end = flip(endpoint);
             let mut weakest = u64::MAX;
             while end.0 != near && seen.insert(end.0) && depth.at_least(end.0, 1.10) {
@@ -2737,6 +2737,30 @@ mod tests {
             repeat_segments(&g, 1000, &[true; 5], &RepeatDepth::legacy(&g, Some(&depth))),
             vec![false, true, true, false, false, false]
         );
+    }
+
+    #[test]
+    fn inverted_repeat_chain_needs_two_reciprocal_flanks_and_a_supported_join() {
+        let g = Graph {
+            names: (0..4).map(|i| format!("u{i}")).collect(),
+            seqs: [110_000, 29_000, 20_000, 11_000].map(|n| vec![b'A'; n]).into(),
+            links: vec![
+                ((0, false), (2, false)),
+                ((0, true), (2, false)),
+                ((1, false), (3, false)),
+                ((1, false), (3, true)),
+                ((1, true), (2, true)),
+            ],
+            overlaps: vec![0; 5],
+        };
+        let depth = RepeatDepth::legacy(&g, Some(&[130.0, 192.0, 155.0, 118.0]));
+        let initial = [false, true, false, false];
+        let mut repeat = initial;
+        extend_inverted_repeat_chains(&g, &[159, 137, 179, 176, 818], &depth, &mut repeat);
+        assert_eq!(repeat, [false, true, true, false]);
+        let mut repeat = initial;
+        extend_inverted_repeat_chains(&g, &[159, 137, 179, 176, 15], &depth, &mut repeat);
+        assert_eq!(repeat, initial);
     }
 
     #[test]
