@@ -157,10 +157,7 @@ impl Probe {
                 continue;
             }
             if let Some((seq, motifs)) = candidate {
-                let verified = verifier.verify(seq);
-                if winner(verified.each_ref().map(BTreeSet::len), BROAD_SINGLE_READ_VERIFIED) == Some(index)
-                    && verified[index].intersection(&motifs).count() >= BROAD_SINGLE_READ_VERIFIED
-                {
+                if verifier.verify_broad_dna(seq, index, &motifs) >= BROAD_SINGLE_READ_VERIFIED {
                     score.verified_broad_dna_reads = 1;
                 }
             }

@@ -2954,14 +2954,10 @@ fn established_leftovers_at_depth(
     genomic_kmers: usize,
     established_bases: u64,
 ) -> bool {
-    coherent_leftover_depth(depths, own, genomic_kmers as f64 * own > established_bases as f64)
-}
-
-fn coherent_leftover_depth(depths: &mut [u32], own: f64, tight_band: bool) -> bool {
     if !new_sequence_at_depth(depths, own) {
         return false;
     }
-    if !tight_band {
+    if genomic_kmers as f64 * own <= established_bases as f64 {
         return true;
     }
     let (median, upper) = depth_mid_upper(depths);
@@ -5797,17 +5793,8 @@ pub(crate) fn run_with_options_and_gate(
                         }
                         let solid = genomic;
                         let outgrow = leftovers_outgrow_their_depth(solid, picked_bases, longest, own);
-                        // When the single-copy library was barely sampled, a broad pile of
-                        // nuclear repeats can still have the target's median depth. An exception
-                        // to the read-base budget then needs the same tighter band as a
-                        // whole-target-scale bootstrap.
-                        let shallow_library = g.nuclear_peak_depth <= 10 && own < 100.0;
                         let at_depth = outgrow
-                            && if shallow_library {
-                                coherent_leftover_depth(&mut new_depths, own, true)
-                            } else {
-                                established_leftovers_at_depth(&mut new_depths, own, solid, res.recruited[t].bases)
-                            };
+                            && established_leftovers_at_depth(&mut new_depths, own, solid, res.recruited[t].bases);
                         if outgrow && at_depth {
                             let (mid, upper) = depth_mid_upper(&new_depths);
                             let w = format!(

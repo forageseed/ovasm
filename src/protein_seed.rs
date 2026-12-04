@@ -2437,11 +2437,20 @@ pub(crate) fn below_nuclear_mitochondrial_seeds(
     while let Some(record) = reader.next() {
         let record = record?;
         let seq = record.seq();
-        if let Some(d) = gate.median_depth(&seq).filter(|d| (5.0..=0.58 * nuclear).contains(d)) {
+        if let Some(d) = gate.median_depth(&seq).filter(|&d| d >= 5.0) {
             crops.push((d, record.id().to_vec(), seq.into_owned()));
         }
     }
-    if crops.len() < 30 {
+    let candidates = crops.len();
+    let (narrow_reads, narrow_bases) = crops.iter().filter(|(d, _, _)| *d <= 0.58 * nuclear)
+        .fold((0, 0), |(reads, bases), (_, _, seq)| (reads + 1, bases + seq.len()));
+    let separated = narrow_reads >= 30 && narrow_reads * 2 >= candidates && narrow_bases >= 100_000;
+    let seed_ceiling = if separated { 0.58 * nuclear } else { 0.90 * nuclear };
+    crops.retain(|(d, _, _)| *d <= seed_ceiling);
+    // With no well-separated low-depth seed set, require a majority of the
+    // protein-supported crops beneath the nuclear mode. A minor shallow
+    // component must not replace the primary mitochondrial bait.
+    if crops.len() < 30 || crops.len() * 2 < candidates {
         return Ok(None);
     }
     let middle = crops.len() / 2;
@@ -2450,10 +2459,14 @@ pub(crate) fn below_nuclear_mitochondrial_seeds(
     let band = MitochondrialDepthBand {
         low: (0.30 * core).max(3.0),
         core,
-        high: (2.5 * core).min(0.58 * nuclear),
+        // Seed crops establish a conservative starting cohort. Longer reads
+        // sharing its bait can cover the range up to midway to the nucleus.
+        high: (2.5 * core).min((core + nuclear) / 2.0).min(0.90 * nuclear),
     };
     crops.retain(|(d, _, _)| (band.low..=band.high).contains(d));
-    if crops.len() < 30 || crops.iter().map(|(_, _, s)| s.len()).sum::<usize>() < 100_000 {
+    if crops.len() < 30 || crops.len() * 2 < candidates
+        || crops.iter().map(|(_, _, s)| s.len()).sum::<usize>() < 100_000
+    {
         return Ok(None);
     }
     crops.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
