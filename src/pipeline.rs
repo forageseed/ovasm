@@ -5514,6 +5514,142 @@ fn add_back_cross_molecule_span(
     Ok(kept.then_some((outcome, with)))
 }
 
+const SHALLOW_MT_DRAFT_RECRUITMENT: &str = "shallow-mitochondrial-draft-recruitment";
+
+/// A local protein seed can miss long intergenic stretches when the entire
+/// mitochondrial depth cohort lies below the nuclear peak. Give the assembled
+/// draft one bounded chance to find original reads beyond those seed crops.
+fn retry_shallow_mitochondrion_from_draft(
+    cfg: &RunConfig,
+    attempts: &GraphAttempts<'_>,
+    initial: &Outcome,
+    plastid: &FinishedPlastid<'_>,
+    gate: &crate::seedfree::DepthGate,
+    bases: u64,
+) -> Result<Option<(Outcome, Vec<PathBuf>)>> {
+    let Some(band) = gate.report.plant_mitochondrial_band else {
+        return Ok(None);
+    };
+    let nuclear = f64::from(gate.nuclear_peak_depth);
+    if nuclear <= band.high || initial.open_ends == 0 || initial.molecule_bases < 100_000 {
+        return Ok(None);
+    }
+
+    let sub = attempts.dir.join(SHALLOW_MT_DRAFT_RECRUITMENT);
+    let recruit_dir = sub.join("recruit");
+    fs::create_dir_all(&sub)?;
+    let draft = attempts.dir.join("molecules.fasta");
+    let max_bases = cfg
+        .recruit_max_bases
+        .unwrap_or(u64::MAX)
+        .min(bases.saturating_add(bases / 2));
+    let mut mito_seed = OsString::from("mitochondrion=");
+    mito_seed.push(&draft);
+    let mut plastid_seed = OsString::from("plastid=");
+    plastid_seed.push(&plastid.molecules_path);
+
+    let mut retry_gate = gate.clone();
+    retry_gate.report.plant_mitochondrial_band = None;
+    // A majority of each read must match the assembled draft. The lower depth
+    // floor admits unbaited flanks while the finished plastid competes for them.
+    retry_gate.set_depth_fold(0.60_f64.min(band.core / nuclear));
+    let mut argv = Argv::new("find recruit")
+        .opt("--preset", "hifi")
+        .arg("--extend-gate")
+        .opt("--min-cover", "0.55")
+        .opt("--iterations", "6")
+        .opt("--max-bases", max_bases.to_string())
+        .opt("--salt", cfg.salt.to_string())
+        .opt("--seed", mito_seed)
+        .opt("--seed", plastid_seed)
+        .opt("--out", &recruit_dir)
+        .each("--reads", &cfg.reads);
+    if cfg.auto_recruit_cache {
+        if let Some(cache) = default_recruit_cache(&cfg.reads, cfg.read_type, &sub, &recruit_dir)? {
+            argv = argv.opt("--recruit-cache", cache);
+        }
+    }
+    if let Some(max_depth) = cfg.recruit_max_depth {
+        argv = argv.opt("--max-read-depth", max_depth.to_string());
+    }
+    if let Some(depth) = cfg.recruit_depth {
+        argv = argv.opt("--target-depth", depth.to_string());
+    }
+    if cfg.placeholder_recruit_qualities {
+        argv = argv.arg("--no-restore-qualities");
+    }
+    log("mitochondrion: trying the assembled draft as bait for the shallow seed cohort");
+    let audit_path = sub.join("rescue.json");
+    let mut audit = json!({"kept": false, "previous_molecule_bases": initial.molecule_bases});
+    if let Err(error) = crate::run_recruit_with_gate(&argv.0, Some(retry_gate), false, None, &[], true) {
+        log(&format!("mitochondrion: draft recruitment failed: {error:#}"));
+        audit["error"] = json!(format!("{error:#}"));
+        write_json(&audit_path, &audit)?;
+        return Ok(None);
+    }
+    let report_path = recruit_dir.join("recruit.json");
+    let report = read_json(&report_path)?;
+    let mt = report["outputs"].as_array().into_iter().flatten()
+        .find(|row| row["name"] == "mitochondrion");
+    audit["recruitment"] = json!(path_str(&report_path));
+    let Some(row) = mt else {
+        write_json(&audit_path, &audit)?;
+        return Ok(None);
+    };
+    let found = row["recruited_bases"].as_u64().unwrap_or(0);
+    audit["recruited_bases"] = json!(found);
+    if found <= bases || found > max_bases || row["stop_reason"] == "growing" {
+        write_json(&audit_path, &audit)?;
+        return Ok(None);
+    }
+
+    let before = parse_fasta_records(&draft)?;
+    let reads = vec![recruit_dir.join("mitochondrion.fastq")];
+    let mut retry = GraphAttempts {
+        reads: &reads,
+        dir: &sub,
+        depth_reference: Some(&draft),
+        ..*attempts
+    };
+    let ladder = match k_ladder(&mut retry, true, Some(initial.k)) {
+        Ok(ladder) => ladder,
+        Err(error) => {
+            log(&format!("mitochondrion: draft recruitment assembly failed: {error:#}"));
+            audit["error"] = json!(format!("{error:#}"));
+            write_json(&audit_path, &audit)?;
+            return Ok(None);
+        }
+    };
+    let outcome = *ladder.result();
+    let enough_growth = outcome.molecule_bases >= initial.molecule_bases + initial.molecule_bases / 25;
+    let bounded_growth = outcome.molecule_bases <= initial.molecule_bases + initial.molecule_bases / 4;
+    let kept = ladder.accepted
+        && enough_growth
+        && bounded_growth
+        && crate::graph_end_addback::preserves_mitochondrion(
+            &before, &parse_fasta_records(&sub.join("molecules.fasta"))?, &plastid.words,
+        );
+    log(&format!(
+        "mitochondrion: draft recruitment gave {} molecules of {} bp, kept={kept}",
+        outcome.molecules, outcome.molecule_bases,
+    ));
+    audit["kept"] = json!(kept);
+    audit["molecule_bases"] = json!(outcome.molecule_bases);
+    if kept {
+        let previous = sub.join("previous_molecules.fasta");
+        fs::copy(&draft, &previous)?;
+        audit["previous_molecules"] = json!(path_str(&previous));
+        let graph_name = if attempts.filter.is_some() {
+            "assembly.filtered.gfa"
+        } else {
+            "assembly.gfa"
+        };
+        install_addback_attempt(&sub, attempts.dir, graph_name)?;
+    }
+    write_json(&audit_path, &audit)?;
+    Ok(kept.then_some((outcome, reads)))
+}
+
 /// Whether `assemble_organelle` reads the plastid's words from the recruited plastid reads
 /// (`graph_end_addback::plastid_read_words`): a `--organelle mitochondrion` HiFi run of the whole
 /// genome, which recruits the plastid's reads beside the mitochondrion's in this very run and
@@ -5776,6 +5912,35 @@ fn assemble_organelle(
             }
             stage_profiles.push(guard.finish());
             crate::metrics::trim_allocator();
+        }
+    }
+    if organelle == "mitochondrion"
+        && ladder.accepted
+        && !graph_end_retry_accepted
+        && cfg.seed_lineage == crate::seeddb::Lineage::Landplants
+        && post_plastid_addback(cfg)
+        && cfg.recruit_gate_fold.is_none()
+        && cfg.recruit_nuclear_depth.is_none()
+        && cfg.recruit_genome_size.is_none()
+        && !cfg.recover_mito_paths
+        && !cfg.methylation
+        && cfg.max_read_methylation.is_none()
+    {
+        if let (Some(gate), Some(plastid), Some((_, bases))) = (shared_gate, finished_plastid, recruited.kept) {
+            let retry_guard = StageGuard::start(SHALLOW_MT_DRAFT_RECRUITMENT);
+            let current = GraphAttempts { reads: &reads_used, ..attempts };
+            if let Some((outcome, reads)) = retry_shallow_mitochondrion_from_draft(
+                cfg, &current, ladder.result(), plastid, gate, bases,
+            )? {
+                ladder.chosen = ladder.tried.len();
+                ladder.tried.push(outcome);
+                reads_used = reads;
+            }
+            let audit = dir.join(SHALLOW_MT_DRAFT_RECRUITMENT).join("rescue.json");
+            if audit.is_file() {
+                files.insert("shallow_mitochondrial_draft_recruitment".into(), path_str(&audit));
+                stage_profiles.push(retry_guard.finish());
+            }
         }
     }
     let is_mt_hifi_landplant = cfg.read_type == ReadType::Hifi
