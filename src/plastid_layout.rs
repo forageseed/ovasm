@@ -152,6 +152,7 @@ fn rotate_to_lsc(seq: &[u8], ir: [(usize, usize); 2]) -> (Vec<u8>, usize, Region
 
 const MIN_LONG_IR: usize = 30_000;
 const FLANK_BLOCK: usize = 256;
+const FLANK_WORD: usize = 51;
 const MAX_DRAFT_SPAN: usize = 4_500;
 const MIN_INSERTED: usize = 500;
 const MAX_INSERTED: usize = 6_000;
@@ -178,6 +179,49 @@ impl SpanReads {
     }
 }
 
+/// Layout boundaries can run a short way into flanking repeats. Use the
+/// longest exact aligned portion of the inverted copies for read placement.
+fn exact_repeat_core(seq: &[u8], copies: [(usize, usize); 2]) -> Option<[(usize, usize); 2]> {
+    let [(start_a, len_a), (start_b, len_b)] = copies;
+    if len_a.min(len_b) < MIN_LONG_IR {
+        return None;
+    }
+    let region = |start, len| seq.iter().cycle().skip(start).take(len).copied().collect::<Vec<_>>();
+    let a = region(start_a, len_a);
+    let b = revcomp(&region(start_b, len_b));
+    let mut sites = FxHashMap::default();
+    let mut words = CanonicalKmers::new(&b, K);
+    while let Some((at, word, strand)) = words.next_oriented() {
+        sites.entry(word).and_modify(|p| *p = None).or_insert(Some((at, strand)));
+    }
+    let mut diagonals = FxHashMap::default();
+    let mut words = CanonicalKmers::new(&a, K);
+    while let Some((at, word, strand)) = words.next_oriented() {
+        if let Some(&Some((other, other_strand))) = sites.get(&word) {
+            if strand == other_strand {
+                *diagonals.entry(other as isize - at as isize).or_insert(0usize) += 1;
+            }
+        }
+    }
+    let (diag, _) = diagonals.into_iter().max_by_key(|&(d, votes)| (votes, std::cmp::Reverse(d.unsigned_abs()), d))?;
+    let (a0, b0) = ((-diag).max(0) as usize, diag.max(0) as usize);
+    let mut offset = 0;
+    let mut best = (0, 0);
+    for (at, (&x, &y)) in a[a0..].iter().zip(&b[b0..]).enumerate() {
+        if x != y {
+            offset = at + 1;
+        } else if at + 1 - offset > best.1 {
+            best = (offset, at + 1 - offset);
+        }
+    }
+    let (offset, len) = best;
+    if len < MIN_LONG_IR || len * 10 < len_a.min(len_b) * 9 {
+        return None;
+    }
+    Some([((start_a + a0 + offset) % seq.len(), len),
+        ((start_b + len_b - b0 - offset - len) % seq.len(), len)])
+}
+
 /// Restore sequence missing inside two identical IR copies. The graph has
 /// already chosen the repeat arrangement. Fold the IR only for placement, and
 /// require several unique words on both sides plus a dominant spanning length.
@@ -187,10 +231,7 @@ fn polish_long_ir(
     seq: &[u8],
     reads: &[PathBuf],
 ) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
-    let Some(ir) = inverted_repeat(seq) else { return Ok(None) };
-    if ir[0].1 < MIN_LONG_IR || ir[0].1 != ir[1].1 {
-        return Ok(None);
-    }
+    let Some(ir) = inverted_repeat(seq).and_then(|copies| exact_repeat_core(seq, copies)) else { return Ok(None) };
     let (rotated, _, r) = rotate_to_lsc(seq, ir);
     let ir_end = r.lsc + r.irb;
     let ira = ir_end + r.ssc;
@@ -199,26 +240,29 @@ fn polish_long_ir(
         return Ok(None);
     }
 
-    let mut counts = FxHashMap::<u64, u32>::default();
-    for (_, word) in CanonicalKmers::new(&rotated[..ira], K) {
+    let folded_reverse = revcomp(&rotated[..ira]);
+    let mut counts = FxHashMap::<&[u8], u32>::default();
+    for word in rotated[..ira].windows(FLANK_WORD).chain(folded_reverse.windows(FLANK_WORD)) {
         *counts.entry(word).or_default() += 1;
     }
     let mut blocks = vec![Vec::new(); draft.len().div_ceil(FLANK_BLOCK)];
-    let mut words = CanonicalKmers::new(draft, K);
-    while let Some((pos, word, strand)) = words.next_oriented() {
+    for (pos, word) in draft.windows(FLANK_WORD).enumerate() {
         let block = &mut blocks[pos / FLANK_BLOCK];
         if counts[&word] == 1
-            && block.last().is_none_or(|&(last, _, _)| pos >= last + 15)
+            && block.last().is_none_or(|&(last, _)| pos >= last + 15)
         {
-            block.push((pos, word, strand));
+            block.push((pos, word));
         }
     }
     let mut markers = FxHashMap::default();
     let mut centers = vec![0; blocks.len()];
+    let draft_reverse = revcomp(draft);
     for (index, block) in blocks.iter().enumerate().filter(|(_, b)| b.len() >= 3) {
         centers[index] = block[block.len() / 2].0;
-        for &(pos, word, strand) in block {
-            markers.insert(word, (index, pos, strand));
+        for &(pos, word) in block {
+            let other = draft.len() - pos;
+            markers.insert(word, (index, pos, false));
+            markers.insert(&draft_reverse[other - FLANK_WORD..other], (index, pos, true));
         }
     }
 
@@ -226,13 +270,12 @@ fn polish_long_ir(
     for path in reads {
         for_each_rec(path, |record| {
             let id = unit_hash(record.id.split(|b| b.is_ascii_whitespace()).next().unwrap_or(&record.id), 0).to_bits();
+            let seq = record.seq.to_ascii_uppercase();
             let mut found = [FxHashMap::<usize, Vec<(isize, usize)>>::default(),
                 FxHashMap::default()];
-            let mut words = CanonicalKmers::new(&record.seq, K);
-            while let Some((query, word, strand)) = words.next_oriented() {
-                if let Some(&(block, pos, anchor_strand)) = markers.get(&word) {
-                    let reverse = strand != anchor_strand;
-                    let query = if reverse { record.seq.len() - query - K } else { query };
+            for (query, word) in seq.windows(FLANK_WORD).enumerate() {
+                if let Some(&(block, pos, reverse)) = markers.get(word) {
+                    let query = if reverse { seq.len() - query - FLANK_WORD } else { query };
                     found[usize::from(reverse)].entry(block).or_default().push((query as isize - pos as isize, pos));
                 }
             }
@@ -245,12 +288,12 @@ fn polish_long_ir(
             for (reverse, positions) in placed.iter_mut().enumerate().filter(|(_, p)| p.len() >= 2) {
                 positions.sort_unstable();
                 let rev;
-                let read = if reverse == 0 { &record.seq[..] } else { rev = revcomp(&record.seq); &rev };
+                let read = if reverse == 0 { &seq[..] } else { rev = revcomp(&seq); &rev };
                 for (i, &(left, q0)) in positions.iter().enumerate() {
                     for &(right, q1) in positions[i + 1..].iter().take_while(|&&(r, _)| r - left <= MAX_DRAFT_SPAN) {
                         if q0 < q1 {
-                            let observed = &read[q0..q1 + K];
-                            families.entry((left, right + K)).or_default().add(id, observed, right + K - left);
+                            let observed = &read[q0..q1 + FLANK_WORD];
+                            families.entry((left, right + FLANK_WORD)).or_default().add(id, observed, right + FLANK_WORD - left);
                         }
                     }
                 }
@@ -293,8 +336,8 @@ fn polish_long_ir(
         }
         let spans: Vec<_> = spans.into_iter().map(|(_, s)| s).collect();
         let replacement = crate::span_fill::consensus(&spans, &[], &[]);
-        if !replacement.starts_with(&draft[start..start + K])
-            || !replacement.ends_with(&draft[end - K..end])
+        if !replacement.starts_with(&draft[start..start + FLANK_WORD])
+            || !replacement.ends_with(&draft[end - FLANK_WORD..end])
             || replacement.len().abs_diff(end - start + delta) > tolerance
         {
             continue;
@@ -527,6 +570,12 @@ mod tests {
         *ssc.last_mut().unwrap() = b'C';
         let ir = random(31_000, 204);
         let insertion = random(650, 205);
+        let draft = plastome(&lsc, &ir, &ssc);
+        let start = lsc.len();
+        let other = start + ir.len() + ssc.len();
+        let approximate = [(start - 70, ir.len() + 90), (other - 25, ir.len() + 110)];
+        assert_eq!(exact_repeat_core(&draft, approximate),
+            Some([(start, ir.len()), (other, ir.len())]));
         let (mut true_ir, point) = (ir.clone(), 14_901);
         true_ir.splice(point..point, insertion);
         let fasta = std::env::temp_dir().join(format!("ovasm-ir-span-{}.fasta", std::process::id()));
@@ -537,7 +586,7 @@ mod tests {
             reads.push_str(&format!(">r{i}\n{}\n", std::str::from_utf8(&read).unwrap()));
         }
         fs::write(&fasta, reads).unwrap();
-        let repaired = polish_long_ir(&plastome(&lsc, &ir, &ssc), std::slice::from_ref(&fasta)).unwrap();
+        let repaired = polish_long_ir(&draft, std::slice::from_ref(&fasta)).unwrap();
         fs::remove_file(fasta).unwrap();
         let (sequence, evidence) = repaired.expect("a consistent local read span");
         assert_eq!(sequence, plastome(&lsc, &true_ir, &ssc));
