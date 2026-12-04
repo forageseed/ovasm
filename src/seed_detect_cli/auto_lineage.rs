@@ -18,6 +18,8 @@ pub(crate) const V5: &[u8] = include_bytes!("../../seeddb/full-eukaryota.ovseed"
 const K: usize = 21;
 const LINEAGES: usize = Lineage::ALL.len();
 const HIFI_MIN_MOTIF_ORF: usize = 50;
+const BROAD_SINGLE_READ_FAMILIES: usize = 6;
+const BROAD_SINGLE_READ_VERIFIED: usize = 4;
 
 #[derive(Default)]
 struct Evidence {
@@ -29,6 +31,7 @@ struct Evidence {
     multi_family_reads: usize,
     protein_reads: usize,
     verified_multi_motif_reads: usize,
+    verified_broad_dna_reads: usize,
     families: BTreeMap<String, usize>,
 }
 
@@ -44,6 +47,7 @@ pub(crate) struct Score {
     multi_family_reads: usize,
     protein_reads: usize,
     verified_multi_motif_reads: usize,
+    verified_broad_dna_reads: usize,
     marker_families: usize,
     repeated_families: usize,
 }
@@ -125,8 +129,9 @@ impl Probe {
     }
 
     pub(crate) fn observe(&mut self, batch: &[&[u8]]) {
-        let calls: Vec<_> = batch.par_iter().filter_map(|seq| self.read_vote(seq)).collect();
-        for (index, dna, motif_loci, protein, families) in calls {
+        let calls: Vec<_> = batch.par_iter().filter_map(|&seq| self.read_vote(seq).map(|vote| (seq, vote))).collect();
+        let mut broad = [const { None }; LINEAGES];
+        for (seq, (index, dna, motif_loci, protein, families)) in calls {
             let score = &mut self.evidence[index];
             score.reads += 1;
             score.dna_reads += usize::from(dna);
@@ -136,8 +141,28 @@ impl Probe {
             score.multi_family_reads += usize::from(families.len() > 1);
             score.protein_reads += usize::from(protein);
             score.verified_multi_motif_reads += usize::from(protein && motif_loci > 1);
+            if self.verifier.is_some() && dna && motif_loci >= BROAD_SINGLE_READ_VERIFIED
+                && families.len() >= BROAD_SINGLE_READ_FAMILIES && broad[index].is_none()
+            {
+                broad[index] = Some((seq, families.clone()));
+            }
             for family in families {
                 *score.families.entry(family).or_default() += 1;
+            }
+        }
+        let Some(verifier) = self.verifier.as_ref() else { return };
+        for (index, candidate) in broad.into_iter().enumerate() {
+            let score = &mut self.evidence[index];
+            if score.dna_marker_reads > 2 || score.multi_family_reads > 2 || score.verified_broad_dna_reads > 0 {
+                continue;
+            }
+            if let Some((seq, motifs)) = candidate {
+                let verified = verifier.verify(seq);
+                if winner(verified.each_ref().map(BTreeSet::len), BROAD_SINGLE_READ_VERIFIED) == Some(index)
+                    && verified[index].intersection(&motifs).count() >= BROAD_SINGLE_READ_VERIFIED
+                {
+                    score.verified_broad_dna_reads = 1;
+                }
             }
         }
     }
@@ -208,6 +233,7 @@ impl Probe {
                 dna_marker_reads: e.dna_marker_reads, motif_reads: e.motif_reads,
                 multi_motif_reads: e.multi_motif_reads, multi_family_reads: e.multi_family_reads,
                 protein_reads: e.protein_reads, verified_multi_motif_reads: e.verified_multi_motif_reads,
+                verified_broad_dna_reads: e.verified_broad_dna_reads,
                 marker_families, repeated_families,
             }
         }).collect();
@@ -233,13 +259,20 @@ impl Probe {
                 && ((best.repeated_families >= families && best.motif_reads >= 2 * families)
                     || (best.dna_marker_reads >= 2 * families && best.marker_families >= 3))
         } else {
+            // A shallow library may contain a single long read with many
+            // independent organelle markers. Allow it only at the end of
+            // probing, after independent DNA and protein verification and
+            // with no competing lineage marker evidence.
+            let sparse_broad = !early && best.verified_broad_dna_reads > 0
+                && best.score >= 4 * next.score
+                && ranked[1..].iter().all(|r| r.motif_reads == 0);
             let corroborated = (best.marker_families >= 2
                 && (best.dna_marker_reads >= 3 || best.protein_reads >= 4))
                 || (best.marker_families >= 4 && best.multi_family_reads >= 2)
                 || best.verified_multi_motif_reads >= 10;
             let strong_prefix = !early || best.dna_marker_reads >= 10 || best.protein_reads >= 16
                 || (best.verified_multi_motif_reads >= 10 && best.score >= 4 * next.score);
-            best.score >= 2 * next.score && corroborated && strong_prefix
+            sparse_broad || (best.score >= 2 * next.score && corroborated && strong_prefix)
         };
         supported.then(|| Lineage::from_name(best.lineage)).flatten()
     }
@@ -325,6 +358,28 @@ mod tests {
         probe.evidence[algae].dna_reads = 2;
         probe.evidence[algae].dna_marker_reads = 2;
         assert_eq!(probe.select(true), None);
+    }
+
+    #[test]
+    fn a_broad_verified_dna_read_requires_a_finished_uncontested_probe() {
+        let mut probe = Probe {
+            library_sha256: String::new(), scanners: Vec::new(), labels: FxHashMap::default(),
+            dna: FxHashMap::default(), min_motif_orf: 0, short_reads: false, verifier: None, evidence: Default::default(),
+        };
+        let fish = Lineage::ALL.iter().position(|x| *x == Lineage::Metazoa).unwrap();
+        let plant = Lineage::ALL.iter().position(|x| *x == Lineage::Landplants).unwrap();
+        probe.evidence[fish].reads = 1;
+        probe.evidence[fish].dna_reads = 1;
+        probe.evidence[fish].dna_marker_reads = 1;
+        probe.evidence[fish].motif_reads = 1;
+        probe.evidence[fish].multi_motif_reads = 1;
+        probe.evidence[fish].multi_family_reads = 1;
+        assert_eq!(probe.select(false), None);
+        probe.evidence[fish].verified_broad_dna_reads = 1;
+        assert_eq!(probe.select(true), None);
+        assert_eq!(probe.select(false), Some(Lineage::Metazoa));
+        probe.evidence[plant].motif_reads = 1;
+        assert_eq!(probe.select(false), None);
     }
 
     #[test]
