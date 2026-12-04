@@ -22,6 +22,7 @@ use crate::recruit::{peak_rss_mb, read_batches};
 use crate::repeat_depth::{FlankCalibration, Measure};
 
 pub(crate) mod backbone_hits;
+mod junction_flanks;
 
 /// Oriented segment: (segment index, forward?).
 pub type Oriented = (usize, bool);
@@ -1109,6 +1110,11 @@ where
     F: Fn(&crate::recruit::Rec, i64, i64) -> Result<bool> + Sync,
     K: Fn(usize) -> bool + Sync,
 {
+    let filter = junction_flanks::JunctionFlanks::new(sg, p);
+    let position_checked = |seq: &[u8], mut crossings: Vec<Crossing>| {
+        crossings.retain(|c| c.share >= JUNCTION_MIN_SHARE && filter.supports(c, seq, p));
+        crossings
+    };
     let layout = std::env::var_os("OVASM_JUNCTION_INDEX")
         .is_none()
         .then(|| backbone_hits::Layout::new_from_slices(sg, p))
@@ -1120,7 +1126,7 @@ where
             &seg_lens,
             inputs,
             p,
-            |seq| layout.crossings(seq, p),
+            |seq| position_checked(seq, layout.crossings(seq, p)),
             nuclear_flanked,
             keep_witness,
         );
@@ -1133,7 +1139,7 @@ where
         &seg_lens,
         inputs,
         p,
-        |seq| crossings(seq, &idx, p),
+        |seq| position_checked(seq, crossings(seq, &idx, p)),
         nuclear_flanked,
         keep_witness,
     )
