@@ -18,7 +18,9 @@ use crate::seeddb::Lineage;
 const PLATFORM_READS: usize = 2048;
 const PLATFORM_TOTAL_READS: usize = 4096;
 const PLATFORM_BASES: usize = 48 << 20;
-const LONG_LINEAGE_BASES: usize = 512_000_000;
+// Sparse organelle reads in a large HiFi library may supply the second
+// independent lineage observation after the first 512 Mb.
+const LONG_LINEAGE_BASES: usize = 640_000_000;
 const LONG_LINEAGE_READS: usize = 200_000;
 const SHORT_LINEAGE_BASES: usize = 64_000_000;
 const SHORT_LINEAGE_READS: usize = 400_000;

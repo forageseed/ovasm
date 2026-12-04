@@ -159,7 +159,7 @@ enum RunCommand {
 
 #[derive(Subcommand)]
 enum SeedlibCommand {
-    /// Detect markers in FASTA or FASTQ.
+    /// Detect markers in FASTA, FASTQ or BAM.
     Detect(seed_detect_cli::DetectArgs),
     /// Inspect the exact first-round protein bait without running recruitment or assembly.
     Prepare(seed_detect_cli::first_round::PrepareArgs),
@@ -1480,9 +1480,9 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
                 })
             {
                 let source = &report.seeds["mitochondrion"];
-                let path = source.with_file_name("protein_seeds.mitochondrion.below-nuclear.fasta");
-                if let Some(band) = protein_seed::below_nuclear_mitochondrial_seeds(source, &path, &built_gate)? {
-                    built_gate.report.mitochondrial_below_nuclear = Some(band);
+                let path = source.with_file_name("protein_seeds.mitochondrion.depth-cohort.fasta");
+                if let Some(band) = protein_seed::bounded_plant_mitochondrial_seeds(source, &path, &built_gate)? {
+                    built_gate.report.plant_mitochondrial_band = Some(band);
                     seeds.insert("mitochondrion".into(), vec![path.clone()]);
                     depth_reference.insert("mitochondrion".into(), path);
                     bounded_plant_mitochondrion = true;

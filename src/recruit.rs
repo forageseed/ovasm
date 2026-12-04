@@ -4516,13 +4516,13 @@ pub(crate) fn run_with_options_and_gate(
         .iter()
         .map(|t| t.from_reads.then_some("seeded_from_reads"))
         .collect();
-    let below_nuclear_mitochondrion = cfg.precomputed_gate.as_ref()
-        .and_then(|g| g.report.mitochondrial_below_nuclear)
+    let plant_mitochondrial_band = cfg.precomputed_gate.as_ref()
+        .and_then(|g| g.report.plant_mitochondrial_band)
         .filter(|_| cfg.extend_gate);
     let mito_band = |target: &str| {
-        below_nuclear_mitochondrion.filter(|_| target == LEFTOVER_TARGET)
+        plant_mitochondrial_band.filter(|_| target == LEFTOVER_TARGET)
     };
-    if below_nuclear_mitochondrion.is_some() {
+    if plant_mitochondrial_band.is_some() {
         for (t, target) in bait.targets.iter_mut().enumerate() {
             if target.name == LEFTOVER_TARGET {
                 target.min_cover = Some(0.60);
@@ -5607,7 +5607,7 @@ pub(crate) fn run_with_options_and_gate(
             }
         }
         let mut bootstrapped = vec![0u64; n_targets];
-        if cfg.bootstrap && !last && below_nuclear_mitochondrion.is_none() {
+        if cfg.bootstrap && !last && plant_mitochondrial_band.is_none() {
             for t in 0..n_targets {
                 // complete: saturated, or its bait gained nothing from this pass
                 let others_complete = (0..n_targets)

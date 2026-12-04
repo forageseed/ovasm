@@ -2419,9 +2419,9 @@ fn whole_read_seeds(
     Ok((scan, seed_bases))
 }
 
-/// Find a cohort among the protein-supported seed crops that is demonstrably
-/// shallower than a well-sampled nucleus. Keep only crops in that band as bait.
-pub(crate) fn below_nuclear_mitochondrial_seeds(
+/// Find a depth cohort among protein-supported seeds that fell below the
+/// standard organelle gate. Keep only crops in the supported band as bait.
+pub(crate) fn bounded_plant_mitochondrial_seeds(
     input: &Path,
     out: &Path,
     gate: &DepthGate,
@@ -2442,26 +2442,39 @@ pub(crate) fn below_nuclear_mitochondrial_seeds(
         }
     }
     let candidates = crops.len();
-    let (narrow_reads, narrow_bases) = crops.iter().filter(|(d, _, _)| *d <= 0.58 * nuclear)
-        .fold((0, 0), |(reads, bases), (_, _, seq)| (reads + 1, bases + seq.len()));
-    let separated = narrow_reads >= 30 && narrow_reads * 2 >= candidates && narrow_bases >= 100_000;
-    let seed_ceiling = if separated { 0.58 * nuclear } else { 0.90 * nuclear };
-    crops.retain(|(d, _, _)| *d <= seed_ceiling);
-    // With no well-separated low-depth seed set, require a majority of the
-    // protein-supported crops beneath the nuclear mode. A minor shallow
-    // component must not replace the primary mitochondrial bait.
-    if crops.len() < 30 || crops.len() * 2 < candidates {
+    let supports_band = |low, high| {
+        let (reads, bases) = crops.iter().filter(|(d, _, _)| (low..=high).contains(d))
+            .fold((0, 0), |(reads, bases), (_, _, seq)| (reads + 1, bases + seq.len()));
+        reads >= 30 && reads * 2 >= candidates && bases >= 100_000
+    };
+    let lower_ceiling = if supports_band(5.0, 0.58 * nuclear) { 0.58 * nuclear } else { 0.90 * nuclear };
+    let nuclear_upper = gate.collapsed_band_upper();
+    let (seed_floor, seed_ceiling, above_nucleus) = if supports_band(5.0, lower_ceiling) {
+        (5.0, lower_ceiling, false)
+    } else if supports_band(nuclear_upper, gate.organelle_min_depth) {
+        // A plant mitochondrion may sit between the upper edge of the
+        // nuclear mode and the global organelle gate.
+        (nuclear_upper, gate.organelle_min_depth, true)
+    } else {
         return Ok(None);
-    }
+    };
+    crops.retain(|(d, _, _)| (seed_floor..=seed_ceiling).contains(d));
     let middle = crops.len() / 2;
     crops.select_nth_unstable_by(middle, |a, b| a.0.total_cmp(&b.0));
     let core = crops[middle].0;
-    let band = MitochondrialDepthBand {
-        low: (0.30 * core).max(3.0),
-        core,
-        // Seed crops establish a conservative starting cohort. Longer reads
-        // sharing its bait can cover the range up to midway to the nucleus.
-        high: (2.5 * core).min((core + nuclear) / 2.0).min(0.90 * nuclear),
+    let band = if above_nucleus {
+        MitochondrialDepthBand {
+            low: nuclear_upper.max(0.60 * core),
+            core,
+            high: (1.50 * core).min(1.15 * seed_ceiling),
+        }
+    } else {
+        MitochondrialDepthBand {
+            low: (0.30 * core).max(3.0),
+            core,
+            // Longer reads can extend the low-depth cohort partway to the nuclear mode.
+            high: (2.5 * core).min((core + nuclear) / 2.0).min(0.90 * nuclear),
+        }
     };
     crops.retain(|(d, _, _)| (band.low..=band.high).contains(d));
     if crops.len() < 30 || crops.len() * 2 < candidates

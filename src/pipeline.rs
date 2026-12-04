@@ -1905,7 +1905,7 @@ fn recruit_all(
         }
         let evidence = crate::run_recruit_with_gate(
             &argv.0, shared_gate.as_deref().cloned(), post_plastid_addback(cfg), prebuilt_replay, &initial_baits,
-            shared_gate.as_deref().is_some_and(|g| g.report.mitochondrial_below_nuclear.is_some()),
+            shared_gate.as_deref().is_some_and(|g| g.report.plant_mitochondrial_band.is_some()),
         )?;
         if shared_gate.is_none() {
             *shared_gate = evidence.gate.map(std::sync::Arc::new);
