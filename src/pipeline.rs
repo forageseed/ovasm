@@ -3578,8 +3578,10 @@ fn rescue_autonomous_closed_circles(
         }
         reader.join().expect("replay cache reader panicked")?;
     } else {
-        let auto_meth = resolve_max_read_methylation(cfg, false);
-        let _bam_meth_guard = crate::methylation::activate_bam_ingest_filter(auto_meth, 5);
+        let bam_inputs = cfg.reads.iter().any(|p| crate::methylation::is_bam_path(p));
+        let auto_meth = bam_inputs.then(|| resolve_max_read_methylation(cfg, false)).flatten();
+        let _bam_meth_guard = bam_inputs
+            .then(|| crate::methylation::activate_bam_ingest_filter(auto_meth, 5));
         let (rx, reader) = crate::recruit::read_batches(&cfg.reads);
         for batch in rx {
             let classified: Vec<(u8, &crate::recruit::Rec)> = batch

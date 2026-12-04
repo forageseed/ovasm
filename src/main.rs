@@ -3229,7 +3229,9 @@ fn recruit_with_gate(
     if let Some(m) = args.max_read_methylation {
         anyhow::ensure!((0.0..=1.0).contains(&m), "--max-read-methylation must be in [0, 1]");
     }
-    let _bam_meth_guard = methylation::activate_bam_ingest_filter(args.max_read_methylation, 5);
+    let bam_inputs = args.reads.iter().any(|p| methylation::is_bam_path(p));
+    let _bam_meth_guard = bam_inputs
+        .then(|| methylation::activate_bam_ingest_filter(args.max_read_methylation, 5));
     if let Some(n) = args.threads {
         rayon::ThreadPoolBuilder::new()
             .num_threads(n)
@@ -3405,9 +3407,11 @@ fn recruit_with_gate(
             .peak_rss_mb
             .map_or("n/a".into(), |m| format!("{m:.0} MB"))
     );
-    let (filt_r, filt_b) = methylation::bam_ingest_filtered_counts();
-    if filt_r > 0 {
-        eprintln!("[ovasm] recruit: filtered {filt_r} hypermethylated BAM reads ({filt_b} bp)");
+    if bam_inputs {
+        let (filt_r, filt_b) = methylation::bam_ingest_filtered_counts();
+        if filt_r > 0 {
+            eprintln!("[ovasm] recruit: filtered {filt_r} hypermethylated BAM reads ({filt_b} bp)");
+        }
     }
     Ok(evidence)
 }
