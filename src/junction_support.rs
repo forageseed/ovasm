@@ -714,9 +714,32 @@ pub(crate) fn pairing_support_with_hits(
     overlaps: &BTreeMap<((String, bool), (String, bool)), usize>,
     reads: &[PathBuf],
     report: &Report,
+    on_read_crossing: impl FnMut(usize, usize),
+) -> Result<Vec<Pairing>> {
+    placed_pairing_support(bridges, segs, overlaps, reads, report, 3, on_read_crossing)
+}
+
+/// Read placement at a source boundary may be over a direct graph edge.
+pub(crate) fn source_flank_support(
+    walks: &[Vec<(String, bool)>],
+    segs: &BTreeMap<String, (Vec<u8>, f64)>,
+    overlaps: &BTreeMap<((String, bool), (String, bool)), usize>,
+    reads: &[PathBuf],
+    report: &Report,
+) -> Result<Vec<Pairing>> {
+    placed_pairing_support(walks, segs, overlaps, reads, report, 2, |_, _| {})
+}
+
+fn placed_pairing_support(
+    bridges: &[Vec<(String, bool)>],
+    segs: &BTreeMap<String, (Vec<u8>, f64)>,
+    overlaps: &BTreeMap<((String, bool), (String, bool)), usize>,
+    reads: &[PathBuf],
+    report: &Report,
+    min_steps: usize,
     mut on_read_crossing: impl FnMut(usize, usize),
 ) -> Result<Vec<Pairing>> {
-    let usable = |b: &Vec<(String, bool)>| b.len() >= 2 && b.iter().all(|s| segs.contains_key(&s.0));
+    let usable = |b: &Vec<(String, bool)>| b.len() >= min_steps && b.iter().all(|s| segs.contains_key(&s.0));
     let names: Vec<&str> = bridges
         .iter()
         .filter(|b| usable(b))

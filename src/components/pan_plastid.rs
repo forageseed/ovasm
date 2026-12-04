@@ -183,7 +183,7 @@ impl PanPlastid {
                 }
             }
         }
-        for pair in js::pairing_support(&walks, &segments, &overlaps, reads, model)? {
+        for pair in js::source_flank_support(&walks, &segments, &overlaps, reads, model)? {
             if pair.class == "supported" && (pair.reads_crossing > 0 || pair.pairs_crossing >= 2) {
                 protected.extend(segment_walks[pair.bridge].iter().map(|&(i, _)| i));
             }
