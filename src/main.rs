@@ -1407,25 +1407,65 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
             } else {
                 (None, None, None)
             };
-            let (report, mut built_gate) = protein_seed::run_with_gate_and_replay(
+            let seed_mode = if args.protein_gene_set_audit {
+                protein_seed::SeedMode::GeneSetAudit
+            } else {
+                protein_seed::SeedMode::Legacy
+            };
+            let seed_dir = args.out.join("protein-seeds");
+            let (mut report, mut built_gate) = protein_seed::run_with_gate_and_replay(
                 &args.reads,
                 &panel,
                 &p,
                 &searched,
-                &args.out.join("protein-seeds"),
-                if args.protein_gene_set_audit {
-                    protein_seed::SeedMode::GeneSetAudit
-                } else {
-                    protein_seed::SeedMode::Legacy
-                },
+                &seed_dir,
+                seed_mode,
                 prebuilt_cache.as_ref(),
                 prebuilt_sketch,
                 cache_stage,
+                None,
             )?;
+            eprintln!("{}", report.summary());
+            let unseeded: Vec<&str> =
+                wanted.iter().copied().filter(|o| !seeds.contains_key(*o)).collect();
+            let mut plant_band = None;
+            if report.allows_ungated_recruitment() && !args.no_extend_gate
+                && args.lineage == seeddb::Lineage::Landplants && unseeded.contains(&"mitochondrion")
+            {
+                if let Some(source) = report.seeds.get("mitochondrion") {
+                    let path = seed_dir.join("protein_seeds.mitochondrion.depth-cohort.fasta");
+                    if let Some(band) = protein_seed::bounded_plant_mitochondrial_seeds(source, &path, &built_gate)? {
+                        plant_band = Some((band, path));
+                        if p.depth_fold.is_none() && band.low > f64::from(built_gate.nuclear_peak_depth) {
+                            // Reclassify at the measured floor to find mitochondrial regions
+                            // that the original, local protein seed crops did not reach.
+                            let mut adjusted = p.clone();
+                            adjusted.depth_fold = Some(band.low / f64::from(built_gate.nuclear_peak_depth));
+                            let retry = protein_seed::run_with_gate_and_replay(
+                                &args.reads, &panel, &adjusted, &searched, &seed_dir.join("adjusted-depth"),
+                                seed_mode, prebuilt_cache.as_ref(), None, None, Some(built_gate.clone()),
+                            );
+                            match retry {
+                                Ok((refined, gate))
+                                    if refined.clusters.iter().any(|c| c.seeded.contains(&"mitochondrion"))
+                                        && report.seeds.keys().all(|o| refined.seeds.contains_key(o)) =>
+                                {
+                                    eprintln!("[ovasm] run: recovered a mitochondrial protein seed cluster at a {:.1}x depth floor", band.low);
+                                    eprintln!("{}", refined.summary());
+                                    report = refined;
+                                    built_gate = gate;
+                                    plant_band = None;
+                                }
+                                Ok(_) => eprintln!("[ovasm] run: retaining the bounded mitochondrial seeds after depth reclassification"),
+                                Err(e) => eprintln!("[ovasm] warning: mitochondrial depth reclassification failed: {e:#}"),
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(built_replay) = prebuilt_cache {
                 shared_replay = Some(std::sync::Arc::new(std::sync::Mutex::new(Some(built_replay))));
             }
-            eprintln!("{}", report.summary());
             for &o in &searched {
                 // the complete organelle holds its whole gene set; a repeat or an insert array
                 // that a cluster of its own stands for, a part of it
@@ -1449,7 +1489,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
                         .map(|r| format!(">{r}"))
                         .collect();
                     if !mine.is_empty() {
-                        let path = args.out.join("protein-seeds").join(format!("protein_seeds.{o}.depth.fasta"));
+                        let path = seeds.with_file_name(format!("protein_seeds.{o}.depth.fasta"));
                         std::fs::write(&path, mine)?;
                         eprintln!(
                             "[ovasm] run: {o}: node depth from the seeds of cluster {c} ({genes} genes, {depth:.0}x)"
@@ -1466,27 +1506,16 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
                 );
                 shallow = true;
             }
-            let unseeded: Vec<&str> =
-                wanted.iter().copied().filter(|o| !seeds.contains_key(*o)).collect();
             for &o in &unseeded {
                 if let Some(path) = report.seeds.get(o) {
                     seeds.insert(o.to_string(), vec![path.clone()]);
                 }
             }
-            if shallow && !args.no_extend_gate && args.lineage == seeddb::Lineage::Landplants
-                && unseeded.contains(&"mitochondrion")
-                && report.whole_read_scan.as_ref().is_some_and(|scan| {
-                    scan.seed_reads.get("mitochondrion").is_some_and(|&n| n > 0)
-                })
-            {
-                let source = &report.seeds["mitochondrion"];
-                let path = source.with_file_name("protein_seeds.mitochondrion.depth-cohort.fasta");
-                if let Some(band) = protein_seed::bounded_plant_mitochondrial_seeds(source, &path, &built_gate)? {
-                    built_gate.report.plant_mitochondrial_band = Some(band);
-                    seeds.insert("mitochondrion".into(), vec![path.clone()]);
-                    depth_reference.insert("mitochondrion".into(), path);
-                    bounded_plant_mitochondrion = true;
-                }
+            if let Some((band, path)) = plant_band {
+                built_gate.report.plant_mitochondrial_band = Some(band);
+                seeds.insert("mitochondrion".into(), vec![path.clone()]);
+                depth_reference.insert("mitochondrion".into(), path);
+                bounded_plant_mitochondrion = true;
             }
             if args.read_type == pipeline::ReadType::Hifi {
                 shared_depth_gate = Some(std::sync::Arc::new(built_gate));

@@ -1563,7 +1563,7 @@ pub fn run_with_gate(
     out_dir: &Path,
     mode: SeedMode,
 ) -> Result<(ProteinSeedReport, DepthGate)> {
-    run_with_gate_and_replay(inputs, panel, p, want, out_dir, mode, None, None, None)
+    run_with_gate_and_replay(inputs, panel, p, want, out_dir, mode, None, None, None, None)
 }
 
 /// Run protein-seed discovery reading from an already-built `Replay` + `GateSketch` when
@@ -1579,6 +1579,7 @@ pub fn run_with_gate_and_replay(
     replay: Option<&crate::replay::Replay>,
     prebuilt_sketch: Option<crate::seedfree::GateSketch>,
     pre_stage: Option<crate::metrics::StageRecord>,
+    prebuilt_gate: Option<DepthGate>,
 ) -> Result<(ProteinSeedReport, DepthGate)> {
     let t0 = Instant::now();
     let overall_guard = crate::metrics::StageGuard::start("protein_seeds");
@@ -1603,8 +1604,10 @@ pub fn run_with_gate_and_replay(
     let gate_guard = crate::metrics::StageGuard::start("depth_gate");
     // the reads the gate's own pass found organelle-like at some threshold (pass 3)
     let mut gate_candidates = None;
-    let mut gate = match (replay, prebuilt_sketch) {
-        (Some(cache), Some(s)) => {
+    let retry_at_new_depth = prebuilt_gate.is_some();
+    let mut gate = match (prebuilt_gate, replay, prebuilt_sketch) {
+        (Some(gate), _, _) => gate,
+        (None, Some(cache), Some(s)) => {
             let (gate, candidates) = DepthGate::long_reads_from_entries_sketch_with_candidates(
                 s,
                 || cache.batches_lazy(),
@@ -1613,9 +1616,9 @@ pub fn run_with_gate_and_replay(
             gate_candidates = candidates.filter(|_| cache.read_lengths().len() == cache.total_reads());
             gate
         }
-        (Some(cache), None) => DepthGate::long_reads_from(|| cache.sequences(), "shared cache")?,
-        (None, Some(s)) => DepthGate::long_reads_from_sketch(s, || read_batches_bam_sequences(inputs), "inputs and sketch")?,
-        (None, None) => DepthGate::long_reads(inputs)?,
+        (None, Some(cache), None) => DepthGate::long_reads_from(|| cache.sequences(), "shared cache")?,
+        (None, None, Some(s)) => DepthGate::long_reads_from_sketch(s, || read_batches_bam_sequences(inputs), "inputs and sketch")?,
+        (None, None, None) => DepthGate::long_reads(inputs)?,
     };
     match (p.nuclear_depth, p.genome_size) {
         (Some(d), _) => gate.set_nuclear_depth(d, "given"),
@@ -2091,7 +2094,7 @@ pub fn run_with_gate_and_replay(
         .copied()
         .filter(|o| !seeds.contains_key(o))
         .collect();
-    let whole_read_scan = if missing.is_empty() || paired_candidates {
+    let whole_read_scan = if missing.is_empty() || paired_candidates || retry_at_new_depth {
         None
     } else {
         let wr_guard = crate::metrics::StageGuard::start("whole_read_scan");
