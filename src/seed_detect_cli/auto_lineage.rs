@@ -23,11 +23,13 @@ const HIFI_MIN_MOTIF_ORF: usize = 50;
 struct Evidence {
     reads: usize,
     dna_reads: usize,
+    dna_marker_reads: usize,
     motif_reads: usize,
     multi_motif_reads: usize,
+    multi_family_reads: usize,
     protein_reads: usize,
     verified_multi_motif_reads: usize,
-    families: BTreeSet<String>,
+    families: BTreeMap<String, usize>,
 }
 
 #[derive(Serialize)]
@@ -36,11 +38,14 @@ pub(crate) struct Score {
     pub(crate) reads: usize,
     pub(crate) score: usize,
     dna_reads: usize,
+    dna_marker_reads: usize,
     motif_reads: usize,
     multi_motif_reads: usize,
+    multi_family_reads: usize,
     protein_reads: usize,
     verified_multi_motif_reads: usize,
     marker_families: usize,
+    repeated_families: usize,
 }
 
 pub(crate) struct Probe {
@@ -49,6 +54,7 @@ pub(crate) struct Probe {
     labels: FxHashMap<String, (usize, String)>,
     dna: FxHashMap<u64, u8>,
     min_motif_orf: usize,
+    short_reads: bool,
     verifier: Option<LineageVerifier>,
     evidence: [Evidence; LINEAGES],
 }
@@ -112,7 +118,7 @@ impl Probe {
         dna.retain(|_, mask| mask.count_ones() == 1);
         let verifier = if long_reads { Some(LineageVerifier::new(profiles)?) } else { None };
         Ok(Self {
-            library_sha256: library.sha256, scanners, labels, dna, verifier,
+            library_sha256: library.sha256, scanners, labels, dna, verifier, short_reads: !long_reads,
             min_motif_orf: if hifi { HIFI_MIN_MOTIF_ORF } else { 0 },
             evidence: Default::default(),
         })
@@ -124,11 +130,15 @@ impl Probe {
             let score = &mut self.evidence[index];
             score.reads += 1;
             score.dna_reads += usize::from(dna);
+            score.dna_marker_reads += usize::from(dna && motif_loci > 0);
             score.motif_reads += usize::from(motif_loci > 0);
             score.multi_motif_reads += usize::from(motif_loci > 1);
+            score.multi_family_reads += usize::from(families.len() > 1);
             score.protein_reads += usize::from(protein);
             score.verified_multi_motif_reads += usize::from(protein && motif_loci > 1);
-            score.families.extend(families);
+            for family in families {
+                *score.families.entry(family).or_default() += 1;
+            }
         }
     }
 
@@ -180,15 +190,26 @@ impl Probe {
     }
 
     pub(crate) fn ranking(&self) -> Vec<Score> {
-        let mut ranked: Vec<_> = Lineage::ALL.into_iter().zip(&self.evidence).map(|(lineage, e)| Score {
-            lineage: lineage.name(), reads: e.reads, dna_reads: e.dna_reads,
-            // Three local non-overlapping 21-mers carry a stricter lineage
-            // signature than a protein motif shared by homologous families.
-            score: 8 * e.dna_reads + 4 * e.protein_reads + e.motif_reads + e.multi_motif_reads,
-            motif_reads: e.motif_reads, multi_motif_reads: e.multi_motif_reads,
-            protein_reads: e.protein_reads,
-            verified_multi_motif_reads: e.verified_multi_motif_reads,
-            marker_families: e.families.len(),
+        let mut ranked: Vec<_> = Lineage::ALL.into_iter().zip(&self.evidence).map(|(lineage, e)| {
+            let marker_families = e.families.len();
+            let repeated_families = e.families.values().filter(|&&n| n >= 2).count();
+            // A pile of reads from one exact DNA match can come from prey, host,
+            // a symbiont or a nuclear copy. Cap its influence without marker support.
+            let dna_only = (e.dna_reads - e.dna_marker_reads).min(8);
+            let score = if self.short_reads {
+                4 * repeated_families + 2 * marker_families + e.motif_reads.min(2 * marker_families)
+                    + 2 * e.dna_marker_reads.min(12) + dna_only
+            } else {
+                8 * e.dna_marker_reads + dna_only + 4 * e.protein_reads
+                    + e.motif_reads + e.multi_motif_reads + 2 * e.multi_family_reads
+            };
+            Score {
+                lineage: lineage.name(), reads: e.reads, score, dna_reads: e.dna_reads,
+                dna_marker_reads: e.dna_marker_reads, motif_reads: e.motif_reads,
+                multi_motif_reads: e.multi_motif_reads, multi_family_reads: e.multi_family_reads,
+                protein_reads: e.protein_reads, verified_multi_motif_reads: e.verified_multi_motif_reads,
+                marker_families, repeated_families,
+            }
         }).collect();
         ranked.sort_by_key(|s| (std::cmp::Reverse(s.score), s.lineage));
         ranked
@@ -197,19 +218,24 @@ impl Probe {
     pub(crate) fn select(&self, early: bool) -> Option<Lineage> {
         let ranked = self.ranking();
         let best = &ranked[0];
-        // Some lineages have a usable full representative for only one family.
-        // Require repeated agreement with two non-overlapping motifs in that case.
-        let corroborated = best.dna_reads >= 8
-            || (best.marker_families >= 2 && (best.protein_reads >= 4 || best.multi_motif_reads >= 2))
-            || best.verified_multi_motif_reads >= 10;
-        let strong_prefix = !early || best.dna_reads >= 20 || best.protein_reads >= 16
-            || (best.verified_multi_motif_reads >= 10 && best.score >= 4 * ranked[1].score);
-        if best.reads >= 4 && best.score >= 2 * ranked[1].score && corroborated && strong_prefix
-        {
-            Lineage::from_name(best.lineage)
+        let next = &ranked[1];
+        let supported = if self.short_reads {
+            // A 150 bp read rarely spans several genes. Require repeated marker
+            // families across different reads and score breadth as well as read count.
+            let families = if early { 8 } else { 5 };
+            best.score * 2 >= 3 * next.score
+                && ((best.repeated_families >= families && best.motif_reads >= 2 * families)
+                    || (best.dna_marker_reads >= 2 * families && best.marker_families >= 3))
         } else {
-            None
-        }
+            let corroborated = (best.marker_families >= 2
+                && (best.dna_marker_reads >= 3 || best.protein_reads >= 4))
+                || (best.marker_families >= 4 && best.multi_family_reads >= 2)
+                || best.verified_multi_motif_reads >= 10;
+            let strong_prefix = !early || best.dna_marker_reads >= 10 || best.protein_reads >= 16
+                || (best.verified_multi_motif_reads >= 10 && best.score >= 4 * next.score);
+            best.score >= 2 * next.score && corroborated && strong_prefix
+        };
+        supported.then(|| Lineage::from_name(best.lineage)).flatten()
     }
 }
 
@@ -254,18 +280,22 @@ mod tests {
     fn isolated_conserved_motifs_do_not_outvote_corroborated_dna() {
         let mut probe = Probe {
             library_sha256: String::new(), scanners: Vec::new(), labels: FxHashMap::default(),
-            dna: FxHashMap::default(), min_motif_orf: 0, verifier: None, evidence: Default::default(),
+            dna: FxHashMap::default(), min_motif_orf: 0, short_reads: false, verifier: None, evidence: Default::default(),
         };
         let animal = Lineage::ALL.iter().position(|x| *x == Lineage::Metazoa).unwrap();
         let algae = Lineage::ALL.iter().position(|x| *x == Lineage::Rhodophyta).unwrap();
         probe.evidence[algae].reads = 38;
         probe.evidence[algae].motif_reads = 38;
-        probe.evidence[algae].families.extend(["cox1".into(), "nad4".into()]);
+        probe.evidence[algae].families.extend([("cox1".into(), 19), ("nad4".into(), 19)]);
         assert_eq!(probe.select(false), None);
-        probe.evidence[animal].reads = 10;
-        probe.evidence[animal].dna_reads = 10;
+        probe.evidence[animal].reads = 20;
+        probe.evidence[animal].dna_reads = 20;
+        assert_eq!(probe.select(false), None);
+        probe.evidence[animal].dna_marker_reads = 10;
+        probe.evidence[animal].families.extend([("cox1".into(), 5), ("nad4".into(), 5)]);
         assert_eq!(probe.select(false), Some(Lineage::Metazoa));
         probe.evidence[algae].dna_reads = 8;
+        probe.evidence[algae].dna_marker_reads = 8;
         assert_eq!(probe.select(false), None);
     }
 
@@ -273,20 +303,21 @@ mod tests {
     fn a_single_family_requires_repeated_motif_and_protein_agreement() {
         let mut probe = Probe {
             library_sha256: String::new(), scanners: Vec::new(), labels: FxHashMap::default(),
-            dna: FxHashMap::default(), min_motif_orf: 0, verifier: None, evidence: Default::default(),
+            dna: FxHashMap::default(), min_motif_orf: 0, short_reads: false, verifier: None, evidence: Default::default(),
         };
         let animal = Lineage::ALL.iter().position(|x| *x == Lineage::Metazoa).unwrap();
         let evidence = &mut probe.evidence[animal];
         evidence.reads = 20;
         evidence.multi_motif_reads = 10;
         evidence.protein_reads = 10;
-        evidence.families.insert("cox1".into());
+        evidence.families.insert("cox1".into(), 10);
         assert_eq!(probe.select(false), None);
         probe.evidence[animal].verified_multi_motif_reads = 10;
         assert_eq!(probe.select(false), Some(Lineage::Metazoa));
         assert_eq!(probe.select(true), Some(Lineage::Metazoa));
         let algae = Lineage::ALL.iter().position(|x| *x == Lineage::Rhodophyta).unwrap();
         probe.evidence[algae].dna_reads = 2;
+        probe.evidence[algae].dna_marker_reads = 2;
         assert_eq!(probe.select(true), None);
     }
 }

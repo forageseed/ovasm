@@ -734,6 +734,14 @@ pub fn for_each_bam_rec(path: &Path, mut f: impl FnMut(Rec)) -> Result<()> {
     })
 }
 
+/// A bounded input probe sees the original qualities without applying recruitment filters.
+pub(crate) fn visit_unfiltered_bam_recs(
+    path: &Path,
+    visit: impl FnMut(Rec) -> Result<bool>,
+) -> Result<()> {
+    visit_bam_records(path, BamIngestFilter::default(), true, visit)
+}
+
 fn visit_bam_records(
     path: &Path,
     filter: BamIngestFilter,

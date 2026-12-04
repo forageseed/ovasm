@@ -130,24 +130,33 @@ fn high_error(long: &[PathBuf]) -> Result<Option<String>> {
     let Some(path) = long.iter().find(|p| p.is_file() && fs::metadata(p).map_or(false, |m| m.len() > 0)) else {
         return Ok(None);
     };
-    let mut reader = needletail::parse_fastx_file(path)
-        .with_context(|| format!("cannot read {}", path.display()))?;
     let (mut n, mut subread_names) = (0usize, 0usize);
     let (mut qual_bases, mut err_sum) = (0u64, 0.0f64);
     let mut q_hist = [0u64; 128];
-    while n < HIGH_ERROR_SAMPLE {
-        let Some(record) = reader.next() else { break };
-        let record = record.with_context(|| format!("malformed record in {}", path.display()))?;
+    let mut observe = |id: &[u8], qual: Option<&[u8]>| {
         n += 1;
-        if is_subread_name(record.id()) {
+        if is_subread_name(id) {
             subread_names += 1;
         }
-        if let Some(q) = record.qual() {
+        if let Some(q) = qual {
             for &b in q {
                 q_hist[(b & 0x7f) as usize] += 1;
                 err_sum += 10f64.powf(-(b.saturating_sub(33) as f64) / 10.0);
             }
             qual_bases += q.len() as u64;
+        }
+        n < HIGH_ERROR_SAMPLE
+    };
+    if crate::methylation::is_bam_path(path) {
+        crate::methylation::visit_unfiltered_bam_recs(path, |r| Ok(observe(&r.id, r.qual.as_deref())))?;
+    } else {
+        let mut reader = needletail::parse_fastx_file(path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        while let Some(record) = reader.next() {
+            let record = record.with_context(|| format!("malformed record in {}", path.display()))?;
+            if !observe(record.id(), record.qual()) {
+                break;
+            }
         }
     }
     if n == 0 {
@@ -319,7 +328,7 @@ impl LongOptions {
 
 #[derive(clap::Args)]
 pub struct OntArgs {
-    /// Long read files (ONT or PacBio CLR; FASTQ/FASTA, optionally .gz); repeat for several.
+    /// Long read files (ONT or PacBio CLR; FASTQ/FASTA, optionally .gz, or BAM); repeat for several.
     #[arg(long = "reads", required = true)]
     reads: Vec<PathBuf>,
     /// ONT error-correction chemistry: `auto` selects hifiasm-style phased overlap correction on
@@ -370,7 +379,21 @@ pub fn run_ont(mut args: OntArgs) -> Result<()> {
     crate::run_log::record(&out, || {
         let started = Instant::now();
         args.options.chemistry = crate::r10_correct::OntChemistry::resolve(args.chemistry, args.r10);
-        let report = run(&args.reads, None, &args.options);
+        let report = (|| {
+            validate(&args.reads, None, &args.options)?;
+            let mut inputs = args.reads.clone();
+            inputs.extend(args.options.methylation_bam.iter().cloned());
+            let cache = if args.options.methylation && inputs.iter().any(|p| crate::methylation::is_bam_path(p)) {
+                Some(crate::methylation::prepare_modbam_cache(&inputs, &out, &out)?)
+            } else {
+                None
+            };
+            let report = run(&args.reads, None, &args.options);
+            if let Some(cache) = cache {
+                cache.write_receipt()?;
+            }
+            report
+        })();
         finish(report, &args.options, started)
     })
 }

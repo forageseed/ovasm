@@ -63,7 +63,8 @@ pub struct ComponentParams {
     pub reject_beside_closed_reference: bool,
     /// The safety net of the runs no other filter covers (`run` from seeds or protein seeds):
     /// a component that is mostly nuclear rDNA (`is_rdna_array`) goes, whatever its genes; one
-    /// with a target gene stays otherwise; one without stays, reason "gene_free", unless it is a
+    /// with a target gene stays unless nuclear rDNA, depth and gene content together identify an
+    /// isolated fragment beside a closed reference. One without stays, reason "gene_free", unless it is a
     /// copy of the other organelle (`min_other_genes` of its genes), holds nuclear-type rRNA
     /// (`NUCLEAR_RDNA_MIN_BP`) or its depth is above `depth_factor` times the reference's (when
     /// `judge_depth`). A gene-free component below the reference's depth stays too, reason
@@ -281,11 +282,23 @@ fn is_rdna_array(s: &Stat) -> bool {
 
 /// The safety net's call on a component other than the reference
 /// (`ComponentParams::gene_free_safety_net`).
-fn safety_net_call(s: &Stat, ref_depth: Option<f64>, p: &ComponentParams) -> (bool, &'static str) {
+fn safety_net_call(s: &Stat, reference: &Stat, p: &ComponentParams) -> (bool, &'static str) {
     if is_rdna_array(s) {
         return (false, "nuclear_rrna");
     }
     if s.target_genes > 0 {
+        // A long 45S spacer can make the rDNA minority sequence. Require independent
+        // evidence before excluding such a component, and preserve new organelle genes.
+        if reference.closed
+            && !s.closed
+            && s.nuclear_rdna_bp >= NUCLEAR_RDNA_MIN_BP
+            && s.other_genes >= s.target_genes
+            && p.judge_depth
+            && s.depth.zip(reference.depth).is_some_and(|(d, r)| d * p.depth_factor < r)
+            && s.target_names.iter().all(|g| reference.target_names.contains(g))
+        {
+            return (false, "nuclear_rrna_beside_closed_reference");
+        }
         return (true, "target_genes");
     }
     if other_organelle_copy(s, p) {
@@ -294,7 +307,7 @@ fn safety_net_call(s: &Stat, ref_depth: Option<f64>, p: &ComponentParams) -> (bo
     if s.nuclear_rdna_bp >= NUCLEAR_RDNA_MIN_BP {
         return (false, "nuclear_rrna");
     }
-    match (s.depth, ref_depth) {
+    match (s.depth, reference.depth) {
         (Some(d), Some(r)) if p.judge_depth && d > r * p.depth_factor => (false, "depth_above_reference"),
         (Some(d), Some(r)) if p.judge_depth && d * p.depth_factor < r => (true, "gene_free_shallow"),
         _ => (true, "gene_free"),
@@ -345,7 +358,7 @@ pub fn decide(stats: &[Stat], p: &ComponentParams) -> (Option<usize>, Vec<(bool,
                 return (true, "reference");
             }
             if p.gene_free_safety_net {
-                return safety_net_call(s, stats[r].depth, p);
+                return safety_net_call(s, &stats[r], p);
             }
             let Some(d) = s.depth else {
                 return (true, "no_depth");
@@ -1372,6 +1385,17 @@ mod tests {
         let rc: Vec<u8> = unit.iter().rev().map(|&c| match c { b'A' => b'T', b'C' => b'G', b'G' => b'C', _ => b'A' }).collect();
         assert_eq!(nuclear_rdna_bp(&rc), unit.len());
         assert!(nuclear_rdna_bp(noncoding(50_000, 3).as_bytes()) < 100);
+    }
+
+    #[test]
+    fn a_shallow_mixed_rdna_fragment_can_have_redundant_target_genes() {
+        let p = ComponentParams { gene_free_safety_net: true, ..ComponentParams::default() };
+        let closed = Stat { closed: true, ..stat(124_132, 88.2, 60, 1) };
+        let spacer = Stat { nuclear_rdna_bp: 3_226, ..stat(41_112, 32.8, 2, 3) };
+        let call = |reference: Stat, fragment: Stat| decide(&[reference, fragment], &p).1[1];
+        assert_eq!(call(closed.clone(), spacer.clone()), (false, "nuclear_rrna_beside_closed_reference"));
+        assert_eq!(call(Stat { closed: false, ..closed.clone() }, spacer.clone()), (true, "target_genes"));
+        assert_eq!(call(closed, Stat { target_names: vec!["unique".into(), "g1".into()], ..spacer }), (true, "target_genes"));
     }
 
     /// `decide` with `p`: the reference and each component's reason.
