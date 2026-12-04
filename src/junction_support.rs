@@ -716,7 +716,7 @@ pub(crate) fn pairing_support_with_hits(
     report: &Report,
     mut on_read_crossing: impl FnMut(usize, usize),
 ) -> Result<Vec<Pairing>> {
-    let usable = |b: &Vec<(String, bool)>| b.len() >= 3 && b.iter().all(|s| segs.contains_key(&s.0));
+    let usable = |b: &Vec<(String, bool)>| b.len() >= 2 && b.iter().all(|s| segs.contains_key(&s.0));
     let names: Vec<&str> = bridges
         .iter()
         .filter(|b| usable(b))

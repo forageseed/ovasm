@@ -873,19 +873,24 @@ pub(crate) fn run_with_short_guard(
     if guard.is_some() || pan_plastid.is_some() {
         protect_physical_tracks(&text, &g.names, &mut links);
     }
-    let plastid_branches = if let Some((competition, reads)) =
+    let (plastid_branches, observed_plastid_branches) = if let Some((competition, reads)) =
         pan_plastid.filter(|_| target_is_mito).zip(paired_reads)
     {
         let has_mt_gene = |part: &[usize]| {
             sequence_genes(part.iter().map(|&s| g.seqs[s].as_slice()), panel, &ip).0.genes > 0
         };
-        let excluded = competition.unanchored_branches(
-            &g, &links[..native_links], &links[native_links..], &depth_of, reads, has_mt_gene,
+        let (observed, protected) = competition.observed_spillover(
+            &g, &links[native_links..], &depth_of, reads, &has_mt_gene,
         )?;
+        let mut excluded = competition.unanchored_branches(
+            &g, &links[..native_links], &links[native_links..], &depth_of, reads, &has_mt_gene,
+        )?;
+        excluded.extend(observed.iter().copied());
+        excluded.retain(|i| !protected.contains(i));
         links.retain(|(a, b)| excluded.contains(a) == excluded.contains(b));
-        excluded
+        (excluded, observed)
     } else {
-        FxHashSet::default()
+        (FxHashSet::default(), FxHashSet::default())
     };
     let parts = components_of(g.names.len(), &links);
     // segment ends with a link: (segment, right end?); `L a + b +` joins a's right end to b's left
@@ -1060,7 +1065,9 @@ pub(crate) fn run_with_short_guard(
             }
             GuardEvidence { status, host_depth_ratio: ratio.filter(|r| r.is_finite()), signal }
         });
-        if plastid_branches.contains(&part[0]) {
+        if part.iter().any(|i| observed_plastid_branches.contains(i)) {
+            (kept, reason) = (false, "pan_observed_plastid_without_host_flank");
+        } else if plastid_branches.contains(&part[0]) {
             (kept, reason) = (false, "pan_plastid_spillover_branch");
         }
         if !kept {
@@ -1831,6 +1838,43 @@ mod tests {
         for name in ["mt", "mate", "graph", "shared", "shallow", "junction"] {
             assert!(output.lines().any(|line| line.starts_with(&format!("S\t{name}\t"))));
         }
+    }
+
+    #[test]
+    fn an_observed_plastid_copy_needs_a_local_mitochondrial_flank() {
+        let dir = std::env::temp_dir().join(format!("ovasm-observed-pan-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mito = noncoding(3_100, 328);
+        let detached = noncoding(1_000, 329);
+        let integrated = noncoding(800, 330);
+        let pan = PanPlastid::new(
+            [mito.as_bytes(), &detached.as_bytes()[..750], &integrated.as_bytes()[200..]],
+            [detached.as_bytes(), integrated.as_bytes()],
+        ).with_observed_plastid([detached.as_bytes(), integrated.as_bytes()]);
+        let gfa = dir.join("source.gfa");
+        fs::write(&gfa, format!(
+            "S\tmt\t{mito}\tdp:f:34\nS\tpt\t{detached}\tdp:f:199\nS\tmtpt\t{integrated}\tdp:f:155\nL\tmt\t+\tmtpt\t+\t0M\n"
+        )).unwrap();
+        let reads = dir.join("reads.fasta");
+        let mut library = String::new();
+        for start in (10..2_600).step_by(33) {
+            let mate = crate::evidence::revcomp(&mito.as_bytes()[start + 205..start + 355]);
+            library.push_str(&format!(">control{start}/1\n{}\n>control{start}/2\n{}\n",
+                &mito[start..start + 150], String::from_utf8(mate).unwrap()));
+        }
+        for left in 65..85 {
+            library.push_str(&format!(">junction{left}\n{}{}\n",
+                &mito[mito.len() - left..], &integrated[..150 - left]));
+        }
+        fs::write(&reads, library).unwrap();
+        let out = dir.join("kept.gfa");
+        let report = run_with_short_guard(&gfa, "mitochondrion", &panel(), &ComponentParams::default(),
+            &out, &dir.join("components.json"), None, None, Some(&pan), Some(&[reads])).unwrap();
+        let pt = report.components.iter().find(|c| c.segments == ["pt"]).unwrap();
+        assert!(!pt.kept);
+        assert_eq!(pt.reason, "pan_observed_plastid_without_host_flank");
+        assert!(fs::read_to_string(out).unwrap().contains("L\tmt\t+\tmtpt\t+\t0M"));
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

@@ -1,21 +1,27 @@
 //! Origin checks for short-read organelle reconstruction from two pan references.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use anyhow::{anyhow, Result};
 use rustc_hash::FxHashSet;
 
 use crate::evidence::Graph;
 use crate::frontier::K;
+use crate::junction_support as js;
 use crate::kmer::CanonicalKmers;
 
 use super::{components_of, hash_pair_name, paired_component_links, ComponentReport};
 
 const HIGH_PLASTID_DEPTH_FOLD: f64 = 2.5;
+const MAX_FLANK_WALKS: usize = 256;
 
 pub(crate) struct PanPlastid {
     mito_only: FxHashSet<u64>,
     plastid_only: FxHashSet<u64>,
+    observed_plastid: FxHashSet<u64>,
+    library: OnceLock<js::Report>,
 }
 
 impl PanPlastid {
@@ -29,7 +35,18 @@ impl PanPlastid {
         Self {
             mito_only: mito.difference(&plastid).copied().collect(),
             plastid_only: plastid.difference(&mito).copied().collect(),
+            observed_plastid: FxHashSet::default(),
+            library: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn with_observed_plastid<'a>(
+        mut self, sequences: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Self {
+        self.observed_plastid = sequences.into_iter()
+            .flat_map(|s| CanonicalKmers::new(s, K).map(|(_, word)| word))
+            .collect();
+        self
     }
 
     fn profile(&self, seq: &[u8]) -> (usize, usize, usize) {
@@ -63,6 +80,115 @@ impl PanPlastid {
 
     fn plastid_only(total: usize, plastid: usize) -> bool {
         total >= 100 && plastid >= total - total / 10
+    }
+
+    /// A plastid insertion can share most of its words with the mitochondrial
+    /// panel. Use the observed plastid as a second source of evidence in this
+    /// case. A fragment must support the actual oriented graph walk into a
+    /// mitochondrial flank to claim the high-copy plastid sequence for the MT.
+    pub(super) fn observed_spillover(
+        &self,
+        graph: &Graph,
+        declared: &[(usize, usize)],
+        depth_of: &impl Fn(usize) -> Option<f64>,
+        reads: &[PathBuf],
+        has_mt_gene: impl Fn(&[usize]) -> bool,
+    ) -> Result<(FxHashSet<usize>, FxHashSet<usize>)> {
+        if reads.is_empty() || self.observed_plastid.is_empty() {
+            return Ok(Default::default());
+        }
+        let profiles: Vec<_> = graph.seqs.iter().map(|s| self.profile(s)).collect();
+        let Some(mt_depth) = Self::mt_depth(&profiles, 0..graph.names.len(), depth_of) else {
+            return Ok(Default::default());
+        };
+        let pinned: FxHashSet<_> = declared.iter().flat_map(|&(a, b)| [a, b]).collect();
+        let host: Vec<_> = profiles.iter().enumerate().map(|(i, &(total, mito, _))| {
+            mito >= 32 && mito * 5 >= total
+                && depth_of(i).is_some_and(|d| (mt_depth / 2.5..2.5 * mt_depth).contains(&d))
+        }).collect();
+        let candidates: Vec<_> = profiles.iter().enumerate().filter_map(|(i, &(total, mito, pt))| {
+            if total < 100 || mito >= 20 || pt < K || pinned.contains(&i)
+                || !depth_of(i).is_some_and(|d| d >= HIGH_PLASTID_DEPTH_FOLD * mt_depth)
+            {
+                return None;
+            }
+            let explained = CanonicalKmers::new(&graph.seqs[i], K)
+                .filter(|(_, w)| self.observed_plastid.contains(w)).count();
+            (explained >= total - total / 50 && !has_mt_gene(&[i])).then_some(i)
+        }).collect();
+        if candidates.is_empty() {
+            return Ok(Default::default());
+        }
+
+        let segments: BTreeMap<_, _> = (0..graph.names.len()).map(|i| {
+            (graph.names[i].clone(), (graph.seqs[i].clone(), depth_of(i).unwrap_or(0.0)))
+        }).collect();
+        if self.library.get().is_none() {
+            let controls: Vec<_> = host.iter().enumerate().filter(|&(i, &is_host)| {
+                is_host && graph.seqs[i].len() >= 2_000
+            }).map(|(i, _)| js::Molecule {
+                name: graph.names[i].clone(),
+                sequence: graph.seqs[i].clone(),
+                circular: false,
+                path: Some(vec![(graph.names[i].clone(), true)]),
+            }).collect();
+            let (model, _) = js::analyse(&controls, &segments, reads, &[])?;
+            if model.library_fragments < 20 || model.span_limit <= 0 || model.span_limit == i64::MAX {
+                return Ok(Default::default());
+            }
+            let _ = self.library.set(model);
+        }
+        let model = self.library.get().expect("measured short-read library");
+        // Search backwards from each orientation of the candidate. A hop
+        // through shared sequence spends part of the measured fragment span.
+        // Keep a branch if its possible walks exceed the search budget.
+        let reverse = |(i, f): (usize, bool)| (i, !f);
+        let name = |(i, f): (usize, bool)| (graph.names[i].clone(), f);
+        let mut incoming = vec![Vec::new(); 2 * graph.names.len()];
+        let id = |(i, f): (usize, bool)| i * 2 + usize::from(f);
+        let mut overlaps = BTreeMap::new();
+        for (&(a, b), &overlap) in graph.links.iter().zip(&graph.overlaps) {
+            for (a, b) in [(a, b), (reverse(b), reverse(a))] {
+                incoming[id(b)].push((a, overlap));
+                overlaps.insert((name(a), name(b)), overlap);
+            }
+        }
+        let mut protected = FxHashSet::default();
+        let mut walks = Vec::new();
+        let mut segment_walks = Vec::new();
+        for &node in &candidates {
+            let mut pending = VecDeque::from([(vec![(node, true)], 0usize), (vec![(node, false)], 0)]);
+            let mut seen = 0;
+            while let Some((walk, span)) = pending.pop_front() {
+                seen += 1;
+                if seen > MAX_FLANK_WALKS {
+                    protected.insert(node);
+                    break;
+                }
+                for &(prior, overlap) in &incoming[id(*walk.last().unwrap())] {
+                    if walk.contains(&prior) {
+                        continue;
+                    }
+                    let mut path = walk.clone();
+                    path.push(prior);
+                    if host[prior.0] {
+                        walks.push(path.iter().rev().copied().map(name).collect());
+                        segment_walks.push(path);
+                    } else {
+                        let next = span + graph.seqs[prior.0].len().saturating_sub(overlap);
+                        if next <= model.span_limit as usize {
+                            pending.push_back((path, next));
+                        }
+                    }
+                }
+            }
+        }
+        for pair in js::pairing_support(&walks, &segments, &overlaps, reads, model)? {
+            if pair.class == "supported" && (pair.reads_crossing > 0 || pair.pairs_crossing >= 2) {
+                protected.extend(segment_walks[pair.bridge].iter().map(|&(i, _)| i));
+            }
+        }
+        Ok((candidates.into_iter().filter(|i| !protected.contains(i)).collect(), protected))
     }
 
     /// Remove high-depth plastid branches attached through shared graph sequence. An
