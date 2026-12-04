@@ -1844,9 +1844,14 @@ mod tests {
     fn an_observed_plastid_copy_needs_a_local_mitochondrial_flank() {
         let dir = std::env::temp_dir().join(format!("ovasm-observed-pan-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let mito = noncoding(3_100, 328);
-        let detached = noncoding(1_000, 329);
-        let integrated = noncoding(800, 330);
+        // Insert lengths are learned from uniquely placing these pairs. The
+        // stop-rich repetitive fixture used by the gene tests cannot do that.
+        let sequence = |n, mut state: u64| -> String {
+            (0..n).map(|_| b"ACGT"[(xorshift(&mut state) & 3) as usize] as char).collect()
+        };
+        let mito = sequence(3_100, 328);
+        let detached = sequence(1_000, 329);
+        let integrated = sequence(800, 330);
         let pan = PanPlastid::new(
             [mito.as_bytes(), &detached.as_bytes()[..750], &integrated.as_bytes()[200..]],
             [detached.as_bytes(), integrated.as_bytes()],
