@@ -1813,6 +1813,52 @@ fn should_evaluate_configurations(decisive: bool, major_pieces: usize) -> bool {
     !decisive && major_pieces > 0
 }
 
+/// Preserve a de novo standalone piece when the panel proposes to join it
+/// across a repeat the library cannot span. The full panel walk remains a
+/// configuration, while the primary FASTA preserves the observed pieces.
+fn cuts_beside_unplaced_repeats(
+    joins: &[crate::junction_support::Join],
+    adopted: &BTreeSet<String>,
+    unplaced: &BTreeSet<&str>,
+) -> Vec<crate::junction_support::Join> {
+    let mut cuts = Vec::new();
+    for join in joins.iter().filter(|j| {
+        j.class == "undetermined_long_repeat"
+            && j.crossing_fragments == 0
+            && j.expected == 0.0
+            && adopted.contains(&j.molecule)
+    }) {
+        if unplaced.contains(join.right.trim_end_matches(['+', '-'])) {
+            let mut cut = join.clone();
+            cut.class = "unsupported";
+            cuts.push(cut);
+        }
+        if unplaced.contains(join.left.trim_end_matches(['+', '-'])) {
+            let mut cut = join.clone();
+            cut.y = join.x;
+            cut.class = "unsupported";
+            cuts.push(cut);
+        }
+    }
+    cuts
+}
+
+#[test]
+fn a_panel_join_across_an_unspanned_repeat_keeps_native_piece_boundaries() {
+    let join = crate::junction_support::Join {
+        molecule: "representative".into(), left: "l-".into(), right: "r+".into(),
+        repeat: vec!["repeat+".into()], x: 1500, y: 4000, repeat_bp: 2500,
+        anchor_gap_bp: 2500, crossing_fragments: 0, expected: 0.0,
+        p_at_most_observed: 1.0, class: "undetermined_long_repeat",
+    };
+    let adopted = BTreeSet::from(["representative".into()]);
+    let both = cuts_beside_unplaced_repeats(std::slice::from_ref(&join), &adopted,
+        &BTreeSet::from(["l", "r"]));
+    assert_eq!(both.iter().map(|j| j.y).collect::<Vec<_>>(), vec![4000, 1500]);
+    let spanned = crate::junction_support::Join { crossing_fragments: 1, ..join };
+    assert!(cuts_beside_unplaced_repeats(&[spanned], &adopted, &BTreeSet::from(["r"])).is_empty());
+}
+
 fn final_outputs(
     dir: &Path,
     out: &Path,
@@ -2295,24 +2341,56 @@ fn final_outputs(
             "[ovasm] reconstruct {organelle}: joins through repeats {} supported, {} unsupported (cut: the reads cross another pairing there), {} undetermined (too few reads cross, none another way), {} undetermined (repeat beyond the library); segments under-traversed {}, over-traversed {}",
             report.supported, report.unsupported, report.undetermined_low_support, report.undetermined_long_repeat, report.under_traversed, report.over_traversed
         );
-        if report.unsupported > 0 {
+        let panel_cuts = if organelle == "mitochondrion" && k_accepted && !adopted.is_empty() {
+            let native: Value = serde_json::from_reader(fs::File::open(dir.join("de-novo/linearization.json"))?)?;
+            let unplaced = native["components"].as_array().into_iter().flatten()
+                .filter(|c| c["ranking_model"] == "unplaced_repeat")
+                .filter_map(|c| c["anchors"][0].as_str())
+                .collect();
+            cuts_beside_unplaced_repeats(&report.joins, &adopted, &unplaced)
+        } else {
+            Vec::new()
+        };
+        if report.unsupported > 0 || !panel_cuts.is_empty() {
             let headers: BTreeMap<String, String> = records
                 .iter()
                 .map(|(h, _)| (h.split(' ').next().unwrap_or("").to_string(), h.clone()))
                 .collect();
-            let pieces = js::cut(&molecules, &report.joins);
+            let cuts: Vec<_> = report.joins.iter().chain(&panel_cuts).cloned().collect();
+            let pieces = js::cut(&molecules, &cuts);
+            let final_paths: Vec<_> = molecules.iter().zip(&all_steps).flat_map(|(m, st)| {
+                let paths = js::piece_paths(m, st, &cuts);
+                if paths.is_empty() {
+                    vec![String::new(); js::cut(std::slice::from_ref(m), &cuts).len()]
+                } else {
+                    paths
+                }
+            }).collect();
+            let split_by_panel: BTreeSet<_> = panel_cuts.iter().map(|j| j.molecule.as_str()).collect();
             let mut text = String::new();
-            for (name, seq, circ, note) in &pieces {
+            for (i, (name, seq, circ, note)) in pieces.iter().enumerate() {
                 let header = if note.is_empty() {
                     headers[name].clone()
                 } else {
-                    let parent = &headers[name.rsplit_once(".j").map_or(name.as_str(), |p| p.0)];
+                    let original = name.rsplit_once(".j").map_or(name.as_str(), |p| p.0);
+                    let parent = &headers[original];
                     let rest: Vec<&str> = parent
                         .split(' ')
                         .skip(1)
                         .filter(|w| !w.starts_with("circular=") && !w.starts_with("length=") && !w.starts_with("path="))
                         .collect();
-                    format!("{name} circular={circ} length={} {} {note}", seq.len(), rest.join(" "))
+                    let note = if split_by_panel.contains(original) {
+                        note.replace("cut_at=unsupported_join", "cut_at=unverified_placement_or_unsupported_join")
+                    } else {
+                        note.clone()
+                    };
+                    let walk = if split_by_panel.contains(original) {
+                        final_paths.get(i).filter(|w| !w.is_empty())
+                            .map_or(String::new(), |w| format!(" path={w}"))
+                    } else {
+                        String::new()
+                    };
+                    format!("{name} circular={circ} length={}{walk} {} {note}", seq.len(), rest.join(" "))
                 };
                 writeln!(text, ">{header}")?;
                 for chunk in seq.chunks(80) {
@@ -2323,10 +2401,15 @@ fn final_outputs(
             lengths = pieces.iter().map(|p| p.1.len()).collect();
             circular = pieces.iter().map(|p| p.2).collect();
             status = "incomplete".to_string();
-            reasons.push(format!(
-                "{} join(s) through repeats that the target's reads could cross but do not: the molecule is cut there",
-                report.unsupported
-            ));
+            if report.unsupported > 0 {
+                reasons.push(format!(
+                    "{} join(s) through repeats that the target's reads could cross but do not: the molecule is cut there",
+                    report.unsupported
+                ));
+            }
+            if !panel_cuts.is_empty() {
+                reasons.push("standalone de novo pieces embedded by the panel across unspanned repeats are split at their native boundaries".to_string());
+            }
         }
         if report.undetermined_long_repeat > 0 {
             reasons.push(format!(
@@ -2344,6 +2427,11 @@ fn final_outputs(
         value["sources"] = json!(sources);
         value["panel_mode"] = json!(mode);
         value["reads_layer_fasta"] = json!(out.join(format!("{organelle}.reads.fasta")));
+        if !panel_cuts.is_empty() {
+            value["native_unplaced_piece_cuts"] = json!(panel_cuts.iter().map(|j| {
+                json!({"molecule": j.molecule, "left": j.left, "right": j.right, "cut_at": j.y})
+            }).collect::<Vec<_>>());
+        }
         value
     } else {
         Value::Null

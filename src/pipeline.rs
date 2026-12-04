@@ -318,6 +318,9 @@ pub struct Outcome {
     /// filter, of the components it kept (the molecules are the target organelle's, and the
     /// nuclear repeats beside it are not what they should explain).
     pub total_length: u64,
+    /// Bases owned by the blunt graph. Used for pan mitochondrial short-read
+    /// attempts so the same overlapping sequence does not inflate the denominator.
+    pub blunt_bases: Option<u64>,
     /// Unitigs of the graph and their ends without a link (`assemble::open_ends`; of the
     /// components kept by the filter).
     pub unitigs: usize,
@@ -325,13 +328,18 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    fn graph_bases(&self) -> u64 {
+        self.blunt_bases.unwrap_or(self.total_length)
+    }
+
     /// Molecule bases over graph bases (0 without a molecule or a graph); above 1 when
     /// molecules repeat what the graph holds once.
     pub fn explained(&self) -> f64 {
-        if self.molecules == 0 || self.total_length == 0 {
+        let bases = self.graph_bases();
+        if self.molecules == 0 || bases == 0 {
             0.0
         } else {
-            self.molecule_bases as f64 / self.total_length as f64
+            self.molecule_bases as f64 / bases as f64
         }
     }
 
@@ -528,7 +536,7 @@ fn sr_ladder_with_evidence_floor(a: &mut impl Attempts, floor: Option<u64>, clos
     // in a pan reconstruction: k 127 held 213 kb in 39 pieces, k 99 438 kb in 42; with half the
     // bases as the only bar k 127 was kept and 27% of the held-out mitochondrion came out).
     let floor = floor.unwrap_or(0);
-    let qualifies = |o: &Outcome| o.accepted() && o.total_length >= floor / 2;
+    let qualifies = |o: &Outcome| o.accepted() && o.graph_bases() >= floor / 2;
     // Fewer pieces is the better genome only among attempts whose molecules hold as much of it:
     // an attempt that explains none of its graph has no piece at all. Rice SAMEA115396709's
     // mitochondrion in a pan reconstruction: k 77 gave 9 molecules of 54,837 bp, k 55 one of
@@ -540,10 +548,11 @@ fn sr_ladder_with_evidence_floor(a: &mut impl Attempts, floor: Option<u64>, clos
     // span full credit when its accepted molecules reach the full span in total length.
     // A slightly longer graph should not outrank an assembly that delivers fewer pieces.
     let covered = |o: &Outcome| {
-        if !closed && o.accepted() && o.total_length >= floor - floor / 20 && o.molecule_bases >= floor {
+        let graph_bases = o.graph_bases();
+        if !closed && o.accepted() && graph_bases >= floor - floor / 20 && o.molecule_bases >= floor {
             floor
         } else {
-            o.total_length.min(floor)
+            graph_bases.min(floor)
         }
     };
     let better = |o: &Outcome, b: &Outcome| {
@@ -1012,6 +1021,7 @@ impl Attempts for GraphAttempts<'_> {
                 circular_bases: 0,
                 pieces: 0,
                 total_length,
+                blunt_bases: None,
                 unitigs,
                 open_ends,
             });
@@ -1039,10 +1049,20 @@ impl Attempts for GraphAttempts<'_> {
                 circular_bases: 0,
                 pieces: 0,
                 total_length: 0,
+                blunt_bases: None,
                 unitigs: 0,
                 open_ends: 0,
             });
         }
+        let blunt_bases = if self.read_type == ReadType::Sr
+            && self.filter.is_some_and(|f| f.pan_plastid.is_some())
+        {
+            let parsed = crate::evidence::parse_gfa(&graph)?;
+            let blunt = crate::unify::blunt_with(&parsed, |_, _| Ok(()))?;
+            Some((0..blunt.pieces.len()).map(|p| blunt.piece_len(p) as u64).sum())
+        } else {
+            None
+        };
         log("evaluating read support and repeat pairings");
         let t_ev = Instant::now();
         evidence_argv(&graph, self.reads, &d.join("evidence.json"), self.read_type).run()?;
@@ -1080,6 +1100,7 @@ impl Attempts for GraphAttempts<'_> {
                 .filter(|m| m["length"].as_u64().unwrap_or(0) >= MIN_PIECE)
                 .count(),
             total_length,
+            blunt_bases,
             unitigs,
             open_ends,
         };
@@ -5828,13 +5849,13 @@ fn assemble_organelle(
         write_json(&dir.join("pan_retry_floor.json"), &json!({
             "floor_bases": floor, "chosen": ladder.chosen, "accepted": ladder.accepted,
             "basis": if organelle == "mitochondrion" {
-                "acceptance requires a graph holding at least half the reference span covered by complete target reads; full ranking credit at 95% graph span also requires accepted molecules with total length at least the full span"
+                "acceptance uses graph length after coalescing overlaps, with a minimum of half the reference span covered by complete target reads; full ranking credit at 95% graph span also requires accepted molecules with total length at least the full span"
             } else {
                 "uniquely placed reference bases covered by complete target reads: an attempt qualifies at half of them and attempts are ranked by how many of them their graph holds; a retry guard, not a genome size, proof of origin or completeness"
             },
-            "attempts": ladder.tried.iter().map(|o| json!({"k": o.k, "graph_bases": o.total_length,
+            "attempts": ladder.tried.iter().map(|o| json!({"k": o.k, "graph_bases": o.graph_bases(),
                 "molecules": o.molecules, "molecule_bases": o.molecule_bases,
-                "passes_floor": o.total_length >= floor / 2})).collect::<Vec<_>>(),
+                "passes_floor": o.graph_bases() >= floor / 2})).collect::<Vec<_>>(),
         }))?;
     }
     if ladder.result().total_length == 0 {
@@ -6226,6 +6247,9 @@ fn assemble_organelle(
                     "explained": o.explained(),
                     "accepted": o.accepted(),
                 });
+                if let Some(bp) = o.blunt_bases {
+                    item["blunt_graph_bases"] = json!(bp);
+                }
                 if let Some(p) = ap {
                     item["elapsed_seconds"] = json!(p.elapsed_seconds);
                     item["assemble_seconds"] = json!(p.assemble_seconds);
@@ -7636,6 +7660,7 @@ mod tests {
                 circular_bases: 0,
                 pieces: molecules,
                 total_length: GRAPH,
+                blunt_bases: None,
                 unitigs: 1,
                 open_ends: self.open.iter().find(|o| o.0 == used).map_or(0, |o| o.1),
             })
@@ -7718,6 +7743,7 @@ mod tests {
             circular_bases: 0,
             pieces: molecules,
             total_length,
+            blunt_bases: None,
             unitigs: 1,
             open_ends: 0,
         };
@@ -7789,6 +7815,7 @@ mod tests {
             circular_bases: circ_bp,
             pieces: 2,
             total_length: 1000,
+            blunt_bases: None,
             unitigs,
             open_ends,
         };
@@ -7855,6 +7882,7 @@ mod tests {
             circular_bases: circ_bp,
             pieces: 2,
             total_length: 1000,
+            blunt_bases: None,
             unitigs,
             open_ends,
         };
@@ -8050,7 +8078,8 @@ mod tests {
             fn restore(&mut self) -> Result<()> { Ok(()) }
             fn drop_stash(&mut self) -> Result<()> { Ok(()) }
         }
-        let o = |k, graph, molecules, bases| Outcome { k, total_length: graph, molecules, molecule_bases: bases, circular_bases: 0, pieces: molecules, unitigs: 1, open_ends: 0 };
+        let o = |k, graph, molecules, bases| Outcome { k, total_length: graph, blunt_bases: None,
+            molecules, molecule_bases: bases, circular_bases: 0, pieces: molecules, unitigs: 1, open_ends: 0 };
         let candidates = vec![o(127, 8931, 1, 5006), o(99, 220562, 3, 224833), o(77, 224785, 2, 230798), o(55, 226854, 1, 232196)];
         let mut a = Sized { outcomes: candidates.clone(), calls: vec![] };
         let r = sr_ladder_with_evidence_floor(&mut a, Some(244954), false).unwrap();
@@ -8080,6 +8109,20 @@ mod tests {
         let mut f = Sized { outcomes: hp436, calls: vec![] };
         let r = sr_ladder_with_evidence_floor(&mut f, Some(372_097), false).unwrap();
         assert_eq!(r.result().k, 99);
+        // GP58's k=99 graph had many overlapping unitigs. After coalescing
+        // those overlaps it holds more of the observed span than k=127.
+        let k99 = o(99, 770_957, 25, 347_204);
+        assert!(!k99.accepted());
+        let overlap_aware = vec![
+            Outcome { blunt_bases: Some(359_424), ..o(127, 465_608, 26, 337_369) },
+            Outcome { blunt_bases: Some(409_210), ..k99 },
+            Outcome { blunt_bases: Some(427_618), ..o(77, 1_049_669, 33, 348_440) },
+            o(55, 1_129_201, 33, 343_925),
+        ];
+        let mut g = Sized { outcomes: overlap_aware, calls: vec![] };
+        let result = sr_ladder_with_evidence_floor(&mut g, Some(364_082), false).unwrap();
+        assert!(result.accepted);
+        assert_eq!(result.result().k, 99);
         // rice SAMEA115396710's plastid: k 127 one linear molecule in a graph with an open end
         // (the junction from the LSC into the inverted repeat lost), k 99 one in a closed graph
         let p710 = vec![Outcome { open_ends: 1, ..o(127, 113_758, 1, 113_758) }, o(99, 113_698, 1, 113_698), o(77, 113_700, 1, 113_700)];
