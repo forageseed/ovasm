@@ -6068,7 +6068,12 @@ fn assemble_organelle(
         let guard = StageGuard::start("plastid_repeat_polish");
         let fasta = dir.join("molecules.fasta");
         let fixed = dir.join("molecules.ir_polished.fasta");
-        let edits = crate::plastid_layout::polish_repeat_fasta(&fasta, &reads_used, &fixed)?;
+        let (span_reads, probe_bases) = if cfg.read_set == ReadSet::WholeGenome {
+            (&cfg.reads, Some(crate::plastid_layout::RAW_PLASTID_PROBE_BASES))
+        } else {
+            (&reads_used, None)
+        };
+        let edits = crate::plastid_layout::polish_repeat_fasta(&fasta, span_reads, probe_bases, &fixed)?;
         if !edits.is_empty() {
             let before = dir.join("molecules.pre_ir_polish.fasta");
             fs::rename(&fasta, &before)?;

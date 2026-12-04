@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 use crate::evidence::revcomp;
 use crate::kmer::CanonicalKmers;
 use crate::panel::{gene_strands, Panel, PanelParams};
-use crate::recruit::{for_each_rec, unit_hash};
+use crate::recruit::{read_batches_bam_sequences, unit_hash, Rec};
 
 /// k-mer length of the inverted-repeat search.
 const K: usize = 31;
@@ -158,6 +158,7 @@ const MIN_INSERTED: usize = 500;
 const MAX_INSERTED: usize = 6_000;
 const MIN_SPANNING_READS: usize = 8;
 const MAX_SAMPLE: usize = 48;
+pub(crate) const RAW_PLASTID_PROBE_BASES: usize = 320_000_000;
 
 #[derive(Default)]
 struct SpanReads {
@@ -230,6 +231,7 @@ fn exact_repeat_core(seq: &[u8], copies: [(usize, usize); 2]) -> Option<[(usize,
 fn polish_long_ir(
     seq: &[u8],
     reads: &[PathBuf],
+    probe_bases: Option<usize>,
 ) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
     let Some(ir) = inverted_repeat(seq).and_then(|copies| exact_repeat_core(seq, copies)) else { return Ok(None) };
     let (rotated, _, r) = rotate_to_lsc(seq, ir);
@@ -267,39 +269,53 @@ fn polish_long_ir(
     }
 
     let mut families = FxHashMap::<(usize, usize), SpanReads>::default();
-    for path in reads {
-        for_each_rec(path, |record| {
-            let id = unit_hash(record.id.split(|b| b.is_ascii_whitespace()).next().unwrap_or(&record.id), 0).to_bits();
-            let seq = record.seq.to_ascii_uppercase();
-            let mut found = [FxHashMap::<usize, Vec<(isize, usize)>>::default(),
-                FxHashMap::default()];
-            for (query, word) in seq.windows(FLANK_WORD).enumerate() {
-                if let Some(&(block, pos, reverse)) = markers.get(word) {
-                    let query = if reverse { seq.len() - query - FLANK_WORD } else { query };
-                    found[usize::from(reverse)].entry(block).or_default().push((query as isize - pos as isize, pos));
-                }
+    let observe = |record: Rec, families: &mut FxHashMap<(usize, usize), SpanReads>| {
+        let id = unit_hash(record.id.split(|b| b.is_ascii_whitespace()).next().unwrap_or(&record.id), 0).to_bits();
+        let seq = record.seq.to_ascii_uppercase();
+        let mut found = [FxHashMap::<usize, Vec<(isize, usize)>>::default(),
+            FxHashMap::default()];
+        for (query, word) in seq.windows(FLANK_WORD).enumerate() {
+            if let Some(&(block, pos, reverse)) = markers.get(word) {
+                let query = if reverse { seq.len() - query - FLANK_WORD } else { query };
+                found[usize::from(reverse)].entry(block).or_default().push((query as isize - pos as isize, pos));
             }
-            let mut placed = [placed_flanks(&mut found[0], &centers), placed_flanks(&mut found[1], &centers)];
-            // A read that also places two or more blocks on the opposite
-            // strand does not determine which placement spans the repeat.
-            if placed[0].len() >= 2 && placed[1].len() >= 2 {
-                return;
-            }
-            for (reverse, positions) in placed.iter_mut().enumerate().filter(|(_, p)| p.len() >= 2) {
-                positions.sort_unstable();
-                let rev;
-                let read = if reverse == 0 { &seq[..] } else { rev = revcomp(&seq); &rev };
-                for (i, &(left, q0)) in positions.iter().enumerate() {
-                    for &(right, q1) in positions[i + 1..].iter().take_while(|&&(r, _)| r - left <= MAX_DRAFT_SPAN) {
-                        if q0 < q1 {
-                            let observed = &read[q0..q1 + FLANK_WORD];
-                            families.entry((left, right + FLANK_WORD)).or_default().add(id, observed, right + FLANK_WORD - left);
-                        }
+        }
+        let mut placed = [placed_flanks(&mut found[0], &centers), placed_flanks(&mut found[1], &centers)];
+        // A read that also places two or more blocks on the opposite
+        // strand does not determine which placement spans the repeat.
+        if placed[0].len() >= 2 && placed[1].len() >= 2 {
+            return;
+        }
+        for (reverse, positions) in placed.iter_mut().enumerate().filter(|(_, p)| p.len() >= 2) {
+            positions.sort_unstable();
+            let rev;
+            let read = if reverse == 0 { &seq[..] } else { rev = revcomp(&seq); &rev };
+            for (i, &(left, q0)) in positions.iter().enumerate() {
+                for &(right, q1) in positions[i + 1..].iter().take_while(|&&(r, _)| r - left <= MAX_DRAFT_SPAN) {
+                    if q0 < q1 {
+                        let observed = &read[q0..q1 + FLANK_WORD];
+                        families.entry((left, right + FLANK_WORD)).or_default().add(id, observed, right + FLANK_WORD - left);
                     }
                 }
             }
-        })?;
+        }
+    };
+    // Overspanning reads can have too little bait coverage precisely because
+    // the draft lost the sequence between their flanks. Sample the original
+    // records in balanced file order for a whole-genome run.
+    let (batches, reader) = read_batches_bam_sequences(reads);
+    let mut examined = 0;
+    'probe: for batch in &batches {
+        for read in batch {
+            if probe_bases.is_some_and(|cap| examined + read.seq.len() > cap) {
+                break 'probe;
+            }
+            examined += read.seq.len();
+            observe(read, &mut families);
+        }
     }
+    drop(batches);
+    reader.join().expect("plastid IR reader panicked")?;
 
     let mut proposals = Vec::new();
     for ((start, end), mut spans) in families {
@@ -345,7 +361,8 @@ fn polish_long_ir(
         let report = json!({"draft_ir_start0": start, "draft_ir_end0": end,
             "inserted_bp_per_copy": replacement.len() - (end - start),
             "spanning_reads": total, "supporting_reads": agreeing,
-            "consensus_reads": spans.len()});
+            "consensus_reads": spans.len(), "examined_read_bases": examined,
+            "original_library_probe": probe_bases.is_some()});
         accepted.push((start, end, replacement, report));
     }
     if accepted.is_empty() {
@@ -386,7 +403,9 @@ fn placed_flanks(
 }
 
 /// Polish one circular plastome using reads across its long identical IR copies.
-pub(crate) fn polish_repeat_fasta(fasta: &Path, reads: &[PathBuf], out: &Path) -> Result<Vec<Value>> {
+pub(crate) fn polish_repeat_fasta(
+    fasta: &Path, reads: &[PathBuf], probe_bases: Option<usize>, out: &Path,
+) -> Result<Vec<Value>> {
     let text = fs::read_to_string(fasta)?;
     let mut lines = text.lines();
     let Some(header) = lines.next().filter(|h| h.starts_with('>') && h.split_whitespace().any(|t| t == "circular=true")) else {
@@ -399,7 +418,7 @@ pub(crate) fn polish_repeat_fasta(fasta: &Path, reads: &[PathBuf], out: &Path) -
         }
         seq.extend(line.trim().bytes().map(|b| b.to_ascii_uppercase()));
     }
-    let Some((fixed, reports)) = polish_long_ir(&seq, reads)? else { return Ok(Vec::new()) };
+    let Some((fixed, reports)) = polish_long_ir(&seq, reads, probe_bases)? else { return Ok(Vec::new()) };
     let length = format!("length={}", fixed.len());
     let mut result = header.split_whitespace().map(|t| if t.starts_with("length=") { &length } else { t }).collect::<Vec<_>>().join(" ");
     result.push('\n');
@@ -586,7 +605,7 @@ mod tests {
             reads.push_str(&format!(">r{i}\n{}\n", std::str::from_utf8(&read).unwrap()));
         }
         fs::write(&fasta, reads).unwrap();
-        let repaired = polish_long_ir(&draft, std::slice::from_ref(&fasta)).unwrap();
+        let repaired = polish_long_ir(&draft, std::slice::from_ref(&fasta), None).unwrap();
         fs::remove_file(fasta).unwrap();
         let (sequence, evidence) = repaired.expect("a consistent local read span");
         assert_eq!(sequence, plastome(&lsc, &true_ir, &ssc));
