@@ -379,21 +379,7 @@ pub fn run_ont(mut args: OntArgs) -> Result<()> {
     crate::run_log::record(&out, || {
         let started = Instant::now();
         args.options.chemistry = crate::r10_correct::OntChemistry::resolve(args.chemistry, args.r10);
-        let report = (|| {
-            validate(&args.reads, None, &args.options)?;
-            let mut inputs = args.reads.clone();
-            inputs.extend(args.options.methylation_bam.iter().cloned());
-            let cache = if args.options.methylation && inputs.iter().any(|p| crate::methylation::is_bam_path(p)) {
-                Some(crate::methylation::prepare_modbam_cache(&inputs, &out, &out)?)
-            } else {
-                None
-            };
-            let report = run(&args.reads, None, &args.options);
-            if let Some(cache) = cache {
-                cache.write_receipt()?;
-            }
-            report
-        })();
+        let report = run(&args.reads, None, &args.options);
         finish(report, &args.options, started)
     })
 }
@@ -1952,6 +1938,26 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
             .num_threads(n as usize)
             .build_global()?;
     }
+    let cache = if short.is_none() && o.methylation {
+        let inputs: Vec<_> = long.iter().chain(&o.methylation_bam)
+            .filter(|p| crate::methylation::is_bam_path(p))
+            .cloned().collect();
+        if inputs.is_empty() {
+            None
+        } else {
+            Some(crate::methylation::prepare_modbam_cache(&inputs, &o.out, &o.out)?)
+        }
+    } else {
+        None
+    };
+    let report = run_with_pool(long, short, o, t0);
+    if let Some(cache) = cache {
+        cache.write_receipt()?;
+    }
+    report
+}
+
+fn run_with_pool(long: &[PathBuf], short: Option<Short>, o: &LongOptions, t0: Instant) -> Result<Value> {
     let pipeline_name = if short.is_some() { "hybrid" } else { "ont" };
     crate::run_log::detail(format_args!(
         "[ovasm:run] {pipeline_name} | {:?} | {:?} | {:?} mode | lineage: {} | threads: {} | long-read input files: {} | short-read input files: {}",

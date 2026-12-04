@@ -651,7 +651,7 @@ impl ComponentFilter {
     }
 
     /// The filter of every other run (`ComponentParams::gene_free_safety_net`): components
-    /// without target genes are judged, those with target genes always stay.
+    /// with target genes are protected except when there is converging evidence for nuclear rDNA.
     fn safety_net(organelle: &str, lineage: &str, judge_depth: bool) -> Result<Self> {
         let k = ComponentParams::default().k;
         Ok(Self {

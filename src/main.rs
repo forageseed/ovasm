@@ -2087,7 +2087,8 @@ struct ComponentsArgs {
     reject_beside_closed_reference: bool,
     /// The safety net `run` applies where no other filter does: a component without target
     /// genes stays ("gene_free") unless it is a copy of the other organelle, holds nuclear-type
-    /// rRNA or its depth is outside --depth-factor; a component with target genes always stays.
+    /// rRNA or is too deep. Target genes protect a component unless its rDNA, depth and
+    /// redundant genes identify a nuclear fragment.
     #[arg(long)]
     gene_free_safety_net: bool,
     /// Protein panel FASTA (headers `class|gene|species`); default: the built-in panel.
