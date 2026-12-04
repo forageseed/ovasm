@@ -1706,7 +1706,6 @@ fn recover_small_mitochondrion(
     let Some(seeds) = cfg.seeds.get(target) else { return Ok(None) };
     let cap = cfg.recruit_max_bases.unwrap_or(u64::MAX).min(SMALL_MITO_RESCUE_MAX_BASES);
     let mut argv = Argv::new("find recruit")
-        .opt("--out", &dir)
         .opt("--preset", "hifi")
         .opt("--salt", cfg.salt.to_string())
         .opt("--min-cover", "0.45")
@@ -1722,9 +1721,26 @@ fn recover_small_mitochondrion(
         spec.push(p);
         argv = argv.opt("--seed", spec);
     }
-    crate::run_recruit_with_gate(&argv.0, gate.cloned(), false, None, &baits)?;
+    let run = Argv(argv.0.clone()).opt("--out", &dir);
+    crate::run_recruit_with_gate(&run.0, gate.cloned(), false, None, &baits, true)?;
     let report = read_json(&dir.join("recruit.json"))?;
-    Ok(Some((dir, report)))
+    if report["outputs"][0]["recruited_bases"].as_u64().unwrap_or(u64::MAX) <= SMALL_MITO_RESCUE_MAX_BASES {
+        return Ok(Some((dir, report)));
+    }
+    log("mitochondrion: rejecting excessive rescue recruitment and retrying with local marker sequence");
+    let Some(bait) = baits.first() else { return Ok(None) };
+    let clipped = dir.join("markers/local-loci.fasta");
+    if !crate::ovseed_recruit::write_locus_bait(&bait.path, &dir.join("markers/bait-sources.jsonl"), &clipped)? {
+        return Ok(None);
+    }
+    let dir = dir.join("local-loci");
+    let mut spec = OsString::from("mitochondrion=");
+    spec.push(&clipped);
+    let run = argv.opt("--out", &dir).opt("--seed", spec);
+    crate::run_recruit_with_gate(&run.0, gate.cloned(), false, None, &[], true)?;
+    let report = read_json(&dir.join("recruit.json"))?;
+    Ok((report["outputs"][0]["recruited_bases"].as_u64().unwrap_or(u64::MAX) <= SMALL_MITO_RESCUE_MAX_BASES)
+        .then_some((dir, report)))
 }
 
 fn recruit_all(
@@ -1888,7 +1904,7 @@ fn recruit_all(
             argv = argv.opt("--iterations", n.to_string());
         }
         let evidence = crate::run_recruit_with_gate(
-            &argv.0, shared_gate.as_deref().cloned(), post_plastid_addback(cfg), prebuilt_replay, &initial_baits,
+            &argv.0, shared_gate.as_deref().cloned(), post_plastid_addback(cfg), prebuilt_replay, &initial_baits, false,
         )?;
         if shared_gate.is_none() {
             *shared_gate = evidence.gate.map(std::sync::Arc::new);

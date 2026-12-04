@@ -3196,6 +3196,7 @@ pub(crate) fn run_recruit_with_gate(
     retain_assembly_pools: bool,
     prebuilt_replay: Option<crate::replay::Replay>,
     initial_baits: &[ovseed_recruit::InitialBait],
+    bait_growth_guard: bool,
 ) -> Result<recruit::RecruitmentEvidence> {
     let name = argv[1..3]
         .iter()
@@ -3206,7 +3207,7 @@ pub(crate) fn run_recruit_with_gate(
         .map_err(|e| anyhow::anyhow!("internal: bad arguments for `ovasm {name}`: {e}"))?;
     match cli.command {
         Command::Find(FindCommand::Recruit(args)) => {
-            recruit_with_gate(args, precomputed_gate, retain_assembly_pools, prebuilt_replay, initial_baits)
+            recruit_with_gate(args, precomputed_gate, retain_assembly_pools, prebuilt_replay, initial_baits, bait_growth_guard)
                 .with_context(|| format!("`ovasm {name}` failed"))
         }
         other => dispatch(other)
@@ -3216,7 +3217,7 @@ pub(crate) fn run_recruit_with_gate(
 }
 
 fn recruit(args: RecruitArgs) -> Result<()> {
-    recruit_with_gate(args, None, false, None, &[]).map(|_| ())
+    recruit_with_gate(args, None, false, None, &[], false).map(|_| ())
 }
 
 fn recruit_with_gate(
@@ -3225,6 +3226,7 @@ fn recruit_with_gate(
     retain_assembly_pools: bool,
     prebuilt_replay: Option<crate::replay::Replay>,
     initial_baits: &[ovseed_recruit::InitialBait],
+    bait_growth_guard: bool,
 ) -> Result<recruit::RecruitmentEvidence> {
     if let Some(m) = args.max_read_methylation {
         anyhow::ensure!((0.0..=1.0).contains(&m), "--max-read-methylation must be in [0, 1]");
@@ -3343,7 +3345,7 @@ fn recruit_with_gate(
     let (report, evidence) = recruit::run_with_options_and_gate(
         bait,
         recruit::RecruitConfig {
-            bait_growth_guard: false,
+            bait_growth_guard,
             replay_dir: args.recruit_cache,
             inputs: args.reads,
             params: recruit::ClassifyParams {

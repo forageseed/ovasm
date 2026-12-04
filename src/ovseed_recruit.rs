@@ -108,6 +108,8 @@ struct BaitLocus {
 
 #[derive(Deserialize)]
 struct BaitEvidence {
+    #[serde(default)]
+    seed_id: String,
     target: String,
     whole_read: bool,
     distributed_support: bool,
@@ -115,6 +117,47 @@ struct BaitEvidence {
     read_header_sha256: String,
     read_sequence_sha256: String,
     anchors: Vec<BaitLocus>,
+}
+
+/// A second emergency seed can retain the reliable marker interval and local
+/// flanks without copying the rest of a read's potentially nuclear sequence.
+pub(crate) fn write_locus_bait(bait: &Path, evidence: &Path, out: &Path) -> Result<bool> {
+    const FLANK: usize = 1_500;
+    let mut ranges = FxHashMap::default();
+    for line in BufReader::new(fs::File::open(evidence)?).lines() {
+        let record: BaitEvidence = serde_json::from_str(&line?)?;
+        if !record.whole_read {
+            continue;
+        }
+        let reliable = record.anchors.iter().filter(|a| a.target == record.target
+            && a.read_interval[0] < a.read_interval[1]
+            && record.high_confidence_families.contains(&a.family));
+        if let (Some(first), Some(last)) = (reliable.clone().map(|a| a.read_interval[0]).min(),
+            reliable.map(|a| a.read_interval[1]).max())
+        {
+            ranges.insert(record.seed_id.into_bytes(), (first.saturating_sub(FLANK), last.saturating_add(FLANK)));
+        }
+    }
+    if ranges.is_empty() {
+        return Ok(false);
+    }
+    let mut reader = needletail::parse_fastx_file(bait)?;
+    let mut writer = BufWriter::new(fs::File::create(out)?);
+    let mut written = false;
+    while let Some(record) = reader.next() {
+        let record = record?;
+        let seq = record.seq();
+        if let Some(&(start, end)) = ranges.get(record.id()) {
+            if let Some(clipped) = seq.get(start..end.min(seq.len())).filter(|s| !s.is_empty()) {
+                writeln!(writer, ">{}", String::from_utf8_lossy(record.id()))?;
+                writer.write_all(clipped)?;
+                writer.write_all(b"\n")?;
+                written = true;
+            }
+        }
+    }
+    writer.flush()?;
+    Ok(written)
 }
 
 impl BaitEvidence {
@@ -292,6 +335,7 @@ mod tests {
             target: target.into(), family: family.into(), read_interval,
         };
         let mut proof = BaitEvidence {
+            seed_id: String::new(),
             target: "mitochondrion".into(),
             whole_read: true,
             distributed_support: true,
