@@ -2419,6 +2419,58 @@ fn whole_read_seeds(
     Ok((scan, seed_bases))
 }
 
+/// Find a cohort among the protein-supported seed crops that is demonstrably
+/// shallower than a well-sampled nucleus. Keep only crops in that band as bait.
+pub(crate) fn below_nuclear_mitochondrial_seeds(
+    input: &Path,
+    out: &Path,
+    gate: &DepthGate,
+) -> Result<Option<crate::seedfree::MitochondrialDepthBand>> {
+    use crate::seedfree::MitochondrialDepthBand;
+
+    let nuclear = f64::from(gate.nuclear_peak_depth);
+    if nuclear < 60.0 || gate.report.single_copy_peak_depth.is_some() {
+        return Ok(None);
+    }
+    let mut crops = Vec::new();
+    let mut reader = needletail::parse_fastx_file(input)?;
+    while let Some(record) = reader.next() {
+        let record = record?;
+        let seq = record.seq();
+        if let Some(d) = gate.median_depth(&seq).filter(|d| (5.0..=0.58 * nuclear).contains(d)) {
+            crops.push((d, record.id().to_vec(), seq.into_owned()));
+        }
+    }
+    if crops.len() < 30 {
+        return Ok(None);
+    }
+    let middle = crops.len() / 2;
+    crops.select_nth_unstable_by(middle, |a, b| a.0.total_cmp(&b.0));
+    let core = crops[middle].0;
+    let band = MitochondrialDepthBand {
+        low: (0.30 * core).max(3.0),
+        core,
+        high: (2.5 * core).min(0.58 * nuclear),
+    };
+    crops.retain(|(d, _, _)| (band.low..=band.high).contains(d));
+    if crops.len() < 30 || crops.iter().map(|(_, _, s)| s.len()).sum::<usize>() < 100_000 {
+        return Ok(None);
+    }
+    crops.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
+    let mut writer = std::io::BufWriter::new(std::fs::File::create(out)?);
+    for (_, id, seq) in &crops {
+        writer.write_all(b">")?;
+        writer.write_all(id)?;
+        writer.write_all(b"\n")?;
+        writer.write_all(seq)?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()?;
+    eprintln!("[ovasm] plant mitochondrial seed cohort: {} crops at {:.1}–{:.1}x (median {:.1}x, nuclear peak {:.0}x)",
+        crops.len(), band.low, band.high, band.core, nuclear);
+    Ok(Some(band))
+}
+
 const WHOLE_READ_CANDIDATE_FILE: &str = "protein_whole_read_candidates";
 
 /// Order canonical FASTA records by bytes without retaining long crops in memory.

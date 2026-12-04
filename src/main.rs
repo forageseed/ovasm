@@ -1349,6 +1349,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
     let mut protein_passes = None;
     let mut protein_seeds_used = false;
     let mut shallow = false;
+    let mut bounded_plant_mitochondrion = false;
     // per organelle: the seeds of its protein-seed cluster with the most genes, whose node depth
     // is the organelle's in assembly (`assemble graph --depth-reference`)
     let mut depth_reference: std::collections::BTreeMap<String, PathBuf> = Default::default();
@@ -1406,7 +1407,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
             } else {
                 (None, None, None)
             };
-            let (report, built_gate) = protein_seed::run_with_gate_and_replay(
+            let (report, mut built_gate) = protein_seed::run_with_gate_and_replay(
                 &args.reads,
                 &panel,
                 &p,
@@ -1423,9 +1424,6 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
             )?;
             if let Some(built_replay) = prebuilt_cache {
                 shared_replay = Some(std::sync::Arc::new(std::sync::Mutex::new(Some(built_replay))));
-            }
-            if args.read_type == pipeline::ReadType::Hifi {
-                shared_depth_gate = Some(std::sync::Arc::new(built_gate));
             }
             eprintln!("{}", report.summary());
             for &o in &searched {
@@ -1464,7 +1462,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
                 // the organelle is about as deep as the nucleus in these reads: a depth gate on
                 // recruitment would refuse its reads as it refused them in the seed search
                 eprintln!(
-                    "[ovasm] run: protein seeds from the whole-read scan: recruiting without the depth gate"
+                    "[ovasm] run: protein seeds from the whole-read scan below the global depth gate"
                 );
                 shallow = true;
             }
@@ -1475,13 +1473,31 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
                     seeds.insert(o.to_string(), vec![path.clone()]);
                 }
             }
+            if shallow && !args.no_extend_gate && args.lineage == seeddb::Lineage::Landplants
+                && unseeded.contains(&"mitochondrion")
+                && report.whole_read_scan.as_ref().is_some_and(|scan| {
+                    scan.seed_reads.get("mitochondrion").is_some_and(|&n| n > 0)
+                })
+            {
+                let source = &report.seeds["mitochondrion"];
+                let path = source.with_file_name("protein_seeds.mitochondrion.below-nuclear.fasta");
+                if let Some(band) = protein_seed::below_nuclear_mitochondrial_seeds(source, &path, &built_gate)? {
+                    built_gate.report.mitochondrial_below_nuclear = Some(band);
+                    seeds.insert("mitochondrion".into(), vec![path.clone()]);
+                    depth_reference.insert("mitochondrion".into(), path);
+                    bounded_plant_mitochondrion = true;
+                }
+            }
+            if args.read_type == pipeline::ReadType::Hifi {
+                shared_depth_gate = Some(std::sync::Arc::new(built_gate));
+            }
             if unseeded.iter().all(|o| report.seeds.contains_key(o)) {
                 // without the depth gate (an organelle no deeper than the nucleus) every further pass
                 // extends into the nucleus: PMAT2 benchmark, Orcinus orca, 237 reads after one pass,
                 // 7,237 (660 kb) after three, killed at 30.6 GB. Whole-read seeds that pass the gate
                 // (Acanthosoma haemorrhoidale) are not shallow and get the gate and the usual passes.
                 protein_seeds_used = true;
-                protein_passes = if shallow {
+                protein_passes = if shallow && !bounded_plant_mitochondrion {
                     Some(PROTEIN_SEED_PASSES)
                 } else {
                     protein_seed_passes(args.lineage)
@@ -1527,6 +1543,12 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
         assemble::PooledPhaseInput::Off
     };
     let report = pipeline::run_with_pooled(&pipeline::RunConfig {
+        recover_small_mitochondrion: scan_proteins
+            && matches!(args.lineage, seeddb::Lineage::Metazoa | seeddb::Lineage::Fungi)
+            && args.protein_seed_panel.is_none()
+            && args.recruit_iterations.is_none()
+            && args.read_admission_manifest.is_none()
+            && args.read_source_exclusions.is_none(),
         reads: args.reads,
         high_error: false,
         organelle: args.organelle,
@@ -1548,7 +1570,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
         // HiFi recruitment in `run` is gated (`find recruit --extend-gate --bootstrap`) unless
         // --no-extend-gate: the 0.2.1 ungated mode ran into the nucleus on species far from the
         // seed library (see docs/release-0.3.0.md).
-        gated_recruit: !args.no_extend_gate && !shallow,
+        gated_recruit: !args.no_extend_gate && (!shallow || bounded_plant_mitochondrion),
         recruit_gate_fold: args.extend_gate_fold,
         recruit_nuclear_depth: args.nuclear_depth,
         recruit_genome_size: args.genome_size,

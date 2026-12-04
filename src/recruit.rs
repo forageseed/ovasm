@@ -2954,10 +2954,14 @@ fn established_leftovers_at_depth(
     genomic_kmers: usize,
     established_bases: u64,
 ) -> bool {
+    coherent_leftover_depth(depths, own, genomic_kmers as f64 * own > established_bases as f64)
+}
+
+fn coherent_leftover_depth(depths: &mut [u32], own: f64, tight_band: bool) -> bool {
     if !new_sequence_at_depth(depths, own) {
         return false;
     }
-    if genomic_kmers as f64 * own <= established_bases as f64 {
+    if !tight_band {
         return true;
     }
     let (median, upper) = depth_mid_upper(depths);
@@ -4516,6 +4520,22 @@ pub(crate) fn run_with_options_and_gate(
         .iter()
         .map(|t| t.from_reads.then_some("seeded_from_reads"))
         .collect();
+    let below_nuclear_mitochondrion = cfg.precomputed_gate.as_ref()
+        .and_then(|g| g.report.mitochondrial_below_nuclear)
+        .filter(|_| cfg.extend_gate);
+    let mito_band = |target: &str| {
+        below_nuclear_mitochondrion.filter(|_| target == LEFTOVER_TARGET)
+    };
+    if below_nuclear_mitochondrion.is_some() {
+        for (t, target) in bait.targets.iter_mut().enumerate() {
+            if target.name == LEFTOVER_TARGET {
+                target.min_cover = Some(0.60);
+            } else {
+                saturated[t] = true;
+                stopped[t] = Some("single_pass");
+            }
+        }
+    }
     let mut previous = vec![0u64; n_targets];
     // What each target's bait started with and has grown by (`RecruitConfig::growth_bound`).
     let start_kmers: Vec<usize> = if cfg.growth_bound.is_some() {
@@ -4543,7 +4563,9 @@ pub(crate) fn run_with_options_and_gate(
         && (wants_gate || cfg.bootstrap)
         && (cfg.iterations.max(1) > 1 || cfg.max_read_depth.is_some()))
     .then(crate::seedfree::GateSketch::default);
-    let mut core_depth: Vec<Option<f64>> = vec![None; n_targets];
+    let mut core_depth: Vec<Option<f64>> = bait.targets.iter()
+        .map(|t| mito_band(&t.name).map(|band| band.core))
+        .collect();
     // Ceiling on `core_depth` across established-leftover bootstraps: allows a genuinely
     // shallower subgenome to lower `core_depth`, never upward repeat drift.
     let mut core_cap: Vec<Option<f64>> = vec![None; n_targets];
@@ -5138,12 +5160,14 @@ pub(crate) fn run_with_options_and_gate(
                     cfg.extend_depth,
                 );
                 let extend_gate = gate.as_ref().filter(|_| cfg.extend_gate);
-                let floor = core_depth[t].map(|c| EXTEND_CORE_FLOOR * c);
-                let ceiling = core_depth[t].map(|c| HIGH_COPY_FOLD * c);
+                let band = mito_band(&bait.targets[t].name);
+                let floor = band.map(|d| d.low).or_else(|| core_depth[t].map(|c| EXTEND_CORE_FLOOR * c));
+                let ceiling = band.map(|d| d.high).or_else(|| core_depth[t].map(|c| HIGH_COPY_FOLD * c));
                 let bounds = (floor, ceiling);
                 let strip_others = strippable_others(&bait, t, &core_depth);
-                let anchored = extend_gate.and_then(|g| anchors.as_ref().zip(anchored_extension_deep(g, core_depth[t])));
-                let gate_depth = extend_gate.map(|g| extension_deep(g, core_depth[t]));
+                let anchored = extend_gate.filter(|_| band.is_none())
+                    .and_then(|g| anchors.as_ref().zip(anchored_extension_deep(g, core_depth[t])));
+                let gate_depth = extend_gate.map(|g| band.map_or_else(|| extension_deep(g, core_depth[t]), |d| d.low));
                 let (mut fresh, mut picked) = (Vec::new(), Vec::<Vec<u8>>::new());
                 // Each read's call (`ExtensionCall`) is a pure function of the read and this
                 // pass's bait, gate and k-mer table, so a chunk of reads is called on the thread
@@ -5587,7 +5611,7 @@ pub(crate) fn run_with_options_and_gate(
             }
         }
         let mut bootstrapped = vec![0u64; n_targets];
-        if cfg.bootstrap && !last {
+        if cfg.bootstrap && !last && below_nuclear_mitochondrion.is_none() {
             for t in 0..n_targets {
                 // complete: saturated, or its bait gained nothing from this pass
                 let others_complete = (0..n_targets)
@@ -5773,9 +5797,17 @@ pub(crate) fn run_with_options_and_gate(
                         }
                         let solid = genomic;
                         let outgrow = leftovers_outgrow_their_depth(solid, picked_bases, longest, own);
-                        let at_depth = outgrow && established_leftovers_at_depth(
-                            &mut new_depths, own, solid, res.recruited[t].bases,
-                        );
+                        // When the single-copy library was barely sampled, a broad pile of
+                        // nuclear repeats can still have the target's median depth. An exception
+                        // to the read-base budget then needs the same tighter band as a
+                        // whole-target-scale bootstrap.
+                        let shallow_library = g.nuclear_peak_depth <= 10 && own < 100.0;
+                        let at_depth = outgrow
+                            && if shallow_library {
+                                coherent_leftover_depth(&mut new_depths, own, true)
+                            } else {
+                                established_leftovers_at_depth(&mut new_depths, own, solid, res.recruited[t].bases)
+                            };
                         if outgrow && at_depth {
                             let (mid, upper) = depth_mid_upper(&new_depths);
                             let w = format!(
@@ -6179,8 +6211,11 @@ pub(crate) fn run_with_options_and_gate(
         let pass = pass_path(&cfg.out_dir, &target.name);
         let mut w = BufWriter::with_capacity(1 << 20, File::create(&path)?);
         let (mut kept_reads, mut kept_bases) = (0u64, 0u64);
-        let eligible = |r: &Rec| fraction >= 1.0
-            || unit_hash(sample_name(&r.id, cfg.mates_together), cfg.salt) < fraction;
+        let banded = mito_band(&target.name).zip(gate.as_ref());
+        let eligible = |r: &Rec| {
+            (fraction >= 1.0 || unit_hash(sample_name(&r.id, cfg.mates_together), cfg.salt) < fraction)
+                && banded.is_none_or(|(d, g)| g.median_depth(&r.seq).is_some_and(|dep| (d.low..=d.high).contains(&dep)))
+        };
         let mut failed = Ok(());
         for_each_rec(&pass, |r| {
             if failed.is_ok() && eligible(&r) {

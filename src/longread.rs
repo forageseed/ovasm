@@ -2680,6 +2680,7 @@ fn assemble(
         crate::assemble::PooledPhaseInput::Off
     };
     let mut summary = pipeline::run_with_pooled(&pipeline::RunConfig {
+        recover_small_mitochondrion: false,
         reads: vec![r.corrected.clone()],
         high_error: high_error.is_some(),
         organelle: organelle_choice,

@@ -118,6 +118,9 @@ pub enum Mode {
 
 #[derive(Clone)]
 pub struct RunConfig {
+    /// The default HiFi protein workflow can try distant animal/fungal markers
+    /// if ordinary recruitment does not collect enough mitochondrial reads.
+    pub recover_small_mitochondrion: bool,
     pub reads: Vec<PathBuf>,
     /// High-error long reads (PacBio CLR): set only by `ovasm run ont` when it detects them;
     /// passes `--high-error` to `find recruit` and `assemble graph` (`AssembleParams::high_error`,
@@ -1357,11 +1360,12 @@ fn start_k(recruitment: &Value) -> Option<usize> {
 
 /// Nuclear depth over the organelle's core depth in the whole library, from the recruitment
 /// summary (its depth gate and core depth), for `assemble graph --nuclear-share`; none when recruitment
-/// did not gate or set no core depth.
+/// did not estimate separate depths. A nuclear exclusion threshold that reaches the
+/// mitochondrial core would treat ordinary low-copy mitochondrial branches as NUMTs.
 fn nuclear_share(recruitment: &Value) -> Option<f64> {
     let nuclear = recruitment["depth_gate"]["nuclear_peak_depth"].as_f64()?;
     let core = recruitment["core_depth"].as_f64()?;
-    (nuclear > 0.0 && core > 0.0).then(|| nuclear / core)
+    (nuclear > 0.0 && core > crate::assemble::NUMT_BRANCH_FOLD * nuclear).then(|| nuclear / core)
 }
 
 /// What `summary.json` says about the organelle's seed recruitment: its `recruit.json`
@@ -1433,10 +1437,16 @@ const PARTIAL_MIN_RECRUITED_BASES: u64 = 30_000;
 /// reads are assembled and the result can only be partial (`result::organelle`); the note says
 /// so in `summary.json` (`seed_database.below_minimum`). Under both floors, the error as before.
 fn below_minimum(organelle: &str, reads: u64, bases: u64, source: &str, min: u64) -> Result<Option<Value>> {
+    below_minimum_with_floor(organelle, reads, bases, source, min, PARTIAL_MIN_RECRUITED_BASES)
+}
+
+fn below_minimum_with_floor(
+    organelle: &str, reads: u64, bases: u64, source: &str, min: u64, floor: u64,
+) -> Result<Option<Value>> {
     match require_enough(organelle, reads, bases, source, min) {
         Ok(()) => Ok(None),
         // the refusal is for runs under both floors; this one is assembled, and says so
-        Err(_) if bases >= PARTIAL_MIN_RECRUITED_BASES.min(min) => {
+        Err(_) if bases >= floor.min(min) => {
             log(&format!(
                 "{organelle}: {reads} reads ({bases} bp) recruited, under the {min} bp a genome \
                  needs: assembling them anyway, as a partial result"
@@ -1674,6 +1684,49 @@ fn resolve_max_read_methylation(cfg: &RunConfig, log_auto: bool) -> Option<f64> 
     })
 }
 
+const SMALL_MITO_PARTIAL_BASES: u64 = 12_000;
+const SMALL_MITO_RESCUE_MAX_BASES: u64 = 8_000_000;
+
+fn recover_small_mitochondrion(
+    cfg: &RunConfig,
+    recruit_dir: &Path,
+    gate: Option<&crate::seedfree::DepthGate>,
+    max_methylation: Option<f64>,
+) -> Result<Option<(PathBuf, Value)>> {
+    let dir = recruit_dir.join("mitochondrial-rescue");
+    fs::create_dir_all(&dir)?;
+    let pack = dir.join(crate::seed_detect_cli::auto_lineage::V5_NAME);
+    fs::write(&pack, crate::seed_detect_cli::auto_lineage::V5)?;
+    let baits = crate::ovseed_recruit::prepare(
+        &pack, &cfg.reads, &["mitochondrion"], &dir.join("markers"), crate::Preset::Hifi,
+        cfg.seed_lineage, Default::default(),
+    )?;
+    fs::remove_file(pack)?;
+    let target = "mitochondrion";
+    let Some(seeds) = cfg.seeds.get(target) else { return Ok(None) };
+    let cap = cfg.recruit_max_bases.unwrap_or(u64::MAX).min(SMALL_MITO_RESCUE_MAX_BASES);
+    let mut argv = Argv::new("find recruit")
+        .opt("--out", &dir)
+        .opt("--preset", "hifi")
+        .opt("--salt", cfg.salt.to_string())
+        .opt("--min-cover", "0.45")
+        .opt("--extend-min-count", "2")
+        .opt("--iterations", "3")
+        .opt("--max-bases", cap.to_string())
+        .each("--reads", &cfg.reads);
+    if let Some(methylation) = max_methylation {
+        argv = argv.opt("--max-read-methylation", methylation.to_string());
+    }
+    for p in seeds {
+        let mut spec = OsString::from("mitochondrion=");
+        spec.push(p);
+        argv = argv.opt("--seed", spec);
+    }
+    crate::run_recruit_with_gate(&argv.0, gate.cloned(), false, None, &baits)?;
+    let report = read_json(&dir.join("recruit.json"))?;
+    Ok(Some((dir, report)))
+}
+
 fn recruit_all(
     cfg: &RunConfig,
     organelles: &[&'static str],
@@ -1681,10 +1734,11 @@ fn recruit_all(
     shared_gate: &mut Option<std::sync::Arc<crate::seedfree::DepthGate>>,
     plastid_bait: &mut crate::graph_end_addback::Words,
 ) -> Result<BTreeMap<&'static str, Result<Recruited>>> {
-    let recruit_dir = cfg.out.join("recruit");
+    let mut recruit_dir = cfg.out.join("recruit");
     let by_seeds = cfg.recruit != RecruitBy::Discover;
     let by_depth = cfg.recruit != RecruitBy::Seeds;
     let mut report = None;
+    let mut sparse_mitochondrial_rescue = false;
     if by_seeds {
         let names: Vec<&String> = cfg.seeds.keys().collect();
         log(&format!(
@@ -1844,7 +1898,29 @@ fn recruit_all(
             "recruitment".into(),
             path_str(&recruit_dir.join("recruit.json")),
         );
-        let recruitment = read_json(&recruit_dir.join("recruit.json"))?;
+        let mut recruitment = read_json(&recruit_dir.join("recruit.json"))?;
+        if cfg.recover_small_mitochondrion
+            && !by_depth
+            && organelles == ["mitochondrion"]
+            && recruitment["outputs"].as_array().is_some_and(|out| out.len() == 1)
+            && recruitment["outputs"][0]["kept_bases"].as_u64().unwrap_or(0)
+                < min_recruited_bases(cfg.seed_lineage)
+        {
+            log("mitochondrion: ordinary recruitment fell short, trying distant markers and a bounded shorter-overlap recruitment");
+            if let Some((dir, rescue)) = recover_small_mitochondrion(
+                cfg, &recruit_dir, shared_gate.as_deref(), effective_max_meth,
+            )? {
+                let original = &recruitment["outputs"][0];
+                let candidate = &rescue["outputs"][0];
+                if candidate["kept_bases"].as_u64() > original["kept_bases"].as_u64() {
+                    files.insert("initial_recruitment".into(), path_str(&recruit_dir.join("recruit.json")));
+                    files.insert("recruitment".into(), path_str(&dir.join("recruit.json")));
+                    recruit_dir = dir;
+                    recruitment = rescue;
+                    sparse_mitochondrial_rescue = true;
+                }
+            }
+        }
         for w in recruitment["warnings"].as_array().into_iter().flatten() {
             log(&format!("recruitment warning: {}", w.as_str().unwrap_or_default()));
         }
@@ -2002,13 +2078,13 @@ fn recruit_all(
                 }
                 (None, None) => unreachable!("recruitment uses seeds, discovery or both"),
             };
-            if let Some(note) = below_minimum(
-                organelle,
-                n_reads,
-                n_bases,
-                &source,
-                min_recruited_bases(cfg.seed_lineage),
-            )? {
+            let min = min_recruited_bases(cfg.seed_lineage);
+            let note = if sparse_mitochondrial_rescue && n_reads >= 2 {
+                below_minimum_with_floor(organelle, n_reads, n_bases, &source, min, SMALL_MITO_PARTIAL_BASES)?
+            } else {
+                below_minimum(organelle, n_reads, n_bases, &source, min)?
+            };
+            if let Some(note) = note {
                 seed_info.insert("below_minimum".into(), note);
             }
             Ok(Recruited {
@@ -7858,6 +7934,7 @@ mod tests {
         assert!((nuclear_share(&gated).unwrap() - 84.0 / 623.0).abs() < 1e-12);
         assert_eq!(nuclear_share(&json!({"depth_gate": null, "core_depth": 623.0})), None);
         assert_eq!(nuclear_share(&json!({"depth_gate": {"nuclear_peak_depth": 84}, "core_depth": null})), None);
+        assert_eq!(nuclear_share(&json!({"depth_gate": {"nuclear_peak_depth": 224}, "core_depth": 302})), None);
     }
 
     #[test]
@@ -8304,6 +8381,7 @@ mod tests {
 
     fn config(reads: PathBuf, organelle: OrganelleChoice, out: PathBuf) -> RunConfig {
         RunConfig {
+            recover_small_mitochondrion: false,
             reads: vec![reads],
             high_error: false,
             organelle,

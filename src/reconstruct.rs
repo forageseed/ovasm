@@ -2819,6 +2819,7 @@ pub fn run(cfg: &Config) -> Result<Value> {
         // certify organelle origin, or define the target's genome size.
         let retry_floor = projection["certain_exact_reference_bases"].as_u64().filter(|&n| n > 0);
         let assembly = pipeline::run_with_experimental_deep_bubble(&pipeline::RunConfig {
+            recover_small_mitochondrion: false,
             reads: reads.clone(),
             high_error: false,
             organelle: if o == "mitochondrion" {

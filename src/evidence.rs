@@ -1533,6 +1533,76 @@ fn repeat_segments(
     repeat
 }
 
+/// The two ends of a split inverted repeat each meet both ends of one
+/// single-copy segment. Confirm the intervening chain with local junction reads.
+/// This establishes repeat roles without claiming that a read phases both flanks.
+fn extend_inverted_repeat_chains(
+    g: &Graph,
+    link_reads: &[u64],
+    depth: &RepeatDepth<'_>,
+    repeat: &mut [bool],
+) {
+    let mut ends = FxHashMap::<Oriented, BTreeMap<Oriented, u64>>::default();
+    for (&(from, to), &reads) in g.links.iter().zip(link_reads) {
+        if reads < 3 {
+            continue;
+        }
+        for (a, b) in [(from, to), (flip(to), flip(from))] {
+            let n = ends.entry(a).or_default().entry(b).or_default();
+            *n = (*n).max(reads);
+        }
+    }
+    let flank = |from: Oriented| -> Option<(usize, u64)> {
+        let ways = ends.get(&from)?;
+        let ((anchor, _), first) = ways.first_key_value()?;
+        let ((other, _), second) = ways.last_key_value()?;
+        if ways.len() != 2 || anchor != other || *anchor == from.0
+            || (repeat[*anchor])
+            || first.min(second) * 3 < *first.max(second)
+            || [false, true].iter().any(|&strand| {
+                !ends.get(&(*anchor, strand)).is_some_and(|ways| {
+                    ways.len() == 1 && ways.contains_key(&flip(from))
+                })
+            })
+        {
+            return None;
+        }
+        Some((*anchor, *first.max(second)))
+    };
+    let mut promoted = Vec::new();
+    for (segment, _) in repeat.iter().enumerate() {
+        for strand in [false, true] {
+            let endpoint = (segment, strand);
+            let Some((near, near_reads)) = flank(endpoint) else { continue };
+            let mut path = Vec::new();
+            let mut seen = FxHashSet::default();
+            let mut end = flip(endpoint);
+            let mut weakest = u64::MAX;
+            while end.0 != near && seen.insert(end.0) && depth.at_least(end.0, 1.10) {
+                path.push(end.0);
+                if let Some((far, far_reads)) = flank(end) {
+                    if far != near && path.len() > 1 && weakest >= near_reads.max(far_reads)
+                        && path.iter().any(|&s| repeat[s])
+                    {
+                        promoted.extend_from_slice(&path);
+                    }
+                    break;
+                }
+                let Some(ways) = ends.get(&end).filter(|ways| ways.len() == 1) else { break };
+                let (&next, &n) = ways.first_key_value().unwrap();
+                if !ends.get(&flip(next)).is_some_and(|ways| ways.len() == 1) {
+                    break;
+                }
+                weakest = weakest.min(n);
+                end = next;
+            }
+        }
+    }
+    for s in promoted {
+        repeat[s] = true;
+    }
+}
+
 /// Depth (fraction of the median) from which an ambiguously joined segment is a repeat.
 const AMBIGUOUS_FOLD: f64 = 1.1;
 
@@ -2041,6 +2111,7 @@ pub(crate) fn run_with_flank_calibration(
     for &s in &ambiguous {
         repeat[s] = true;
     }
+    extend_inverted_repeat_chains(&g, &link_reads, &repeat_depth, &mut repeat);
     let phase = |repeat: &[bool]| {
         let mut out: BTreeMap<Vec<Oriented>, u64> = BTreeMap::new();
         for ws in &read_walks {
