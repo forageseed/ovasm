@@ -6045,6 +6045,25 @@ fn assemble_organelle(
     } else {
         None
     };
+    let plastid_repeat_polish = if !has_pooled_phases && cfg.read_type == ReadType::Hifi
+        && organelle == "plastid" && dir.join("molecules.fasta").is_file()
+    {
+        let guard = StageGuard::start("plastid_repeat_polish");
+        let fasta = dir.join("molecules.fasta");
+        let fixed = dir.join("molecules.ir_polished.fasta");
+        let edits = crate::plastid_layout::polish_repeat_fasta(&fasta, &reads_used, &fixed)?;
+        if !edits.is_empty() {
+            let before = dir.join("molecules.pre_ir_polish.fasta");
+            fs::rename(&fasta, &before)?;
+            fs::rename(&fixed, &fasta)?;
+            files.insert("pre_ir_polish_molecules".into(), path_str(&before));
+            log(&format!("plastid repeat polish: {} spans corrected in both copies", edits.len()));
+        }
+        stage_profiles.push(guard.finish());
+        edits
+    } else {
+        Vec::new()
+    };
     // the molecules' lengths and topology after the steps above (a gap rebuilt into a circle,
     // runs polished) into the linearization, which chromosomes and the summary read
     if sync_molecules_with_fasta(&mut linear, &dir.join("molecules.fasta"))? {
@@ -6333,6 +6352,9 @@ fn assemble_organelle(
     }
     if let Some(pl) = plastid_layout_summary {
         report["plastid_layout"] = pl;
+    }
+    if !plastid_repeat_polish.is_empty() {
+        report["plastid_repeat_polish"] = json!(plastid_repeat_polish);
     }
     if let Some(f) = span_fill {
         report["span_fill"] = f;

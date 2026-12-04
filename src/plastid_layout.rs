@@ -23,14 +23,16 @@
 //! header's `path=` is the walk before these changes.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use rustc_hash::FxHashMap;
 use serde_json::{json, Value};
 
 use crate::evidence::revcomp;
+use crate::kmer::CanonicalKmers;
 use crate::panel::{gene_strands, Panel, PanelParams};
+use crate::recruit::{for_each_rec, unit_hash};
 
 /// k-mer length of the inverted-repeat search.
 const K: usize = 31;
@@ -146,6 +148,224 @@ fn rotate_to_lsc(seq: &[u8], ir: [(usize, usize); 2]) -> (Vec<u8>, usize, Region
     let mut out = seq.to_vec();
     out.rotate_left(start);
     (out, start, r)
+}
+
+const MIN_LONG_IR: usize = 30_000;
+const FLANK_BLOCK: usize = 256;
+const MAX_DRAFT_SPAN: usize = 4_500;
+const MIN_INSERTED: usize = 500;
+const MAX_INSERTED: usize = 6_000;
+const MIN_SPANNING_READS: usize = 8;
+const MAX_SAMPLE: usize = 48;
+
+#[derive(Default)]
+struct SpanReads {
+    lengths: Vec<(u64, usize)>,
+    insertions: Vec<(u64, Vec<u8>)>,
+}
+
+impl SpanReads {
+    fn add(&mut self, id: u64, seq: &[u8], draft_len: usize) {
+        self.lengths.push((id, seq.len()));
+        if (MIN_INSERTED..=MAX_INSERTED).contains(&seq.len().saturating_sub(draft_len)) {
+            self.insertions.push((id, seq.to_vec()));
+            if self.insertions.len() >= MAX_SAMPLE * 2 {
+                self.insertions.sort_unstable();
+                self.insertions.dedup_by_key(|s| s.0);
+                self.insertions.truncate(MAX_SAMPLE);
+            }
+        }
+    }
+}
+
+/// Restore sequence missing inside two identical IR copies. The graph has
+/// already chosen the repeat arrangement. Fold the IR only for placement, and
+/// require several unique words on both sides plus a dominant spanning length.
+/// The reads support a sequence between local anchors, not the phase of the
+/// entire IR or the number of physical plastid circles.
+fn polish_long_ir(
+    seq: &[u8],
+    reads: &[PathBuf],
+) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
+    let Some(ir) = inverted_repeat(seq) else { return Ok(None) };
+    if ir[0].1 < MIN_LONG_IR || ir[0].1 != ir[1].1 {
+        return Ok(None);
+    }
+    let (rotated, _, r) = rotate_to_lsc(seq, ir);
+    let ir_end = r.lsc + r.irb;
+    let ira = ir_end + r.ssc;
+    let draft = &rotated[r.lsc..ir_end];
+    if draft != revcomp(&rotated[ira..]) {
+        return Ok(None);
+    }
+
+    let mut counts = FxHashMap::<u64, u32>::default();
+    for (_, word) in CanonicalKmers::new(&rotated[..ira], K) {
+        *counts.entry(word).or_default() += 1;
+    }
+    let mut blocks = vec![Vec::new(); draft.len().div_ceil(FLANK_BLOCK)];
+    let mut words = CanonicalKmers::new(draft, K);
+    while let Some((pos, word, strand)) = words.next_oriented() {
+        let block = &mut blocks[pos / FLANK_BLOCK];
+        if counts[&word] == 1
+            && block.last().is_none_or(|&(last, _, _)| pos >= last + 15)
+        {
+            block.push((pos, word, strand));
+        }
+    }
+    let mut markers = FxHashMap::default();
+    let mut centers = vec![0; blocks.len()];
+    for (index, block) in blocks.iter().enumerate().filter(|(_, b)| b.len() >= 3) {
+        centers[index] = block[block.len() / 2].0;
+        for &(pos, word, strand) in block {
+            markers.insert(word, (index, pos, strand));
+        }
+    }
+
+    let mut families = FxHashMap::<(usize, usize), SpanReads>::default();
+    for path in reads {
+        for_each_rec(path, |record| {
+            let id = unit_hash(record.id.split(|b| b.is_ascii_whitespace()).next().unwrap_or(&record.id), 0).to_bits();
+            let mut found = [FxHashMap::<usize, Vec<(isize, usize)>>::default(),
+                FxHashMap::default()];
+            let mut words = CanonicalKmers::new(&record.seq, K);
+            while let Some((query, word, strand)) = words.next_oriented() {
+                if let Some(&(block, pos, anchor_strand)) = markers.get(&word) {
+                    let reverse = strand != anchor_strand;
+                    let query = if reverse { record.seq.len() - query - K } else { query };
+                    found[usize::from(reverse)].entry(block).or_default().push((query as isize - pos as isize, pos));
+                }
+            }
+            let mut placed = [placed_flanks(&mut found[0], &centers), placed_flanks(&mut found[1], &centers)];
+            // A read that also places two or more blocks on the opposite
+            // strand does not determine which placement spans the repeat.
+            if placed[0].len() >= 2 && placed[1].len() >= 2 {
+                return;
+            }
+            for (reverse, positions) in placed.iter_mut().enumerate().filter(|(_, p)| p.len() >= 2) {
+                positions.sort_unstable();
+                let rev;
+                let read = if reverse == 0 { &record.seq[..] } else { rev = revcomp(&record.seq); &rev };
+                for (i, &(left, q0)) in positions.iter().enumerate() {
+                    for &(right, q1) in positions[i + 1..].iter().take_while(|&&(r, _)| r - left <= MAX_DRAFT_SPAN) {
+                        if q0 < q1 {
+                            let observed = &read[q0..q1 + K];
+                            families.entry((left, right + K)).or_default().add(id, observed, right + K - left);
+                        }
+                    }
+                }
+            }
+        })?;
+    }
+
+    let mut proposals = Vec::new();
+    for ((start, end), mut spans) in families {
+        spans.lengths.sort_unstable();
+        spans.lengths.dedup_by_key(|s| s.0);
+        let total = spans.lengths.len();
+        if total < MIN_SPANNING_READS || spans.insertions.len() < MIN_SPANNING_READS {
+            continue;
+        }
+        spans.lengths.sort_unstable_by_key(|s| s.1);
+        let length = spans.lengths[total / 2].1;
+        let delta = length.saturating_sub(end - start);
+        if !(MIN_INSERTED..=MAX_INSERTED).contains(&delta) {
+            continue;
+        }
+        let tolerance = (delta / 100).max(20);
+        let agreeing = spans.lengths.iter().filter(|s| s.1.abs_diff(length) <= tolerance).count();
+        if agreeing < MIN_SPANNING_READS || agreeing * 10 < total * 7 {
+            continue;
+        }
+        spans.insertions.retain(|s| s.1.len().abs_diff(length) <= tolerance);
+        spans.insertions.sort_unstable();
+        spans.insertions.dedup_by_key(|s| s.0);
+        spans.insertions.truncate(MAX_SAMPLE);
+        if spans.insertions.len() >= MIN_SPANNING_READS {
+            proposals.push((start, end, delta, tolerance, agreeing, total, spans.insertions));
+        }
+    }
+    proposals.sort_unstable_by_key(|&(start, end, _, _, agreeing, _, _)| (end - start, usize::MAX - agreeing, start));
+    let mut accepted = Vec::<(usize, usize, Vec<u8>, Value)>::new();
+    for (start, end, delta, tolerance, agreeing, total, spans) in proposals {
+        if accepted.iter().any(|(a, b, _, _)| start < *b && *a < end) {
+            continue;
+        }
+        let spans: Vec<_> = spans.into_iter().map(|(_, s)| s).collect();
+        let replacement = crate::span_fill::consensus(&spans, &[], &[]);
+        if !replacement.starts_with(&draft[start..start + K])
+            || !replacement.ends_with(&draft[end - K..end])
+            || replacement.len().abs_diff(end - start + delta) > tolerance
+        {
+            continue;
+        }
+        let report = json!({"draft_ir_start0": start, "draft_ir_end0": end,
+            "inserted_bp_per_copy": replacement.len() - (end - start),
+            "spanning_reads": total, "supporting_reads": agreeing,
+            "consensus_reads": spans.len()});
+        accepted.push((start, end, replacement, report));
+    }
+    if accepted.is_empty() {
+        return Ok(None);
+    }
+    accepted.sort_unstable_by_key(|(start, _, _, _)| *start);
+    let mut fixed = Vec::new();
+    let mut at = 0;
+    let mut reports = Vec::new();
+    for (start, end, replacement, report) in accepted {
+        fixed.extend_from_slice(&draft[at..start]);
+        fixed.extend(replacement);
+        reports.push(report);
+        at = end;
+    }
+    fixed.extend_from_slice(&draft[at..]);
+    Ok(Some(([&rotated[..r.lsc], &fixed, &rotated[ir_end..ira], &revcomp(&fixed)].concat(), reports)))
+}
+
+/// Locate the center word of a block only when three separated words place it
+/// on the read with consistent offsets and there is no second placement.
+fn placed_flanks(
+    hits: &mut FxHashMap<usize, Vec<(isize, usize)>>,
+    centers: &[usize],
+) -> Vec<(usize, usize)> {
+    hits.iter_mut().filter_map(|(&block, offsets)| {
+        offsets.sort_unstable();
+        let mut groups = offsets.chunk_by(|a, b| b.0 - a.0 <= 4).filter(|g| g.len() >= 3);
+        let group = groups.next()?;
+        if groups.next().is_some() {
+            return None;
+        }
+        let center = centers[block];
+        let mut at = group.iter().filter(|s| s.1 == center);
+        let offset = at.next()?.0;
+        at.next().is_none().then_some((center, (center as isize + offset) as usize))
+    }).collect()
+}
+
+/// Polish one circular plastome using reads across its long identical IR copies.
+pub(crate) fn polish_repeat_fasta(fasta: &Path, reads: &[PathBuf], out: &Path) -> Result<Vec<Value>> {
+    let text = fs::read_to_string(fasta)?;
+    let mut lines = text.lines();
+    let Some(header) = lines.next().filter(|h| h.starts_with('>') && h.split_whitespace().any(|t| t == "circular=true")) else {
+        return Ok(Vec::new());
+    };
+    let mut seq = Vec::new();
+    for line in lines {
+        if line.starts_with('>') {
+            return Ok(Vec::new());
+        }
+        seq.extend(line.trim().bytes().map(|b| b.to_ascii_uppercase()));
+    }
+    let Some((fixed, reports)) = polish_long_ir(&seq, reads)? else { return Ok(Vec::new()) };
+    let length = format!("length={}", fixed.len());
+    let mut result = header.split_whitespace().map(|t| if t.starts_with("length=") { &length } else { t }).collect::<Vec<_>>().join(" ");
+    result.push('\n');
+    for chunk in fixed.chunks(80) {
+        result.push_str(std::str::from_utf8(chunk)?);
+        result.push('\n');
+    }
+    fs::write(out, result)?;
+    Ok(reports)
 }
 
 /// The strand a gene lies on within [from, to): the strand of most of its hits' bases there.
@@ -295,6 +515,34 @@ mod tests {
 
     fn plastome(lsc: &[u8], ir: &[u8], ssc: &[u8]) -> Vec<u8> {
         [lsc, ir, ssc, &revcomp(ir)].concat()
+    }
+
+    #[test]
+    fn one_supported_local_insertion_repairs_both_long_ir_copies() {
+        let mut lsc = random(41_000, 202);
+        let mut ssc = random(2_500, 203);
+        lsc[0] = b'A';
+        *lsc.last_mut().unwrap() = b'A';
+        ssc[0] = b'C';
+        *ssc.last_mut().unwrap() = b'C';
+        let ir = random(31_000, 204);
+        let insertion = random(650, 205);
+        let (mut true_ir, point) = (ir.clone(), 14_901);
+        true_ir.splice(point..point, insertion);
+        let fasta = std::env::temp_dir().join(format!("ovasm-ir-span-{}.fasta", std::process::id()));
+        let mut reads = String::new();
+        for i in 0..12 {
+            let read = &true_ir[point - 920 + 11 * i..point + 1_570 - 13 * i];
+            let read = if i % 2 == 0 { read.to_vec() } else { revcomp(read) };
+            reads.push_str(&format!(">r{i}\n{}\n", std::str::from_utf8(&read).unwrap()));
+        }
+        fs::write(&fasta, reads).unwrap();
+        let repaired = polish_long_ir(&plastome(&lsc, &ir, &ssc), std::slice::from_ref(&fasta)).unwrap();
+        fs::remove_file(fasta).unwrap();
+        let (sequence, evidence) = repaired.expect("a consistent local read span");
+        assert_eq!(sequence, plastome(&lsc, &true_ir, &ssc));
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0]["inserted_bp_per_copy"], 650);
     }
 
     #[test]
