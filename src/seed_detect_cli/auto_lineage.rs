@@ -223,7 +223,13 @@ impl Probe {
             // A 150 bp read rarely spans several genes. Require repeated marker
             // families across different reads and score breadth as well as read count.
             let families = if early { 8 } else { 5 };
-            best.score * 2 >= 3 * next.score
+            let broad_margin = !early && best.multi_motif_reads >= 3
+                && ranked[1..].iter().all(|s| {
+                    3 * best.repeated_families >= 4 * s.repeated_families
+                        && 2 * best.motif_reads >= 3 * s.motif_reads
+                        && best.multi_motif_reads > s.multi_motif_reads
+                });
+            (best.score * 2 >= 3 * next.score || broad_margin)
                 && ((best.repeated_families >= families && best.motif_reads >= 2 * families)
                     || (best.dna_marker_reads >= 2 * families && best.marker_families >= 3))
         } else {
@@ -319,5 +325,26 @@ mod tests {
         probe.evidence[algae].dna_reads = 2;
         probe.evidence[algae].dna_marker_reads = 2;
         assert_eq!(probe.select(true), None);
+    }
+
+    #[test]
+    fn short_reads_can_resolve_a_close_score_with_concordant_marker_breadth() {
+        let mut probe = Probe {
+            library_sha256: String::new(), scanners: Vec::new(), labels: FxHashMap::default(),
+            dna: FxHashMap::default(), min_motif_orf: 0, short_reads: true, verifier: None,
+            evidence: Default::default(),
+        };
+        let index = |lineage| Lineage::ALL.iter().position(|&x| x == lineage).unwrap();
+        let brown = index(Lineage::Stramenopiles);
+        let red = index(Lineage::Rhodophyta);
+        probe.evidence[brown].families.extend((0..32).map(|i| (format!("g{i}"), if i < 30 { 3 } else { 1 })));
+        probe.evidence[red].families.extend((0..25).map(|i| (format!("g{i}"), if i < 22 { 3 } else { 1 })));
+        probe.evidence[brown].motif_reads = 310;
+        probe.evidence[red].motif_reads = 180;
+        probe.evidence[brown].multi_motif_reads = 5;
+        assert_eq!(probe.select(true), None);
+        assert_eq!(probe.select(false), Some(Lineage::Stramenopiles));
+        probe.evidence[brown].motif_reads = 240;
+        assert_eq!(probe.select(false), None);
     }
 }
