@@ -107,14 +107,23 @@ impl PanPlastid {
                 && depth_of(i).is_some_and(|d| (mt_depth / 2.5..2.5 * mt_depth).contains(&d))
         }).collect();
         let candidates: Vec<_> = profiles.iter().enumerate().filter_map(|(i, &(total, mito, pt))| {
-            if total < 100 || mito >= 20 || pt < K || pinned.contains(&i)
+            if total < 100 || mito >= 20 || pinned.contains(&i)
                 || !depth_of(i).is_some_and(|d| d >= HIGH_PLASTID_DEPTH_FOLD * mt_depth)
             {
                 return None;
             }
             let explained = CanonicalKmers::new(&graph.seqs[i], K)
                 .filter(|(_, w)| self.observed_plastid.contains(w)).count();
-            (explained >= total - total / 50 && !has_mt_gene(&[i])).then_some(i)
+            // A node wholly spelled by the individual's plastid can have
+            // no plastid-only words if another accession has the insertion.
+            // In this case require an exact imprint and test the same
+            // physical host-flank criterion before assigning it.
+            let observed_copy = if pt >= K {
+                explained >= total - total / 50
+            } else {
+                explained == total && mito == 0
+            };
+            (observed_copy && !has_mt_gene(&[i])).then_some(i)
         }).collect();
         if candidates.is_empty() {
             return Ok(Default::default());

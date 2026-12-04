@@ -1853,7 +1853,7 @@ mod tests {
         let detached = sequence(1_000, 329);
         let integrated = sequence(800, 330);
         let pan = PanPlastid::new(
-            [mito.as_bytes(), &detached.as_bytes()[..750], &integrated.as_bytes()[200..]],
+            [mito.as_bytes(), &detached.as_bytes()[..750], integrated.as_bytes()],
             [detached.as_bytes(), integrated.as_bytes()],
         ).with_observed_plastid([detached.as_bytes(), integrated.as_bytes()]);
         let gfa = dir.join("source.gfa");
