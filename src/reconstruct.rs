@@ -1820,6 +1820,7 @@ fn cuts_beside_unplaced_repeats(
     joins: &[crate::junction_support::Join],
     adopted: &BTreeSet<String>,
     unplaced: &BTreeSet<&str>,
+    paths: &BTreeMap<&str, (&crate::junction_support::Molecule, &[crate::junction_support::Step])>,
 ) -> Vec<crate::junction_support::Join> {
     let mut cuts = Vec::new();
     for join in joins.iter().filter(|j| {
@@ -1828,18 +1829,40 @@ fn cuts_beside_unplaced_repeats(
             && j.expected == 0.0
             && adopted.contains(&j.molecule)
     }) {
-        if unplaced.contains(join.right.trim_end_matches(['+', '-'])) {
+        let mut cut_at = |y| {
             let mut cut = join.clone();
+            cut.y = y;
             cut.class = "unsupported";
             cuts.push(cut);
-        }
-        if unplaced.contains(join.left.trim_end_matches(['+', '-'])) {
-            let mut cut = join.clone();
-            cut.y = join.x;
-            cut.class = "unsupported";
-            cuts.push(cut);
+        };
+        for (anchor, boundary, before_repeat) in
+            [(&join.left, join.x, true), (&join.right, join.y, false)]
+        {
+            let name = anchor.trim_end_matches(['+', '-']);
+            if !unplaced.contains(name) {
+                continue;
+            }
+            cut_at(boundary);
+            // A direct edge at the other end may put the standalone sequence in
+            // a different, ambiguous walk too. Retain the full native step.
+            if let Some(&(molecule, steps)) = paths.get(join.molecule.as_str()) {
+                if molecule.circular {
+                    continue;
+                }
+                if let Some(step) = steps.iter().find(|step| {
+                    let at = if before_repeat { step.end } else { step.start };
+                    step.segment == name && step.forward == anchor.ends_with('+') && at == boundary
+                }) {
+                    let other = if before_repeat { step.start } else { step.end };
+                    if other > 0 && other < molecule.sequence.len() {
+                        cut_at(other);
+                    }
+                }
+            }
         }
     }
+    cuts.sort_by(|a, b| a.molecule.cmp(&b.molecule).then(a.y.cmp(&b.y)));
+    cuts.dedup_by(|a, b| a.molecule == b.molecule && a.y == b.y);
     cuts
 }
 
@@ -1852,11 +1875,19 @@ fn a_panel_join_across_an_unspanned_repeat_keeps_native_piece_boundaries() {
         p_at_most_observed: 1.0, class: "undetermined_long_repeat",
     };
     let adopted = BTreeSet::from(["representative".into()]);
+    let molecule = crate::junction_support::Molecule {
+        name: "representative".into(), sequence: vec![b'A'; 5000], circular: false, path: None,
+    };
+    let steps = [
+        crate::junction_support::Step { segment: "l".into(), forward: false, start: 200, end: 1500 },
+        crate::junction_support::Step { segment: "r".into(), forward: true, start: 4000, end: 4800 },
+    ];
+    let paths = BTreeMap::from([("representative", (&molecule, steps.as_slice()))]);
     let both = cuts_beside_unplaced_repeats(std::slice::from_ref(&join), &adopted,
-        &BTreeSet::from(["l", "r"]));
-    assert_eq!(both.iter().map(|j| j.y).collect::<Vec<_>>(), vec![4000, 1500]);
+        &BTreeSet::from(["l", "r"]), &paths);
+    assert_eq!(both.iter().map(|j| j.y).collect::<Vec<_>>(), vec![200, 1500, 4000, 4800]);
     let spanned = crate::junction_support::Join { crossing_fragments: 1, ..join };
-    assert!(cuts_beside_unplaced_repeats(&[spanned], &adopted, &BTreeSet::from(["r"])).is_empty());
+    assert!(cuts_beside_unplaced_repeats(&[spanned], &adopted, &BTreeSet::from(["r"]), &paths).is_empty());
 }
 
 fn final_outputs(
@@ -2347,7 +2378,10 @@ fn final_outputs(
                 .filter(|c| c["ranking_model"] == "unplaced_repeat")
                 .filter_map(|c| c["anchors"][0].as_str())
                 .collect();
-            cuts_beside_unplaced_repeats(&report.joins, &adopted, &unplaced)
+            let paths = molecules.iter().zip(&all_steps).map(|(molecule, steps)| {
+                (molecule.name.as_str(), (molecule, steps.as_slice()))
+            }).collect();
+            cuts_beside_unplaced_repeats(&report.joins, &adopted, &unplaced, &paths)
         } else {
             Vec::new()
         };
