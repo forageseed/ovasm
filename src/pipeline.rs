@@ -6476,7 +6476,13 @@ fn assemble_organelle(
             fs::rename(&fasta, &before)?;
             fs::rename(&fixed, &fasta)?;
             files.insert("pre_ir_polish_molecules".into(), path_str(&before));
-            log(&format!("plastid repeat polish: {} spans corrected in both copies", edits.len()));
+            let lsc = edits.iter().filter(|e| e["region"] == "LSC").count();
+            if lsc == 0 {
+                log(&format!("plastid repeat polish: {} spans corrected in both copies", edits.len()));
+            } else {
+                log(&format!("plastid repeat polish: {} IR spans corrected in both copies and {lsc} LSC spans",
+                    edits.len() - lsc));
+            }
         }
         stage_profiles.push(guard.finish());
         edits

@@ -169,6 +169,15 @@ struct SpanReads {
     insertions: Vec<(u64, Vec<u8>)>,
 }
 
+type SpanFamilies = FxHashMap<(usize, usize), [SpanReads; 2]>;
+
+struct SpanRegion<'a> {
+    draft: &'a [u8],
+    centers: Vec<usize>,
+    repeats: Vec<FlankRepeatEvidence>,
+    families: SpanFamilies,
+}
+
 #[derive(Clone, Copy, Default)]
 struct FlankRepeatEvidence([Option<u64>; REPEATED_FLANK_READS]);
 
@@ -262,9 +271,9 @@ fn exact_repeat_core(seq: &[u8], copies: [(usize, usize); 2]) -> Option<[(usize,
         ((start_b + len_b - b0 - offset - len) % seq.len(), len)])
 }
 
-/// Restore sequence missing inside two identical IR copies. The graph has
-/// already chosen the repeat arrangement. Fold the IR only for placement, and
-/// require several unique words on both sides plus a dominant spanning length.
+/// Restore sequence missing inside two identical IR copies or a tandem repeat
+/// in the flanking LSC. Fold the IR for placement, and require several unique
+/// words on both sides plus a dominant spanning length.
 /// The reads support a sequence between local anchors, not the phase of the
 /// entire IR or the number of physical plastid circles.
 fn polish_long_ir(
@@ -287,59 +296,73 @@ fn polish_long_ir(
     for word in rotated[..ira].windows(FLANK_WORD).chain(folded_reverse.windows(FLANK_WORD)) {
         *counts.entry(word).or_default() += 1;
     }
-    let mut blocks = vec![Vec::new(); draft.len().div_ceil(FLANK_BLOCK)];
-    for (pos, word) in draft.windows(FLANK_WORD).enumerate() {
-        let block = &mut blocks[pos / FLANK_BLOCK];
-        if counts[&word] == 1
-            && block.last().is_none_or(|&(last, _)| pos >= last + 15)
-        {
-            block.push((pos, word));
-        }
-    }
+    let drafts = [draft, &rotated[..r.lsc]];
+    let reverses = drafts.map(revcomp);
     let mut markers = FxHashMap::default();
-    let mut centers = vec![0; blocks.len()];
-    let draft_reverse = revcomp(draft);
-    for (index, block) in blocks.iter().enumerate().filter(|(_, b)| b.len() >= 3) {
-        centers[index] = block[block.len() / 2].0;
-        for &(pos, word) in block {
-            let other = draft.len() - pos;
-            markers.insert(word, (index, pos, false));
-            markers.insert(&draft_reverse[other - FLANK_WORD..other], (index, pos, true));
+    let mut regions: [_; 2] = std::array::from_fn(|region| {
+        let draft = drafts[region];
+        let mut blocks = vec![Vec::new(); draft.len().div_ceil(FLANK_BLOCK)];
+        for (pos, word) in draft.windows(FLANK_WORD).enumerate() {
+            let block = &mut blocks[pos / FLANK_BLOCK];
+            if counts[&word] == 1
+                && block.last().is_none_or(|&(last, _)| pos >= last + 15)
+            {
+                block.push((pos, word));
+            }
         }
-    }
-
-    let mut families = FxHashMap::<(usize, usize), [SpanReads; 2]>::default();
-    let mut flank_repeats = vec![FlankRepeatEvidence::default(); blocks.len()];
+        let mut centers = vec![0; blocks.len()];
+        for (index, block) in blocks.iter().enumerate().filter(|(_, b)| b.len() >= 3) {
+            centers[index] = block[block.len() / 2].0;
+            for &(pos, word) in block {
+                let other = draft.len() - pos;
+                markers.insert(word, (region, index, pos, false));
+                markers.insert(
+                    &reverses[region][other - FLANK_WORD..other],
+                    (region, index, pos, true),
+                );
+            }
+        }
+        SpanRegion {
+            draft,
+            centers,
+            repeats: vec![FlankRepeatEvidence::default(); blocks.len()],
+            families: SpanFamilies::default(),
+        }
+    });
     let mut observe = |record: Rec, source: usize| {
         let id = unit_hash(record.id.split(|b| b.is_ascii_whitespace()).next().unwrap_or(&record.id), 0).to_bits();
         let seq = record.seq.to_ascii_uppercase();
-        let mut found = [FxHashMap::<usize, Vec<(isize, usize)>>::default(),
-            FxHashMap::default()];
+        let mut found = [[FxHashMap::<usize, Vec<(isize, usize)>>::default(), FxHashMap::default()],
+            [FxHashMap::default(), FxHashMap::default()]];
         for (query, word) in seq.windows(FLANK_WORD).enumerate() {
-            if let Some(&(block, pos, reverse)) = markers.get(word) {
+            if let Some(&(region, block, pos, reverse)) = markers.get(word) {
                 let query = if reverse { seq.len() - query - FLANK_WORD } else { query };
-                found[usize::from(reverse)].entry(block).or_default().push((query as isize - pos as isize, pos));
+                found[region][usize::from(reverse)].entry(block).or_default()
+                    .push((query as isize - pos as isize, pos));
             }
         }
-        let mut placed = [
-            placed_flanks(&mut found[0], &centers, id, &mut flank_repeats),
-            placed_flanks(&mut found[1], &centers, id, &mut flank_repeats),
-        ];
-        // A read that also places two or more blocks on the opposite
-        // strand does not determine which placement spans the repeat.
-        if placed[0].len() >= 2 && placed[1].len() >= 2 {
-            return;
-        }
-        for (reverse, positions) in placed.iter_mut().enumerate().filter(|(_, p)| p.len() >= 2) {
-            positions.sort_unstable();
-            let rev;
-            let read = if reverse == 0 { &seq[..] } else { rev = revcomp(&seq); &rev };
-            for (i, &(left, q0)) in positions.iter().enumerate() {
-                for &(right, q1) in positions[i + 1..].iter().take_while(|&&(r, _)| r - left <= MAX_DRAFT_SPAN) {
-                    if q0 < q1 {
-                        let observed = &read[q0..q1 + FLANK_WORD];
-                        families.entry((left, right + FLANK_WORD)).or_default()[source]
-                            .add(id, observed, right + FLANK_WORD - left);
+        for (found, region) in found.iter_mut().zip(&mut regions) {
+            let mut placed = found.each_mut().map(|hits| {
+                placed_flanks(hits, &region.centers, id, &mut region.repeats)
+            });
+            // A read placing both strands of a region cannot determine
+            // which placement spans its repeat.
+            if placed[0].len() >= 2 && placed[1].len() >= 2 {
+                continue;
+            }
+            for (reverse, positions) in placed.iter_mut().enumerate().filter(|(_, p)| p.len() >= 2) {
+                positions.sort_unstable();
+                let rev;
+                let read = if reverse == 0 { &seq[..] } else { rev = revcomp(&seq); &rev };
+                for (i, &(left, q0)) in positions.iter().enumerate() {
+                    for &(right, q1) in positions[i + 1..].iter()
+                        .take_while(|&&(r, _)| r - left <= MAX_DRAFT_SPAN)
+                    {
+                        if q0 < q1 {
+                            let observed = &read[q0..q1 + FLANK_WORD];
+                            region.families.entry((left, right + FLANK_WORD)).or_default()[source]
+                                .add(id, observed, right + FLANK_WORD - left);
+                        }
                     }
                 }
             }
@@ -366,14 +389,32 @@ fn polish_long_ir(
         reader.join().expect("plastid IR reader panicked")?;
     }
 
+    let [ir, lsc] = regions;
+    let (fixed_ir, mut reports) = restore_spans(ir, examined, probe_bases.is_some(), None);
+    let (fixed_lsc, lsc_reports) = restore_spans(lsc, examined, probe_bases.is_some(), Some(&counts));
+    reports.extend(lsc_reports);
+    if reports.is_empty() {
+        return Ok(None);
+    }
+    let fixed = [fixed_lsc.as_slice(), &fixed_ir, &rotated[ir_end..ira], &revcomp(&fixed_ir)].concat();
+    Ok(Some((fixed, reports)))
+}
+
+fn restore_spans(
+    region: SpanRegion<'_>,
+    examined: [usize; 2],
+    original_library_probe: bool,
+    tandem_words: Option<&FxHashMap<&[u8], u32>>,
+) -> (Vec<u8>, Vec<Value>) {
+    let SpanRegion { draft, repeats, families, .. } = region;
     let mut proposals = Vec::new();
     for ((start, end), [mut spans, retained]) in families {
         // A marker can look unique because the draft already collapsed its
         // tandem array. Short reads may place it once even when longer reads
         // place it several times. Forbid the endpoint across the whole pool
         // so the short reads cannot decide the length by themselves.
-        if flank_repeats[start / FLANK_BLOCK].repeated()
-            || flank_repeats[(end - FLANK_WORD) / FLANK_BLOCK].repeated()
+        if repeats[start / FLANK_BLOCK].repeated()
+            || repeats[(end - FLANK_WORD) / FLANK_BLOCK].repeated()
         {
             continue;
         }
@@ -405,7 +446,7 @@ fn polish_long_ir(
         (supplemented, end - start, usize::MAX - agreeing, start)
     });
     let mut accepted = Vec::<(usize, usize, Vec<u8>, Value)>::new();
-    let rejected_flanks = flank_repeats.iter().filter(|flank| flank.repeated()).count();
+    let rejected_flanks = repeats.iter().filter(|flank| flank.repeated()).count();
     for (start, end, delta, tolerance, agreeing, total, (primary_reads, supplemented), spans) in proposals {
         if accepted.iter().any(|(a, b, _, _)| start < *b && *a < end) {
             continue;
@@ -418,11 +459,28 @@ fn polish_long_ir(
         {
             continue;
         }
-        let mut report = json!({"draft_ir_start0": start, "draft_ir_end0": end,
-            "inserted_bp_per_copy": replacement.len() - (end - start),
-            "spanning_reads": total, "supporting_reads": agreeing,
+        // Single-copy corrections restore a tandem already represented in the
+        // molecule. At most two new sets of words can come from its new joins.
+        let novel_words = tandem_words.map(|words| replacement.windows(FLANK_WORD)
+            .filter(|word| !words.contains_key(*word)).take(2 * FLANK_WORD - 1).count());
+        if novel_words.is_some_and(|n| n > 2 * (FLANK_WORD - 1)) {
+            continue;
+        }
+        let mut report = json!({"spanning_reads": total, "supporting_reads": agreeing,
             "consensus_reads": spans.len(), "examined_read_bases": examined[0],
-            "original_library_probe": probe_bases.is_some()});
+            "original_library_probe": original_library_probe});
+        let inserted = replacement.len() - (end - start);
+        if let Some(novel) = novel_words {
+            report["region"] = json!("LSC");
+            report["draft_lsc_start0"] = json!(start);
+            report["draft_lsc_end0"] = json!(end);
+            report["inserted_bp"] = json!(inserted);
+            report["novel_words"] = json!(novel);
+        } else {
+            report["draft_ir_start0"] = json!(start);
+            report["draft_ir_end0"] = json!(end);
+            report["inserted_bp_per_copy"] = json!(inserted);
+        }
         if supplemented {
             report["original_spanning_reads"] = json!(primary_reads);
             report["examined_retained_read_bases"] = json!(examined[1]);
@@ -431,9 +489,6 @@ fn polish_long_ir(
             report["repeated_flank_blocks_excluded"] = json!(rejected_flanks);
         }
         accepted.push((start, end, replacement, report));
-    }
-    if accepted.is_empty() {
-        return Ok(None);
     }
     accepted.sort_unstable_by_key(|(start, _, _, _)| *start);
     let mut fixed = Vec::new();
@@ -446,7 +501,7 @@ fn polish_long_ir(
         at = end;
     }
     fixed.extend_from_slice(&draft[at..]);
-    Ok(Some(([&rotated[..r.lsc], &fixed, &rotated[ir_end..ira], &revcomp(&fixed)].concat(), reports)))
+    (fixed, reports)
 }
 
 /// Locate the center word of a block only when three separated words place it
@@ -695,6 +750,47 @@ mod tests {
         assert_eq!(sequence, plastome(&lsc, &true_ir, &ssc));
         assert_eq!(evidence.len(), 1);
         assert_eq!(evidence[0]["inserted_bp_per_copy"], 650);
+    }
+
+    #[test]
+    fn restores_a_large_single_copy_tandem_once_and_rejects_novel_sequence() {
+        let mut prefix = random(14_000, 1201);
+        let mut suffix = random(25_000, 1202);
+        let unit = random(1_568, 1203);
+        let ir = random(31_000, 1204);
+        let mut ssc = random(2_800, 1205);
+        prefix[0] = b'A';
+        *suffix.last_mut().unwrap() = b'A';
+        ssc[0] = b'C';
+        *ssc.last_mut().unwrap() = b'C';
+        let old_lsc = [prefix.as_slice(), &unit, &suffix].concat();
+        let draft = plastome(&old_lsc, &ir, &ssc);
+        let fasta = std::env::temp_dir().join(format!("ovasm-lsc-tandem-{}.fa", std::process::id()));
+
+        let novel = random(unit.len(), 1206);
+        for added in [&unit, &novel] {
+            let lsc = [prefix.as_slice(), &unit, added, &suffix].concat();
+            let first = prefix.len();
+            let end = first + unit.len() + added.len();
+            let mut reads = String::new();
+            for i in 0..16 {
+                let read = &lsc[first - 1100 + 9 * i..end + 1050 - 11 * i];
+                let oriented = if i % 2 == 0 { read.to_vec() } else { revcomp(read) };
+                reads.push_str(&format!(">lsc{i}\n{}\n", std::str::from_utf8(&oriented).unwrap()));
+            }
+            fs::write(&fasta, reads).unwrap();
+            let result = polish_long_ir(&draft, std::slice::from_ref(&fasta), None, &[]).unwrap();
+            if added == &unit {
+                let (sequence, evidence) = result.expect("the raw reads span both copies of the tandem");
+                assert_eq!(sequence, plastome(&lsc, &ir, &ssc));
+                assert_eq!(evidence.len(), 1);
+                assert_eq!(evidence[0]["region"], "LSC");
+                assert_eq!(evidence[0]["inserted_bp"], unit.len());
+            } else {
+                assert!(result.is_none(), "single-copy repeat polishing must not import novel sequence");
+            }
+        }
+        fs::remove_file(fasta).unwrap();
     }
 
     #[test]
