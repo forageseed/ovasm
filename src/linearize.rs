@@ -4313,6 +4313,7 @@ fn run_inner(
                         m.score(&walks, &[true], &mut budget)
                     });
                     rep.decisive = false;
+                    rep.read_copies_added.clear();
                     rep.read_copies_added.push("plastid inverted-repeat flow: two reciprocal arms with read-supported edges".into());
                 }
             }

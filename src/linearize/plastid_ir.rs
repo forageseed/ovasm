@@ -176,12 +176,17 @@ impl Layout {
         if positions.next().is_some() {
             return false;
         }
-        let shared: BTreeSet<_> = (1..=(walk.len() - 1) / 2)
+        let shared = (1..=(walk.len() - 1) / 2)
             .map(|i| (walk[(ssc + i) % walk.len()], flip(walk[(ssc + walk.len() - i) % walk.len()])))
             .take_while(|(a, b)| a == b)
-            .map(|(a, _)| a)
-            .collect();
-        self.ir.iter().all(|o| shared.contains(o))
+            .map(|(a, _)| a);
+        let mut remaining = self.ir.iter().peekable();
+        for step in shared {
+            if remaining.peek() == Some(&&step) {
+                remaining.next();
+            }
+        }
+        remaining.next().is_none()
     }
 }
 
@@ -314,6 +319,15 @@ mod tests {
         json!({"median_depth": 120.0, "segment_depths": depths, "links": links, "observed_walks": observed})
     }
 
+    fn assert_reciprocal_arms(actual: &[Oriented], expected: &mut [Oriented], lsc: usize) {
+        let actual = canonical_key(actual, true);
+        if actual != canonical_key(expected, true) {
+            // The same supported edges allow the other single-copy orientation.
+            expected[lsc] = flip(expected[lsc]);
+            assert_eq!(actual, canonical_key(expected, true));
+        }
+    }
+
     #[test]
     fn balances_two_ir_segments_despite_compressed_depth() {
         let (lsc, ir1, ir2, ssc) = ((0, true), (1, true), (2, true), (3, true));
@@ -327,8 +341,8 @@ mod tests {
         let depths = [121.0, 167.0, 161.0, 112.0];
         let report = evidence(&g, &depths, &support, &[]);
         let repaired = resolve(&g, &report, &repeat, 2, &old, false).unwrap();
-        let expected = [ssc, ir1, ir2, lsc, flip(ir2), flip(ir1)];
-        assert_eq!(canonical_key(&repaired, true), canonical_key(&expected, true));
+        let mut expected = [ssc, ir1, ir2, lsc, flip(ir2), flip(ir1)];
+        assert_reciprocal_arms(&repaired, &mut expected, 3);
         assert!(resolve(&g, &report, &repeat, 2, &repaired, true).is_none());
 
         let weak = evidence(&g, &depths, &[179, 176, 3, 159, 137], &[]);
@@ -354,10 +368,10 @@ mod tests {
             flip(far), flip(b), flip(a), flip(near),
         ];
         let actual = resolve(&g, &report, &repeat, 2, &old, true).unwrap();
-        let expected = [
+        let mut expected = [
             ssc, near, a, inserted, b, a, b, far, lsc,
             flip(far), flip(b), flip(a), flip(b), flip(inserted), flip(a), flip(near),
         ];
-        assert_eq!(canonical_key(&actual, true), canonical_key(&expected, true));
+        assert_reciprocal_arms(&actual, &mut expected, 8);
     }
 }
