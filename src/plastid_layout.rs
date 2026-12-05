@@ -198,6 +198,25 @@ impl SpanReads {
             }
         }
     }
+
+    fn complete_from_retained(&mut self, mut retained: Self) -> (usize, bool) {
+        self.lengths.sort_unstable();
+        self.lengths.dedup_by_key(|span| span.0);
+        let primary_reads = self.lengths.len();
+        if primary_reads >= MIN_SPANNING_READS {
+            return (primary_reads, false);
+        }
+
+        let already_primary = |id| self.lengths.binary_search_by_key(&id, |span| span.0).is_ok();
+        retained.lengths.retain(|span| !already_primary(span.0));
+        retained.insertions.retain(|span| !already_primary(span.0));
+        let supplemented = !retained.lengths.is_empty();
+        self.lengths.extend(retained.lengths);
+        self.insertions.extend(retained.insertions);
+        self.lengths.sort_unstable();
+        self.lengths.dedup_by_key(|span| span.0);
+        (primary_reads, supplemented)
+    }
 }
 
 /// Layout boundaries can run a short way into flanking repeats. Use the
@@ -252,6 +271,7 @@ fn polish_long_ir(
     seq: &[u8],
     reads: &[PathBuf],
     probe_bases: Option<usize>,
+    retained_reads: &[PathBuf],
 ) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
     let Some(ir) = inverted_repeat(seq).and_then(|copies| exact_repeat_core(seq, copies)) else { return Ok(None) };
     let (rotated, _, r) = rotate_to_lsc(seq, ir);
@@ -288,9 +308,9 @@ fn polish_long_ir(
         }
     }
 
-    let mut families = FxHashMap::<(usize, usize), SpanReads>::default();
+    let mut families = FxHashMap::<(usize, usize), [SpanReads; 2]>::default();
     let mut flank_repeats = vec![FlankRepeatEvidence::default(); blocks.len()];
-    let mut observe = |record: Rec, families: &mut FxHashMap<(usize, usize), SpanReads>| {
+    let mut observe = |record: Rec, source: usize| {
         let id = unit_hash(record.id.split(|b| b.is_ascii_whitespace()).next().unwrap_or(&record.id), 0).to_bits();
         let seq = record.seq.to_ascii_uppercase();
         let mut found = [FxHashMap::<usize, Vec<(isize, usize)>>::default(),
@@ -318,31 +338,36 @@ fn polish_long_ir(
                 for &(right, q1) in positions[i + 1..].iter().take_while(|&&(r, _)| r - left <= MAX_DRAFT_SPAN) {
                     if q0 < q1 {
                         let observed = &read[q0..q1 + FLANK_WORD];
-                        families.entry((left, right + FLANK_WORD)).or_default().add(id, observed, right + FLANK_WORD - left);
+                        families.entry((left, right + FLANK_WORD)).or_default()[source]
+                            .add(id, observed, right + FLANK_WORD - left);
                     }
                 }
             }
         }
     };
-    // Overspanning reads can have too little bait coverage precisely because
-    // the draft lost the sequence between their flanks. Sample the original
-    // records in balanced file order for a whole-genome run.
-    let (batches, reader) = read_sequence_batches(reads);
-    let mut examined = 0;
-    'probe: for batch in &batches {
-        for read in batch {
-            if probe_bases.is_some_and(|cap| examined + read.seq.len() > cap) {
-                break 'probe;
-            }
-            examined += read.seq.len();
-            observe(read, &mut families);
+    // Overspanning reads may miss recruitment. Also examine retained raw
+    // reads: the beginning of a sequencing library can miss a locus entirely.
+    let mut examined = [0; 2];
+    for (source, (paths, cap)) in [(reads, probe_bases), (retained_reads, None)].into_iter().enumerate() {
+        if paths.is_empty() {
+            continue;
         }
+        let (batches, reader) = read_sequence_batches(paths);
+        'probe: for batch in &batches {
+            for read in batch {
+                if cap.is_some_and(|cap| examined[source] + read.seq.len() > cap) {
+                    break 'probe;
+                }
+                examined[source] += read.seq.len();
+                observe(read, source);
+            }
+        }
+        drop(batches);
+        reader.join().expect("plastid IR reader panicked")?;
     }
-    drop(batches);
-    reader.join().expect("plastid IR reader panicked")?;
 
     let mut proposals = Vec::new();
-    for ((start, end), mut spans) in families {
+    for ((start, end), [mut spans, retained]) in families {
         // A marker can look unique because the draft already collapsed its
         // tandem array. Short reads may place it once even when longer reads
         // place it several times. Forbid the endpoint across the whole pool
@@ -352,8 +377,7 @@ fn polish_long_ir(
         {
             continue;
         }
-        spans.lengths.sort_unstable();
-        spans.lengths.dedup_by_key(|s| s.0);
+        let (primary_reads, supplemented) = spans.complete_from_retained(retained);
         let total = spans.lengths.len();
         if total < MIN_SPANNING_READS || spans.insertions.len() < MIN_SPANNING_READS {
             continue;
@@ -374,13 +398,15 @@ fn polish_long_ir(
         spans.insertions.dedup_by_key(|s| s.0);
         spans.insertions.truncate(MAX_SAMPLE);
         if spans.insertions.len() >= MIN_SPANNING_READS {
-            proposals.push((start, end, delta, tolerance, agreeing, total, spans.insertions));
+            proposals.push((start, end, delta, tolerance, agreeing, total, (primary_reads, supplemented), spans.insertions));
         }
     }
-    proposals.sort_unstable_by_key(|&(start, end, _, _, agreeing, _, _)| (end - start, usize::MAX - agreeing, start));
+    proposals.sort_unstable_by_key(|&(start, end, _, _, agreeing, _, (_, supplemented), _)| {
+        (supplemented, end - start, usize::MAX - agreeing, start)
+    });
     let mut accepted = Vec::<(usize, usize, Vec<u8>, Value)>::new();
     let rejected_flanks = flank_repeats.iter().filter(|flank| flank.repeated()).count();
-    for (start, end, delta, tolerance, agreeing, total, spans) in proposals {
+    for (start, end, delta, tolerance, agreeing, total, (primary_reads, supplemented), spans) in proposals {
         if accepted.iter().any(|(a, b, _, _)| start < *b && *a < end) {
             continue;
         }
@@ -395,8 +421,12 @@ fn polish_long_ir(
         let mut report = json!({"draft_ir_start0": start, "draft_ir_end0": end,
             "inserted_bp_per_copy": replacement.len() - (end - start),
             "spanning_reads": total, "supporting_reads": agreeing,
-            "consensus_reads": spans.len(), "examined_read_bases": examined,
+            "consensus_reads": spans.len(), "examined_read_bases": examined[0],
             "original_library_probe": probe_bases.is_some()});
+        if supplemented {
+            report["original_spanning_reads"] = json!(primary_reads);
+            report["examined_retained_read_bases"] = json!(examined[1]);
+        }
         if rejected_flanks > 0 {
             report["repeated_flank_blocks_excluded"] = json!(rejected_flanks);
         }
@@ -458,7 +488,7 @@ fn placed_flanks(
 
 /// Polish one circular plastome using reads across its long identical IR copies.
 pub(crate) fn polish_repeat_fasta(
-    fasta: &Path, reads: &[PathBuf], probe_bases: Option<usize>, out: &Path,
+    fasta: &Path, reads: &[PathBuf], probe_bases: Option<usize>, retained_reads: &[PathBuf], out: &Path,
 ) -> Result<Vec<Value>> {
     let text = fs::read_to_string(fasta)?;
     let mut lines = text.lines();
@@ -472,7 +502,7 @@ pub(crate) fn polish_repeat_fasta(
         }
         seq.extend(line.trim().bytes().map(|b| b.to_ascii_uppercase()));
     }
-    let Some((fixed, reports)) = polish_long_ir(&seq, reads, probe_bases)? else { return Ok(Vec::new()) };
+    let Some((fixed, reports)) = polish_long_ir(&seq, reads, probe_bases, retained_reads)? else { return Ok(Vec::new()) };
     let length = format!("length={}", fixed.len());
     let mut result = header.split_whitespace().map(|t| if t.starts_with("length=") { &length } else { t }).collect::<Vec<_>>().join(" ");
     result.push('\n');
@@ -659,7 +689,7 @@ mod tests {
             reads.push_str(&format!(">r{i}\n{}\n", std::str::from_utf8(&read).unwrap()));
         }
         fs::write(&fasta, reads).unwrap();
-        let repaired = polish_long_ir(&draft, std::slice::from_ref(&fasta), None).unwrap();
+        let repaired = polish_long_ir(&draft, std::slice::from_ref(&fasta), None, &[]).unwrap();
         fs::remove_file(fasta).unwrap();
         let (sequence, evidence) = repaired.expect("a consistent local read span");
         assert_eq!(sequence, plastome(&lsc, &true_ir, &ssc));
@@ -698,15 +728,36 @@ mod tests {
 
     #[test]
     fn outer_flanks_restore_a_collapsed_tandem_despite_short_internal_reads() {
-        assert_exterior_flanks_restore_tandem(2_707, 3);
+        assert_exterior_flanks_restore_tandem(2_707, 3, false);
     }
 
     #[test]
     fn exterior_flanks_beyond_the_short_window_still_restore_a_tandem() {
-        assert_exterior_flanks_restore_tandem(5_500, 2);
+        assert_exterior_flanks_restore_tandem(5_500, 2, false);
     }
 
-    fn assert_exterior_flanks_restore_tandem(unit_bp: usize, copies: usize) {
+    #[test]
+    fn retained_raw_reads_restore_tandem_when_library_probe_misses_it() {
+        assert_exterior_flanks_restore_tandem(5_500, 2, true);
+    }
+
+    #[test]
+    fn retained_span_support_is_deduplicated_and_does_not_replace_a_complete_probe() {
+        let mut primary = SpanReads { lengths: vec![(1, 1_000); 2], ..SpanReads::default() };
+        let retained = SpanReads { lengths: vec![(1, 2_000), (2, 2_000), (2, 2_000)], ..SpanReads::default() };
+        assert_eq!(primary.complete_from_retained(retained), (1, true));
+        assert_eq!(primary.lengths, [(1, 1_000), (2, 2_000)]);
+
+        let mut primary = SpanReads {
+            lengths: (0..MIN_SPANNING_READS as u64).map(|id| (id, 1_000)).collect(),
+            ..SpanReads::default()
+        };
+        let retained = SpanReads { lengths: vec![(100, 2_000)], ..SpanReads::default() };
+        assert_eq!(primary.complete_from_retained(retained), (MIN_SPANNING_READS, false));
+        assert!(primary.lengths.iter().all(|span| span.1 == 1_000));
+    }
+
+    fn assert_exterior_flanks_restore_tandem(unit_bp: usize, copies: usize, use_retained: bool) {
         let mut lsc = random(41_000, 304);
         let mut ssc = random(2_500, 305);
         lsc[0] = b'A';
@@ -720,7 +771,7 @@ mod tests {
         let true_ir = [&prefix[..], &unit.repeat(copies), &suffix].concat();
         let end = prefix.len() + copies * unit.len();
         let fasta = std::env::temp_dir().join(format!(
-            "ovasm-ir-tandem-span-{}-{unit_bp}.fasta",
+            "ovasm-ir-tandem-span-{}-{unit_bp}-{use_retained}.fasta",
             std::process::id()
         ));
         let mut reads = String::new();
@@ -736,7 +787,11 @@ mod tests {
             reads.push_str(&format!(">internal{i}\n{}\n", std::str::from_utf8(read).unwrap()));
         }
         fs::write(&fasta, reads).unwrap();
-        let repaired = polish_long_ir(&plastome(&lsc, &old_ir, &ssc), std::slice::from_ref(&fasta), None).unwrap();
+        let paths = std::slice::from_ref(&fasta);
+        let (primary, retained) = if use_retained { (&[][..], paths) } else { (paths, &[][..]) };
+        let repaired = polish_long_ir(
+            &plastome(&lsc, &old_ir, &ssc), primary, use_retained.then_some(320), retained
+        ).unwrap();
         fs::remove_file(fasta).unwrap();
         let (sequence, evidence) = repaired.expect("the exterior flanks span the additional tandem copies");
         assert_eq!(sequence, plastome(&lsc, &true_ir, &ssc));
@@ -748,6 +803,10 @@ mod tests {
             assert!(span > 4_500, "supported exterior window {span} bp");
         }
         assert!(evidence[0]["repeated_flank_blocks_excluded"].as_u64().unwrap() > 0);
+        if use_retained {
+            assert_eq!(evidence[0]["original_spanning_reads"], 0);
+            assert!(evidence[0]["examined_retained_read_bases"].as_u64().unwrap() > 0);
+        }
     }
 
     #[test]
