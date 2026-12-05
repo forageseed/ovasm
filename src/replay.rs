@@ -1,14 +1,14 @@
 //! Process-local, lossless replay of the original ordered recruitment batches.
-//! Keeps sequences (2-bit packed) and fast-deflated qualities in bounded RAM (spilling cleanly to
-//! disk `sequence.bin` / dropping qual RAM when over budget) so medium-to-large HiFi libraries
-//! never re-read disk or re-decompress `.fastq.gz` for quality restoration.
+//! Lossless input replay with packed sequences and optional original-quality storage.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::recruit::{read_batches, Rec};
+mod quality_disk;
+
+use crate::recruit::{read_batches, read_sequence_batches, Rec};
 use anyhow::{ensure, Context, Result};
 use flate2::read::ZlibDecoder;
 use flate2::Compression;
@@ -121,6 +121,17 @@ pub struct SelectedBatch {
     pub items: Vec<(usize, Entry)>,
 }
 
+/// A failed write to an automatically chosen cache may fall back to reading the inputs.
+#[derive(Debug)]
+pub(crate) struct AutomaticCacheUnavailable(anyhow::Error);
+
+impl std::fmt::Display for AutomaticCacheUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:#}", self.0)
+    }
+}
+impl std::error::Error for AutomaticCacheUnavailable {}
+
 pub struct Replay {
     dir: PathBuf,
     sequence: Option<BufWriter<File>>,
@@ -133,6 +144,7 @@ pub struct Replay {
     building_quals: Option<Vec<Vec<u8>>>,
     mem_qual_bytes: usize,
     mem_quals: Option<Arc<Vec<Vec<u8>>>>,
+    disk_quals: Option<Arc<quality_disk::Locations>>,
     sequence_bytes: u64,
     disk_written: u64,
     total_reads: usize,
@@ -157,6 +169,8 @@ pub struct ReplayStats {
     pub replay_classification_passes: usize,
     pub sequence_bytes: u64,
     pub final_output_input_passes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_quality_bytes: Option<u64>,
     pub reclassified_reads: Vec<u64>,
 }
 
@@ -486,6 +500,7 @@ impl Replay {
             building_quals: None,
             mem_qual_bytes: 0,
             mem_quals: None,
+            disk_quals: None,
             sequence_bytes: 0,
             disk_written: 0,
             total_reads: 0,
@@ -547,7 +562,7 @@ impl Replay {
     }
 
     pub fn has_qual_cache(&self) -> bool {
-        self.mem_quals.is_some()
+        self.mem_quals.is_some() || self.disk_quals.is_some()
     }
 
     pub fn drop_qual_cache(&mut self) {
@@ -556,6 +571,9 @@ impl Replay {
             || self.mem_quals.as_ref().is_some_and(|v| !v.is_empty());
         self.building_quals = None;
         self.mem_quals = None;
+        if self.disk_quals.take().is_some() {
+            let _ = std::fs::remove_file(self.dir.join(quality_disk::NAME));
+        }
         self.mem_qual_bytes = 0;
         if had {
             trim_heap_after_spill();
@@ -574,9 +592,11 @@ impl Replay {
     }
 
     pub fn remove_dir(dir: &Path) -> Result<()> {
-        let seq_bin = dir.join("sequence.bin");
-        if seq_bin.exists() {
-            std::fs::remove_file(&seq_bin)?;
+        for name in ["sequence.bin", quality_disk::NAME] {
+            let path = dir.join(name);
+            if path.exists() {
+                std::fs::remove_file(path)?;
+            }
         }
         if dir.exists() {
             std::fs::remove_dir(dir)?;
@@ -731,7 +751,7 @@ impl Replay {
         dir: &Path,
         inputs: &[PathBuf],
     ) -> Result<(Self, crate::seedfree::GateSketch, crate::metrics::StageRecord)> {
-        Self::build_with_gate_sketch_for(dir, inputs, true)
+        Self::build_with_gate_sketch_for(dir, inputs, true, None, false)
     }
 
     /// `build_with_gate_sketch`, an in-memory cache holding the reads' qualities only when
@@ -740,8 +760,10 @@ impl Replay {
         dir: &Path,
         inputs: &[PathBuf],
         quals: bool,
+        quality_disk_budget: Option<u64>,
+        automatic: bool,
     ) -> Result<(Self, crate::seedfree::GateSketch, crate::metrics::StageRecord)> {
-        Self::build_with_gate_sketch_within(dir, inputs, None, quals)
+        Self::build_shared(dir, inputs, None, quals, quality_disk_budget, automatic)
     }
 
     /// `build_with_gate_sketch_for` within the given RAM budgets (`ram_budgets`) instead of the
@@ -752,8 +774,35 @@ impl Replay {
         budgets: Option<(usize, usize)>,
         quals: bool,
     ) -> Result<(Self, crate::seedfree::GateSketch, crate::metrics::StageRecord)> {
+        Self::build_shared(dir, inputs, budgets, quals, None, false)
+    }
+
+    fn build_shared(
+        dir: &Path,
+        inputs: &[PathBuf],
+        budgets: Option<(usize, usize)>,
+        quals: bool,
+        quality_disk_budget: Option<u64>,
+        automatic: bool,
+    ) -> Result<(Self, crate::seedfree::GateSketch, crate::metrics::StageRecord)> {
         let stage_guard = crate::metrics::StageGuard::start("shared_cache_and_sketch");
-        let mut replay = Self::new_bounded_ram_for_inputs(dir, inputs, budgets, quals)?;
+        let created = Self::new_bounded_ram_for_inputs(dir, inputs, budgets, quals);
+        let mut replay = if automatic {
+            created.map_err(AutomaticCacheUnavailable)?
+        } else {
+            created?
+        };
+        let mut disk_quals = if quals && replay.building_quals.is_none() {
+            quality_disk_budget.and_then(|budget| match quality_disk::Writer::create(dir, budget) {
+                Ok(writer) => Some(writer),
+                Err(error) => {
+                    eprintln!("[ovasm] quality cache unavailable ({error:#}); final output will read original qualities");
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let sketch = crate::seedfree::GateSketch::default();
         let (k, threshold) = sketch.sampling();
         let (tx_sk, rx_sk) = crossbeam_channel::bounded::<(Vec<Vec<u64>>, u64)>(4);
@@ -764,8 +813,8 @@ impl Replay {
             }
             owned_sketch
         });
-        let (rx, reader) = source_batches(inputs);
-        let mut compress_quals = replay.building_quals.is_some();
+        let mut compress_quals = replay.building_quals.is_some() || disk_quals.is_some();
+        let (rx, reader) = source_batches_with_qualities(inputs, compress_quals);
         let (mut t_wait, mut t_work, mut t_enc, mut t_qual) = (0f64, 0f64, 0f64, 0f64);
         let mut tw = std::time::Instant::now();
         for batch in rx {
@@ -793,8 +842,22 @@ impl Replay {
             tx_sk
                 .send((sampled_kmers, bases))
                 .context("depth sketch thread stopped")?;
-            replay.write(encoded)?;
-            if replay.building_batches.is_none() {
+            let written = if automatic {
+                replay.write_with_reserve(encoded)
+            } else {
+                replay.write(encoded)
+            };
+            if let Err(error) = written {
+                return Err(replay.cache_write_error(disk_quals, error, automatic));
+            }
+            if let Some(writer) = disk_quals.as_mut() {
+                let written = qual_res.and_then(|blob| writer.append(&blob.expect("disk quality compression is active")));
+                if let Err(error) = written {
+                    disk_quals.take().expect("quality writer exists").discard();
+                    eprintln!("[ovasm] quality cache stopped ({error:#}); final output will read original qualities");
+                    compress_quals = false;
+                }
+            } else if replay.building_batches.is_none() {
                 if compress_quals {
                     replay.drop_qual_cache();
                     compress_quals = false;
@@ -822,7 +885,20 @@ impl Replay {
         }
         drop(tx_sk);
         let sketch = sketch_thread.join().expect("depth sketch thread panicked");
-        replay.finish()?;
+        if let Err(error) = replay.finish() {
+            return Err(replay.cache_write_error(disk_quals, error, automatic));
+        }
+        if let Some(writer) = disk_quals {
+            match writer.finish() {
+                Ok(locations) => {
+                    if crate::recruit::profiling() {
+                        eprintln!("[ovasm] cached {:.2} GB of original qualities", locations.bytes as f64 / 1e9);
+                    }
+                    replay.disk_quals = Some(Arc::new(locations));
+                }
+                Err(error) => eprintln!("[ovasm] quality cache incomplete ({error:#}); final output will read original qualities"),
+            }
+        }
         replay.prebuilt = true;
         Ok((replay, sketch, stage_guard.finish()))
     }
@@ -873,6 +949,41 @@ impl Replay {
         (Encoded { flat, lengths }, sampled)
     }
 
+    fn write_with_reserve(&mut self, batch: Encoded) -> Result<()> {
+        let bytes = batch.flat.len().saturating_add(16);
+        if self.building_batches.is_none()
+            || self.mem_seq_bytes.saturating_add(bytes) > self.max_ram_seq_bytes
+        {
+            let needed = self.mem_seq_bytes.saturating_add(bytes) as u64;
+            ensure!(
+                crate::pipeline::free_bytes(&self.dir)
+                    .and_then(|free| free.checked_sub(crate::pipeline::CACHE_DISK_RESERVE))
+                    .is_some_and(|free| needed <= free),
+                "sequence replay reached the assembly disk reserve"
+            );
+        }
+        self.write(batch)
+    }
+
+    fn cache_write_error(
+        self,
+        qualities: Option<quality_disk::Writer>,
+        error: anyhow::Error,
+        automatic: bool,
+    ) -> anyhow::Error {
+        if automatic {
+            if let Some(writer) = qualities {
+                writer.discard();
+            }
+            if let Err(cleanup) = self.discard() {
+                eprintln!("[ovasm] could not remove incomplete automatic read cache: {cleanup:#}");
+            }
+            AutomaticCacheUnavailable(error).into()
+        } else {
+            error
+        }
+    }
+
     pub fn write(&mut self, batch: Encoded) -> Result<()> {
         ensure!(!self.ready, "recruit cache is already complete");
         let count = batch.lengths.len();
@@ -907,6 +1018,31 @@ impl Replay {
 
     pub fn store(&mut self, batch: &[Entry]) -> Result<()> {
         self.write(Self::encode(batch))
+    }
+
+    pub(crate) fn store_with_limit(&mut self, batch: &[Entry], limit: u64) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let encoded = Self::encode(batch);
+        let bytes = encoded.flat.len() as u64 + 16; // batch count and terminal marker
+        ensure!(
+            bytes <= limit.saturating_sub(self.sequence_bytes)
+                && crate::pipeline::free_bytes(&self.dir)
+                    .and_then(|free| free.checked_sub(crate::pipeline::CACHE_DISK_RESERVE))
+                    .is_some_and(|free| bytes <= free),
+            "sequence replay reached its scratch budget"
+        );
+        self.write(encoded)
+    }
+
+    pub(crate) fn written_sequence_bytes(&self) -> u64 {
+        self.sequence_bytes
+    }
+
+    pub(crate) fn discard(mut self) -> Result<()> {
+        drop(self.sequence.take());
+        Self::remove_dir(&self.dir)
     }
 
     pub fn finish(&mut self) -> Result<()> {
@@ -950,10 +1086,8 @@ impl Replay {
         crossbeam_channel::Receiver<Vec<Entry>>,
         std::thread::JoinHandle<Result<()>>,
     ) {
-        let quals = self
-            .mem_quals
-            .clone()
-            .expect("batches_with_quals requires in-RAM quality cache");
+        let quals = self.mem_quals.clone();
+        let disk_quals = self.disk_quals.clone();
         let need_qual: Arc<Vec<u8>> = if !self.calls.is_empty() && self.calls.len() == self.total_reads {
             let mut bits = vec![0u8; self.calls.len().div_ceil(8)];
             for (rid, &c) in self.calls.iter().enumerate() {
@@ -965,7 +1099,7 @@ impl Replay {
         } else {
             Arc::new(Vec::new())
         };
-        if let Some(mem_batches) = self.mem_batches.clone() {
+        if let (Some(mem_batches), Some(quals)) = (self.mem_batches.clone(), quals.clone()) {
             let mut base_offsets = Vec::with_capacity(mem_batches.len());
             let mut acc = 0usize;
             for &(count, _) in mem_batches.iter() {
@@ -1016,12 +1150,18 @@ impl Replay {
         let (tx, rx) = crossbeam_channel::bounded(8);
         let thread = std::thread::spawn(move || -> Result<()> {
             let mut base_id = 0usize;
+            let disk = disk_quals.as_ref();
+            let mut file = disk.map(|locations| locations.open()).transpose()?;
+            let mut buffer = Vec::new();
             for (batch_idx, mut batch) in rx_in.into_iter().enumerate() {
                 let count = batch.len();
                 if need_qual.is_empty() || any_bit_set(&need_qual, base_id, count) {
-                    let blob = quals
-                        .get(batch_idx)
-                        .context("missing compressed quality batch")?;
+                    let blob = if let Some(quals) = quals.as_ref() {
+                        quals.get(batch_idx).context("missing compressed quality batch")?.as_slice()
+                    } else {
+                        disk.context("missing on-disk quality cache")?
+                            .read(file.as_mut().context("missing quality file")?, batch_idx, &mut buffer)?
+                    };
                     let qs = decode_quals_selected(
                         blob,
                         count,
@@ -1136,6 +1276,35 @@ impl Replay {
                 });
                 return (rx, thread);
             }
+        }
+
+        if let Some(qualities) = self.disk_quals.clone().filter(|_| !need_qual.is_empty()) {
+            let offsets = self.batch_file_offsets.clone();
+            let (rx_in, reader) = self.batches_lazy_selected(need_qual.clone());
+            let (tx, rx) = crossbeam_channel::bounded(8);
+            let thread = std::thread::spawn(move || -> Result<()> {
+                let mut file = qualities.open()?;
+                let mut buffer = Vec::new();
+                for mut batch in rx_in {
+                    if let Some((rid, _)) = batch.items.first() {
+                        let index = offsets.partition_point(|&(_, first, _)| first <= *rid);
+                        let batch_index = index.checked_sub(1).context("missing cached sequence batch")?;
+                        let (_, first, count) = offsets[batch_index];
+                        let blob = qualities.read(&mut file, batch_index, &mut buffer)?;
+                        let mut decoded = decode_quals_selected(blob, count, Some((&need_qual, first)))?;
+                        for (ordinal, entry) in &mut batch.items {
+                            let local = ordinal.checked_sub(first).context("quality batch starts after its read")?;
+                            entry.rec.qual = decoded.get_mut(local)
+                                .context("quality cache has other record boundaries")?.take();
+                        }
+                    }
+                    if tx.send(batch).is_err() {
+                        return Ok(());
+                    }
+                }
+                reader.join().expect("cache reader panicked")
+            });
+            return (rx, thread);
         }
 
         let (rx_in, reader) = self.batches_with_quals();
@@ -1497,6 +1666,7 @@ impl Replay {
             },
             sequence_bytes: self.sequence_bytes,
             final_output_input_passes,
+            disk_quality_bytes: self.disk_quals.as_ref().map(|locations| locations.bytes),
             reclassified_reads: self.reclassified_reads.clone(),
         })
     }
@@ -1504,6 +1674,9 @@ impl Replay {
     /// Called only after successful final output/report writing. Failed caches remain inspectable.
     pub fn remove(self) -> Result<()> {
         if self.defer_remove {
+            if self.disk_quals.is_some() {
+                std::fs::remove_file(self.dir.join(quality_disk::NAME))?;
+            }
             return Ok(());
         }
         Self::remove_dir(&self.dir)
@@ -1516,7 +1689,21 @@ pub fn source_batches(
     crossbeam_channel::Receiver<Vec<Entry>>,
     std::thread::JoinHandle<Result<()>>,
 ) {
-    let (original, reader) = read_batches(inputs);
+    source_batches_with_qualities(inputs, true)
+}
+
+fn source_batches_with_qualities(
+    inputs: &[PathBuf],
+    qualities: bool,
+) -> (
+    crossbeam_channel::Receiver<Vec<Entry>>,
+    std::thread::JoinHandle<Result<()>>,
+) {
+    let (original, reader) = if qualities {
+        read_batches(inputs)
+    } else {
+        read_sequence_batches(inputs)
+    };
     let (tx, rx) = crossbeam_channel::bounded(1);
     let thread = std::thread::spawn(move || -> Result<()> {
         for batch in original {
@@ -1843,6 +2030,60 @@ mod tests {
         assert!(no_quals.is_in_memory() && !no_quals.has_qual_cache());
         assert_eq!(read(&no_quals), read(&in_ram));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn disk_quality_replay_restores_selected_records_across_batch_boundaries() {
+        use crate::recruit::Call;
+        let root = std::env::temp_dir().join(format!("ovasm-disk-qualities-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("cache");
+        let mut replay = Replay::new(&dir).unwrap();
+        let mut writer = quality_disk::Writer::create(&dir, 1 << 20).unwrap();
+        let mut all = Vec::new();
+        for number in 0..9 {
+            all.push(Entry {
+                rec: Rec {
+                    id: format!("read-{number}").into_bytes(),
+                    seq: b"ACGTACGTA".to_vec(),
+                    qual: (number != 8).then(|| vec![b'!' + number; 9]),
+                },
+                packed: None,
+                len: 9,
+            });
+        }
+        for batch in all.chunks(3) {
+            replay.store(batch).unwrap();
+            if crate::pipeline::free_bytes(&dir)
+                .is_some_and(|free| free >= crate::pipeline::CACHE_DISK_RESERVE + (1 << 20))
+            {
+                writer.append(&encode_quals(batch).unwrap()).unwrap();
+            } else {
+                writer.discard();
+                replay.discard().unwrap();
+                std::fs::remove_dir(&root).unwrap();
+                return;
+            }
+        }
+        replay.finish().unwrap();
+        replay.disk_quals = Some(Arc::new(writer.finish().unwrap()));
+        replay.calls = (0..9).map(|i| if [1, 7, 8].contains(&i) { Call::Organelle(1) } else { Call::Other }).collect();
+        let (records, reader) = replay.batches_with_quals_selected();
+        let mut seen = 0;
+        let mut actual = Vec::new();
+        for batch in records {
+            seen += batch.skipped_reads + batch.items.len() as u64;
+            for (i, entry) in batch.items {
+                assert_eq!(entry.rec.id, all[i].rec.id);
+                assert_eq!(entry.rec.qual, all[i].rec.qual);
+                actual.push(i);
+            }
+        }
+        reader.join().unwrap().unwrap();
+        assert_eq!(seen, 9);
+        assert_eq!(actual, [1, 7, 8]);
+        replay.remove().unwrap();
+        std::fs::remove_dir(&root).unwrap();
     }
 
     #[test]

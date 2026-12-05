@@ -11,6 +11,7 @@ mod auto_route;
 mod assembly_report;
 mod assess;
 mod bait;
+mod bgzf;
 mod chromosomes;
 mod close;
 mod components;
@@ -1356,6 +1357,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
     let mut depth_reference: std::collections::BTreeMap<String, PathBuf> = Default::default();
     let mut shared_depth_gate: Option<std::sync::Arc<crate::seedfree::DepthGate>> = None;
     let mut shared_replay: Option<std::sync::Arc<std::sync::Mutex<Option<crate::replay::Replay>>>> = None;
+    let mut automatic_replay_failed = false;
     if args.read_set == pipeline::ReadSet::WholeGenome
         && args.recruit != pipeline::RecruitBy::Discover
     {
@@ -1400,8 +1402,21 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
                 if let Some(dir) = cache_dir {
                     // placeholder qualities (`--no-restore-qualities` below) want none cached
                     let quals = !(args.placeholder_qualities && !args.keep_recruit_qualities);
-                    let (r, s, st) = replay::Replay::build_with_gate_sketch_for(&dir, &args.reads, quals)?;
-                    (Some(r), Some(s), Some(st))
+                    let disk_quals = if quals && args.recruit_cache.is_none() {
+                        pipeline::disk_quality_budget(&args.reads, &args.out)?
+                    } else {
+                        None
+                    };
+                    let automatic = args.recruit_cache.is_none();
+                    match replay::Replay::build_with_gate_sketch_for(&dir, &args.reads, quals, disk_quals, automatic) {
+                        Ok((r, s, st)) => (Some(r), Some(s), Some(st)),
+                        Err(error) if error.is::<replay::AutomaticCacheUnavailable>() => {
+                            automatic_replay_failed = true;
+                            eprintln!("[ovasm] automatic replay unavailable ({error:#}); reading the original inputs");
+                            (None, None, None)
+                        }
+                        Err(error) => return Err(error),
+                    }
                 } else {
                     (None, None, None)
                 }
@@ -1596,7 +1611,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
         recruit: args.recruit,
         recruit_depth: args.recruit_depth,
         recruit_cache: args.recruit_cache,
-        auto_recruit_cache: !args.no_recruit_cache,
+        auto_recruit_cache: !args.no_recruit_cache && !automatic_replay_failed,
         // HiFi recruitment in `run` is gated (`find recruit --extend-gate --bootstrap`) unless
         // --no-extend-gate: the 0.2.1 ungated mode ran into the nucleus on species far from the
         // seed library (see docs/release-0.3.0.md).

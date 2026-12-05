@@ -197,23 +197,8 @@ fn parse_bgzf_header(buf: &[u8]) -> Option<(usize, usize)> {
     if buf.len() < 12 + xlen + 8 {
         return None;
     }
-    let mut off = 12;
     let end = 12 + xlen;
-    let mut bsize: Option<usize> = None;
-    while off + 4 <= end {
-        let si1 = buf[off];
-        let si2 = buf[off + 1];
-        let slen = u16::from_le_bytes([buf[off + 2], buf[off + 3]]) as usize;
-        off += 4;
-        if off + slen > end {
-            return None;
-        }
-        if si1 == b'B' && si2 == b'C' && slen == 2 {
-            bsize = Some(u16::from_le_bytes([buf[off], buf[off + 1]]) as usize + 1);
-        }
-        off += slen;
-    }
-    let total = bsize?;
+    let total = crate::bgzf::block_size(buf)?;
     let mut hdr_end = end;
     let flg = buf[3];
     if flg & 0x08 != 0 {

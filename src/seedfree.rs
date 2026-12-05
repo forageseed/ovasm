@@ -1195,7 +1195,7 @@ fn detailed_features(
 impl DepthGate {
     /// Sketch the inputs with `find discover`'s long-read defaults (scale 64, the whole input).
     pub fn long_reads(inputs: &[PathBuf]) -> Result<Self> {
-        Self::long_reads_from(|| crate::recruit::read_batches_bam_sequences(inputs), "inputs")
+        Self::long_reads_from(|| crate::recruit::read_sequence_batches(inputs), "inputs")
     }
 
     /// `long_reads` over the batches `source` gives; it is called once per sketch pass.

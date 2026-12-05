@@ -1016,7 +1016,7 @@ pub(crate) fn for_each_rec(path: &Path, mut f: impl FnMut(Rec)) -> Result<()> {
     if crate::methylation::is_bam_path(path) {
         return crate::methylation::for_each_bam_rec(path, f);
     }
-    let mut parser = needletail::parse_fastx_file(path)
+    let mut parser = open_fastx(path)
         .with_context(|| format!("cannot read {}", path.display()))?;
     while let Some(record) = parser.next() {
         let record = record.with_context(|| format!("malformed record in {}", path.display()))?;
@@ -1041,12 +1041,12 @@ pub const BATCH_BASES: usize = 8 << 20;
 /// in parallel. Their batches are merged round-robin (one batch of each open file in turn), so
 /// the order depends only on the inputs and every result stays reproducible.
 pub fn read_batches(inputs: &[PathBuf]) -> ReadBatches {
-    read_batches_with_bam_quality(inputs, true)
+    read_batches_with_qualities(inputs, true)
 }
 
-/// Sequence-only consumers can skip the exact quality stream of a cached BAM.
-pub(crate) fn read_batches_bam_sequences(inputs: &[PathBuf]) -> ReadBatches {
-    read_batches_with_bam_quality(inputs, false)
+/// Sequence-only passes skip copying qualities, including those of a cached BAM.
+pub(crate) fn read_sequence_batches(inputs: &[PathBuf]) -> ReadBatches {
+    read_batches_with_qualities(inputs, false)
 }
 
 type ReadBatches = (
@@ -1054,7 +1054,7 @@ type ReadBatches = (
     std::thread::JoinHandle<Result<()>>,
 );
 
-fn read_batches_with_bam_quality(inputs: &[PathBuf], bam_quality: bool) -> ReadBatches {
+fn read_batches_with_qualities(inputs: &[PathBuf], qualities: bool) -> ReadBatches {
     let (tx, rx) = crossbeam_channel::bounded::<Vec<Rec>>(8);
     let paths = inputs.to_vec();
     let merger = std::thread::spawn(move || -> Result<()> {
@@ -1062,7 +1062,7 @@ fn read_batches_with_bam_quality(inputs: &[PathBuf], bam_quality: bool) -> ReadB
             .into_iter()
             .map(|path| {
                 let (ftx, frx) = crossbeam_channel::bounded::<Vec<Rec>>(4);
-                (frx, std::thread::spawn(move || read_file(&path, &ftx, bam_quality)))
+                (frx, std::thread::spawn(move || read_file(&path, &ftx, qualities)))
             })
             .collect();
         let mut open = vec![true; files.len()];
@@ -1144,6 +1144,9 @@ struct Inflated {
 
 impl std::io::Read for Inflated {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
         while self.pos == self.buf.len() {
             match self.rx.recv() {
                 Ok(Ok(chunk)) => {
@@ -1161,60 +1164,44 @@ impl std::io::Read for Inflated {
     }
 }
 
-/// The FASTA/FASTQ parser of one input file, as `needletail::parse_fastx_file` gives it, but a
-/// gzip file is inflated on a thread of its own and the parser reads the inflated bytes: the
-/// reader thread spent about 60% of its time inflating (Carex distans, gdb samples of
-/// freeze-1124-v4), and the input passes of the protein seeds, the depth sketch and the final
-/// outputs wait on that one thread. The parser sees the same bytes, so the records are the same.
+/// Inflate on a producer thread so FASTX framing and read work can continue concurrently.
+/// BGZF block boundaries allow parallel inflate; ordinary gzip keeps its serial decoder.
 fn open_fastx(path: &Path) -> Result<Box<dyn needletail::FastxReader>> {
-    use std::io::{Read, Seek};
-    let mut file = File::open(path)?;
-    let mut magic = [0u8; 2];
-    let mut got = 0;
-    while got < 2 {
-        match file.read(&mut magic[got..]) {
-            Ok(0) => break,
-            Ok(n) => got += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.into()),
-        }
+    use std::io::{BufRead, BufReader, Cursor, Read};
+    let mut input = BufReader::with_capacity(1 << 20, File::open(path)?);
+    let prefix = input.fill_buf()?;
+    if !prefix.starts_with(&[0x1f, 0x8b]) {
+        return Ok(needletail::parse_fastx_reader(input)?);
     }
-    file.seek(std::io::SeekFrom::Start(0))?;
-    if got < 2 || magic != [0x1f, 0x8b] {
-        return Ok(needletail::parse_fastx_reader(file)?);
-    }
+    let blocked = crate::bgzf::block_size(prefix).is_some();
     let (tx, rx) = crossbeam_channel::bounded::<std::io::Result<Vec<u8>>>(INFLATE_AHEAD);
     std::thread::spawn(move || {
-        let mut gz = flate2::read::MultiGzDecoder::new(std::io::BufReader::with_capacity(1 << 20, file));
-        loop {
-            let mut chunk = vec![0u8; INFLATE_CHUNK];
-            let (mut filled, mut end, mut failed) = (0, false, None);
-            while filled < chunk.len() {
-                match gz.read(&mut chunk[filled..]) {
-                    Ok(0) => {
-                        end = true;
-                        break;
-                    }
-                    Ok(n) => filled += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => {
-                        failed = Some(e);
-                        break;
-                    }
-                }
-            }
-            if filled > 0 {
-                chunk.truncate(filled);
-                if tx.send(Ok(chunk)).is_err() {
+        let prefix = if blocked {
+            match crate::bgzf::decompress(&mut input, |chunk| tx.send(Ok(chunk)).is_ok()) {
+                Ok(Some(prefix)) => prefix,
+                Ok(None) => return,
+                Err(error) => {
+                    let _ = tx.send(Err(error));
                     return;
                 }
             }
-            if let Some(e) = failed {
-                let _ = tx.send(Err(e));
-                return;
-            }
-            if end {
-                return;
+        } else {
+            Vec::new()
+        };
+        let mut gzip = flate2::read::MultiGzDecoder::new(Cursor::new(prefix).chain(input));
+        loop {
+            let mut chunk = Vec::with_capacity(INFLATE_CHUNK);
+            match gzip.by_ref().take(INFLATE_CHUNK as u64).read_to_end(&mut chunk) {
+                Ok(0) => return,
+                Ok(_) => {
+                    if tx.send(Ok(chunk)).is_err() {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(error));
+                    return;
+                }
             }
         }
     });
@@ -1226,10 +1213,10 @@ fn open_fastx(path: &Path) -> Result<Box<dyn needletail::FastxReader>> {
 fn read_file(
     path: &Path,
     tx: &crossbeam_channel::Sender<Vec<Rec>>,
-    bam_quality: bool,
+    qualities: bool,
 ) -> Result<()> {
     if crate::methylation::is_bam_path(path) {
-        return crate::methylation::stream_bam_file(path, BATCH_BASES, tx, bam_quality);
+        return crate::methylation::stream_bam_file(path, BATCH_BASES, tx, qualities);
     }
     let mut parser = open_fastx(path)
         .with_context(|| format!("cannot read {}", path.display()))?;
@@ -1241,7 +1228,7 @@ fn read_file(
         bases += record.num_bases();
         reads += 1;
         let mut seq = record.seq().into_owned();
-        let mut qual = record.qual().map(<[u8]>::to_vec);
+        let mut qual = if qualities { record.qual().map(<[u8]>::to_vec) } else { None };
         if let Some(c) = adapter_start(&seq) {
             if c < ADAPTER_KEEP_MIN {
                 dropped += 1;
@@ -3661,7 +3648,7 @@ fn build_gate(
                 DepthGate::long_reads_from_sketch(s, || cache.sequences(), "first pass and recruitment cache")?
             }
             (None, Some(s)) => {
-                DepthGate::long_reads_from_sketch(s, || read_batches_bam_sequences(&cfg.inputs), "first pass and inputs")?
+                DepthGate::long_reads_from_sketch(s, || read_sequence_batches(&cfg.inputs), "first pass and inputs")?
             }
             (Some(cache), None) => DepthGate::long_reads_from(|| cache.sequences(), "recruitment cache")?,
             (None, None) => DepthGate::long_reads(&cfg.inputs)?,

@@ -44,7 +44,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::panel::{self, ClassReport, Panel, PanelParams};
-use crate::recruit::{peak_rss_mb, read_batches, read_batches_bam_sequences, Rec};
+use crate::recruit::{peak_rss_mb, read_batches, read_sequence_batches, Rec};
 use crate::seedfree::{depth_peaks, DepthGate, GateReport};
 
 pub const ORGANELLES: [&str; 2] = ["mitochondrion", "plastid"];
@@ -579,6 +579,61 @@ fn picked_from_cache(
         );
     }
     reader.join().expect("reader thread panicked")
+}
+
+/// In a streaming run, keep the exact pass-3 records eligible for pass 4. The temporary
+/// replay never supplies whole-read seed recovery or any subsequent recruitment scan.
+struct SeedReadReplay {
+    cache: Option<crate::replay::Replay>,
+    limit: u64,
+}
+
+impl SeedReadReplay {
+    fn open(out: &Path) -> Option<Self> {
+        let free = crate::pipeline::free_bytes(out)?;
+        let budget = free.checked_sub(crate::pipeline::CACHE_DISK_RESERVE)?;
+        let limit = budget.min(2 << 30);
+        if limit < 64 << 20 {
+            return None;
+        }
+        let directory = out.join(".candidate-read-cache");
+        let cache = crate::replay::Replay::new(&directory).ok()?;
+        Some(Self { cache: Some(cache), limit })
+    }
+
+    fn store(&mut self, records: &[crate::replay::Entry]) {
+        if let Some(cache) = &mut self.cache {
+            if let Err(error) = cache.store_with_limit(records, self.limit) {
+                eprintln!("[ovasm] protein seed replay stopped ({error:#}); pass 4 will read original input");
+                self.discard();
+            }
+        }
+    }
+
+    fn discard(&mut self) {
+        if let Some(cache) = self.cache.take() {
+            let dir = cache.dir().to_path_buf();
+            if let Err(error) = cache.discard() {
+                eprintln!("[ovasm] could not remove candidate read cache {}: {error:#}", dir.display());
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Option<&crate::replay::Replay> {
+        if let Some(cache) = &mut self.cache {
+            if let Err(error) = cache.finish() {
+                eprintln!("[ovasm] protein seed replay incomplete ({error:#}); pass 4 will read original input");
+                self.discard();
+            }
+        }
+        self.cache.as_ref()
+    }
+}
+
+impl Drop for SeedReadReplay {
+    fn drop(&mut self) {
+        self.discard();
+    }
 }
 
 /// A read's class: the organelle of at least `min` of its gene stretches and more than the other's.
@@ -1617,7 +1672,7 @@ pub fn run_with_gate_and_replay(
             gate
         }
         (None, Some(cache), None) => DepthGate::long_reads_from(|| cache.sequences(), "shared cache")?,
-        (None, None, Some(s)) => DepthGate::long_reads_from_sketch(s, || read_batches_bam_sequences(inputs), "inputs and sketch")?,
+        (None, None, Some(s)) => DepthGate::long_reads_from_sketch(s, || read_sequence_batches(inputs), "inputs and sketch")?,
         (None, None, None) => DepthGate::long_reads(inputs)?,
     };
     match (p.nuclear_depth, p.genome_size) {
@@ -1656,6 +1711,17 @@ pub fn run_with_gate_and_replay(
     let mut liked: Vec<(u64, f64, u64)> = Vec::new();
     let mut p2_reservoir = ConservedMtReservoir::default();
     let mut reads = 0u64;
+    let mut stream_candidates = if replay.is_none()
+        && !retry_at_new_depth
+        && p.sample_order == SampleOrder::Legacy
+        && gate.report.nuclear_peak_shape_supported
+        && gate.report.nuclear_depth_warning.is_none()
+        && !inputs.iter().any(|p| crate::methylation::is_bam_path(p))
+    {
+        SeedReadReplay::open(out_dir)
+    } else {
+        None
+    };
     if let (Some(cache), Some(candidates)) = (replay, gate_candidates.take()) {
         // The gate's nuclear pass looked at every read's sampled depths already: the
         // organelle-like reads are those of its candidates that are deep at the threshold it
@@ -1731,32 +1797,40 @@ pub fn run_with_gate_and_replay(
         }
         reader.join().expect("reader thread panicked")?;
     } else {
-        let (rx, reader) = read_batches_bam_sequences(inputs);
+        let (rx, reader) = read_sequence_batches(inputs);
         for batch in rx {
             let first = reads;
             reads += batch.len() as u64;
-            let found: Vec<((u64, f64, u64), Option<ConservedMtCandidate>)> = batch
-                .par_iter()
+            let keep_records = stream_candidates.as_ref().is_some_and(|r| r.cache.is_some());
+            let found: Vec<_> = batch
+                .into_par_iter()
                 .enumerate()
-                .filter_map(|(i, r)| {
-                    let d = gate.profile(&r.seq)?;
-                    if !d.organelle_like {
+                .filter_map(|(i, rec)| {
+                    let depth = gate.profile(&rec.seq)?;
+                    if !depth.organelle_like {
                         return None;
                     }
                     let ord = first + i as u64;
                     let p2 = if collect_p2 && !conserved_mt.is_empty() {
-                        collect_conserved_mt_candidate(ord, d.median, r, &conserved_mt, &pt_set)
+                        collect_conserved_mt_candidate(ord, depth.median, &rec, &conserved_mt, &pt_set)
                     } else {
                         None
                     };
-                    Some(((ord, d.median, r.seq.len() as u64), p2))
+                    let len = rec.seq.len();
+                    let entry = keep_records.then_some(crate::replay::Entry { rec, packed: None, len });
+                    Some(((ord, depth.median, len as u64), p2, entry))
                 })
                 .collect();
-            for (item, p2) in found {
+            let mut candidates = Vec::new();
+            for (item, p2, entry) in found {
                 if let Some(cand) = p2 {
                     p2_reservoir.offer(item.1, cand);
                 }
                 liked.push(item);
+                candidates.extend(entry);
+            }
+            if let Some(cache) = &mut stream_candidates {
+                cache.store(&candidates);
             }
         }
         reader.join().expect("reader thread panicked")?;
@@ -1797,8 +1871,18 @@ pub fn run_with_gate_and_replay(
         if !picked.is_empty() {
             if let Some(cache) = replay {
                 picked_from_cache(cache, &picked, reads, |mine| scanned.extend(scan_records(mine, panel, p)))?;
+            } else if let Some(cache) = stream_candidates.as_mut().and_then(SeedReadReplay::finish) {
+                anyhow::ensure!(cache.total_reads() == liked.len(), "candidate replay read count mismatch");
+                let subset: FxHashMap<u64, usize> = liked.iter().enumerate().filter_map(|(local, &(original, _, _))| {
+                    picked.get(&original).map(|&cluster| (local as u64, cluster))
+                }).collect();
+                eprintln!(
+                    "[ovasm] protein seeds: pass 4 replaying {} candidates ({} bytes) from {} input records",
+                    liked.len(), cache.written_sequence_bytes(), reads
+                );
+                picked_from_cache(cache, &subset, liked.len() as u64, |mine| scanned.extend(scan_records(mine, panel, p)))?;
             } else {
-                let (rx, reader) = read_batches_bam_sequences(inputs);
+                let (rx, reader) = read_sequence_batches(inputs);
                 let mut ordinal = 0u64;
                 for batch in rx {
                     let first = ordinal;
@@ -1812,6 +1896,7 @@ pub fn run_with_gate_and_replay(
             }
         }
     }
+    drop(stream_candidates);
     stages.push(pass4_guard.finish());
     let judge_guard = crate::metrics::StageGuard::start("cluster_judge_and_emit");
     let mut stable_reports = stable_reports.into_iter();
@@ -2263,7 +2348,7 @@ fn scan_whole_read_hits(
     };
     let (rx, reader) = match replay {
         Some(cache) => cache.sequences(),
-        None => read_batches_bam_sequences(inputs),
+        None => read_sequence_batches(inputs),
     };
     for batch in rx {
         reads += batch.len() as u64;

@@ -1226,10 +1226,9 @@ impl<R: std::io::Read> std::io::Read for CountingReader<R> {
 }
 
 /// Sample the leading records of a large `.gz` FASTA/FASTQ to project `sequence.bin` size
-/// from the actual encoded-record-to-compressed-byte ratio (`1.25x` safety margin, capped
-/// by `static_cap`). Returns `None` on tiny/unreadable/non-gzip inputs so `cache_estimate`
-/// falls back to `static_cap`.
-fn sample_gz_cache_estimate(path: &Path, file_size: u64, static_cap: u64) -> Option<u64> {
+/// from the actual encoded-record-to-compressed-byte ratio, with a 25% safety margin when
+/// extrapolating. Very compressible input can expand to a cache larger than the gzip file.
+fn sample_gz_cache_estimate(path: &Path, file_size: u64) -> Option<u64> {
     const SAMPLE_COMPRESSED_BYTES: u64 = 512 * 1024;
     const MIN_SAMPLE_RECORDS: u64 = 16;
     const MIN_COMPRESSED_FOR_PROJECTION: u64 = 64 * 1024;
@@ -1265,13 +1264,13 @@ fn sample_gz_cache_estimate(path: &Path, file_size: u64, static_cap: u64) -> Opt
     }
     if eof {
         let overhead = 8 * (records / 256 + 4);
-        return Some(encoded_bytes.saturating_add(overhead).min(static_cap));
+        return Some(encoded_bytes.saturating_add(overhead));
     }
     if compressed_read < MIN_COMPRESSED_FOR_PROJECTION {
         return None;
     }
     let projected = ((encoded_bytes as f64) * (file_size as f64 / compressed_read as f64) * 1.25).ceil() as u64;
-    Some(projected.min(static_cap))
+    Some(projected)
 }
 
 fn cache_estimate(reads: &[PathBuf], read_type: ReadType) -> Result<u64> {
@@ -1280,17 +1279,19 @@ fn cache_estimate(reads: &[PathBuf], read_type: ReadType) -> Result<u64> {
         let size = fs::metadata(r)
             .with_context(|| format!("cannot read {}", r.display()))?
             .len();
-        let gz = r.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz"));
-        let static_cap = match (read_type, gz) {
+        let gz = r.extension().is_some_and(|e| {
+            ["gz", "bgz", "bgzf"].iter().any(|suffix| e.eq_ignore_ascii_case(suffix))
+        });
+        let fallback = match (read_type, gz) {
             (ReadType::Hifi, true) => size,
             (ReadType::Hifi, false) => size / 2,
             (ReadType::Sr, true) => size.saturating_mul(14) / 10,
             (ReadType::Sr, false) => size,
         };
-        let est = if gz && size >= 1_000_000 {
-            sample_gz_cache_estimate(r, size, static_cap).unwrap_or(static_cap)
+        let est = if gz {
+            sample_gz_cache_estimate(r, size).unwrap_or(fallback)
         } else {
-            static_cap
+            fallback
         };
         bytes = bytes.saturating_add(est);
     }
@@ -1342,17 +1343,32 @@ pub(crate) fn free_bytes(_: &Path) -> Option<u64> {
     None
 }
 
-/// Where `run` caches the reads for recruitment when no --recruit-cache is given: in
-/// `<recruit_dir>/input-cache`, when the disk of `out` keeps at least as much again (and 20 GB)
-/// free besides it; `None` otherwise, and the passes read the input files instead. The cache
-/// saves every pass after the first, and the depth sketch's two, a decompression of the input
-/// (Nipponbare's 28.6 GB, read from a busy disk: 5,462 s for the first pass and the sketch).
-/// Whether a recruitment cache of `need` bytes fits a disk with `free` bytes free
-/// (`default_recruit_cache`): it must leave at least as much again, and 20 GB, besides it.
+/// Space reserved for the rest of the run on a filesystem holding an automatic read cache.
+pub(crate) const CACHE_DISK_RESERVE: u64 = 20_000_000_000;
+
 fn cache_fits(need: u64, free: Option<u64>) -> bool {
-    free.is_some_and(|f| f >= need.saturating_add(need.max(20_000_000_000)))
+    free.and_then(|bytes| bytes.checked_sub(CACHE_DISK_RESERVE))
+        .is_some_and(|available| need <= available)
 }
 
+/// Qualities may use a sidecar when there is room for the sequence replay, the input's
+/// compressed size again, and the assembly reserve. Projects with tighter disks use the usual
+/// original-input quality pass.
+pub(crate) fn disk_quality_budget(reads: &[PathBuf], out: &Path) -> Result<Option<u64>> {
+    let mut input_bytes = 0u64;
+    for path in reads {
+        if !path.extension().is_some_and(|e| {
+            ["gz", "bgz", "bgzf"].iter().any(|suffix| e.eq_ignore_ascii_case(suffix))
+        }) {
+            return Ok(None);
+        }
+        input_bytes = input_bytes.saturating_add(fs::metadata(path)?.len());
+    }
+    let requested = cache_estimate(reads, ReadType::Hifi)?.saturating_add(input_bytes);
+    Ok((input_bytes >= 1_000_000_000 && cache_fits(requested, free_bytes(out))).then_some(input_bytes))
+}
+
+/// Store the lossless recruitment replay beside the run when it fits with space for assembly.
 pub(crate) fn default_recruit_cache(
     reads: &[PathBuf],
     read_type: ReadType,
@@ -1364,7 +1380,7 @@ pub(crate) fn default_recruit_cache(
     let gb = |b: u64| b as f64 / 1e9;
     if !cache_fits(need, free) {
         log(&format!(
-            "not caching the reads for recruitment ({} free, up to {:.1} GB needed); \
+            "not caching the reads for recruitment ({} free, estimated {:.1} GB needed plus 20 GB reserved); \
              every pass reads the input files",
             free.map_or("unknown space".to_string(), |f| format!("{:.1} GB", gb(f))),
             gb(need)
@@ -1379,7 +1395,7 @@ pub(crate) fn default_recruit_cache(
     }
     fs::create_dir_all(recruit_dir)?;
     log(&format!(
-        "caching the reads for recruitment in {} (up to {:.1} GB, removed when it is done)",
+        "caching the reads for recruitment in {} (estimated {:.1} GB; removed after the run)",
         dir.display(),
         gb(need)
     ));
@@ -8613,13 +8629,15 @@ mod tests {
     }
 
     #[test]
-    fn the_recruitment_cache_leaves_its_size_again_and_20_gb_free() {
+    fn the_recruitment_cache_reserves_twenty_gb() {
         const GB: u64 = 1_000_000_000;
         assert!(!cache_fits(0, None), "unknown free space: no cache");
         assert!(cache_fits(0, Some(20 * GB)));
         assert!(!cache_fits(0, Some(19 * GB)), "a small input still needs 20 GB besides it");
-        assert!(cache_fits(30 * GB, Some(60 * GB)), "as much again");
-        assert!(!cache_fits(30 * GB, Some(59 * GB)));
+        assert!(cache_fits(57 * GB, Some(79 * GB)));
+        assert!(cache_fits(57 * GB, Some(77 * GB)));
+        assert!(!cache_fits(57 * GB, Some(77 * GB - 1)));
+        assert!(!cache_fits(u64::MAX, Some(u64::MAX)));
         assert!(cache_fits(10 * GB, Some(30 * GB)), "and 20 GB besides it");
         assert!(!cache_fits(10 * GB, Some(29 * GB)));
     }
@@ -8644,8 +8662,7 @@ mod tests {
         assert!(sr_gz >= 12_600, "must cover 1.26x short-read gz ratio");
         assert_eq!(cache_estimate(std::slice::from_ref(&fq), ReadType::Sr).unwrap(), 10_000);
 
-        // With 1.0x (HiFi) and 1.4x (SR) plus cache_fits (need + max(need, 20 GB)),
-        // an accepted run never falls short of actual peak cache + 20 GB headroom.
+        // Check the reserve against two measured sequence-to-input ratios.
         const GB: u64 = 1_000_000_000;
         let hifi_actual = 19_400_000_000u64; // 0.97x of 20.0 GB gz
         let hifi_est = 20 * GB;
@@ -8654,7 +8671,7 @@ mod tests {
 
         let sr_actual = 3_760_000_000u64; // 1.26x of 2.98 GB gz
         let sr_est = 2_980_000_000u64 * 14 / 10;
-        let min_free_sr = sr_est + sr_est.max(20 * GB);
+        let min_free_sr = sr_est + 20 * GB;
         assert!(cache_fits(sr_est, Some(min_free_sr)));
         assert!(min_free_sr - sr_actual >= 20 * GB);
 
@@ -8713,7 +8730,7 @@ mod tests {
         let scaled_need = est + 10;
         assert!(cache_fits(scaled_need, Some(scaled_free)));
 
-        // Non-gzip file >= 1 MB safely falls back to static_cap = file_size.
+        // A non-gzip file named .gz still falls back to the static estimate.
         fs::write(&fake_gz, vec![b'X'; 1_050_000]).unwrap();
         assert_eq!(
             cache_estimate(std::slice::from_ref(&fake_gz), ReadType::Hifi).unwrap(),
