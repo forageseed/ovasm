@@ -39,15 +39,15 @@ OVASM 直接从未经分选的全基因组测序文库中招募细胞器读段�
 
 ## 安装
 
-**1.2.0** 三平台预编译包位于 [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.0)。
+**1.2.1** 三平台预编译包位于 [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.1)。
 
 - **Windows x86_64（静态链接 CRT，免装运行库）：** 下载
-  [ZIP 包](https://github.com/forageseed/ovasm/releases/download/v1.2.0/ovasm-v1.2.0-windows-x86_64.zip)，
+  [ZIP 包](https://github.com/forageseed/ovasm/releases/download/v1.2.1/ovasm-v1.2.1-windows-x86_64.zip)，
   解压后双击 `install.cmd`，重新打开终端即可使用。
 - **Linux x86_64（glibc 2.34 及以上）与 macOS（Apple Silicon `arm64` / Intel `x86_64`）：**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/forageseed/ovasm/v1.2.0/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/forageseed/ovasm/v1.2.1/scripts/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ovasm --version
 ```
@@ -188,6 +188,7 @@ OVASM 完成了全部 **101 份陆生植物文库**的组装，峰值内存中�
 
 ## 版本历史
 
+- **[1.2.1](docs/release-1.2.1.md)** — BGZF 并行解压、无损质量分块盘缓存与有界候选读段回放、植物与真菌 ULI-PCR 嵌合裁剪修复（*Phlegmacium*、*Picea*、*Pinus*、*Schoenoplectus*）、水稻泛图叶绿体溢入消除与容器/Conda 打包支持。
 - **[1.2.0](docs/release-1.2.0.md)** — `ovasm run auto` 全自动平台/谱系调度、单次扫描 `modBAM` 解码、跨界细菌防污染竞争（`seeddb/full-eukaryota.ovseed`、`--ovseed-compete-kingdoms`）、混池单倍型分相（`--phasing`）、`organelle.unresolved.gfa` 保留、苔藓全目标深度一致性净度修复、同长度类缺口抛光与三平台 GitHub Actions 自动编译发布。
 - **[1.1.0](docs/release-1.1.0.md)** — 植物细胞器 `5mC`/`6mA` 甲基化分析与表观 NUMT/NUPT 分离（`check methylation` 及 `run hifi`/`run ont` modBAM 支持）、原生 ONT R10 Simplex 相位重叠自纠错、叶绿体标准 `LSC-IRb-SSC-IRa` 定向及群体/浅深度修复。
 - **[1.0.0](docs/release-1.0.0.md)** — 物种泛图重建 v4（`pan reconstruct` 双层证据输出）与千样本群体汇总引擎（`pan cohort`）。

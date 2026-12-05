@@ -1,14 +1,14 @@
-# Prebuilt installation (1.2.0)
+# Prebuilt installation (1.2.1)
 
-[Download the release](https://github.com/forageseed/ovasm/releases/tag/v1.2.0).
+[Download the release](https://github.com/forageseed/ovasm/releases/tag/v1.2.1).
 These packages contain the executable and built-in seed references. Building from
 source, installing Rust/C compilers and administrator permission are unnecessary.
 
 ## Windows x86_64
 
-1. Download `ovasm-v1.2.0-windows-x86_64.zip` and extract it completely.
+1. Download `ovasm-v1.2.1-windows-x86_64.zip` and extract it completely.
 2. Double-click `install.cmd` in the extracted folder.
-3. Open a new terminal and run `ovasm --version` (expected: `ovasm 1.2.0`).
+3. Open a new terminal and run `ovasm --version` (expected: `ovasm 1.2.1`).
 
 The installer checks the executable against the packaged SHA-256 manifest,
 copies it to `%LOCALAPPDATA%\Programs\ovasm` and adds that directory to the
@@ -27,12 +27,12 @@ skips all persistent user PATH changes. Uninstall by removing the installed
 
 ## Linux x86_64 and macOS (Apple Silicon / Intel)
 
-- **Linux x86_64:** requires glibc >=2.34; built on Ubuntu 24.04 (`ovasm-v1.2.0-linux-x86_64.tar.gz`).
-- **macOS:** native `arm64` Apple Silicon (`ovasm-v1.2.0-macos-aarch64.tar.gz`) and `x86_64` Intel (`ovasm-v1.2.0-macos-x86_64.tar.gz`), linking only system libraries.
+- **Linux x86_64:** requires glibc >=2.34; built on Ubuntu 24.04 (`ovasm-v1.2.1-linux-x86_64.tar.gz`).
+- **macOS:** native `arm64` Apple Silicon (`ovasm-v1.2.1-macos-aarch64.tar.gz`) and `x86_64` Intel (`ovasm-v1.2.1-macos-x86_64.tar.gz`), linking only system libraries.
 - **No external runtime dependencies:** no graph-kernel C compiler or zlib development headers are needed.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/forageseed/ovasm/v1.2.0/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/forageseed/ovasm/v1.2.1/scripts/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ovasm --version
 ```
@@ -44,7 +44,7 @@ invokes a compiler. To use a different location or an already-downloaded package
 
 ```sh
 sh scripts/install.sh --bin-dir /path/to/my/bin \
-  --archive /path/to/ovasm-v1.2.0-linux-x86_64.tar.gz \
+  --archive /path/to/ovasm-v1.2.1-linux-x86_64.tar.gz \
   --checksums /path/to/SHA256SUMS
 ```
 
@@ -71,8 +71,8 @@ executable. The seed package is also available inside both containers at
 
 ```sh
 apptainer build --fakeroot --build-arg ovasm_binary=/absolute/path/to/ovasm \
-  ovasm-v1.2.0-linux-x86_64.sif ovasm.def
-apptainer run ovasm-v1.2.0-linux-x86_64.sif --version
+  ovasm-v1.2.1-linux-x86_64.sif ovasm.def
+apptainer run ovasm-v1.2.1-linux-x86_64.sif --version
 ```
 
 ## Platform scope

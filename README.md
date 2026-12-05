@@ -39,15 +39,15 @@ It ships as **one self-contained Rust executable** with zero external runtime de
 
 ## Install
 
-Precompiled builds of **1.2.0** are on the [release page](https://github.com/forageseed/ovasm/releases/tag/v1.2.0).
+Precompiled builds of **1.2.1** are on the [release page](https://github.com/forageseed/ovasm/releases/tag/v1.2.1).
 
 - **Windows x86_64 (statically linked CRT):** download the
-  [ZIP](https://github.com/forageseed/ovasm/releases/download/v1.2.0/ovasm-v1.2.0-windows-x86_64.zip),
+  [ZIP](https://github.com/forageseed/ovasm/releases/download/v1.2.1/ovasm-v1.2.1-windows-x86_64.zip),
   extract it, double-click `install.cmd` and open a new terminal.
 - **Linux x86_64 (glibc 2.34+) & macOS (Apple Silicon `arm64` / Intel `x86_64`):**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/forageseed/ovasm/v1.2.0/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/forageseed/ovasm/v1.2.1/scripts/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ovasm --version
 ```
@@ -193,6 +193,7 @@ The methylation benchmark evaluated **30 native modBAM datasets** spanning plant
 
 ## Release History
 
+- **[1.2.1](docs/release-1.2.1.md)** — Parallel BGZF decompression, lossless on-disk quality staging & bounded candidate replay, plant/fungal ULI-PCR chimera rescue fixes (*Phlegmacium*, *Picea*, *Pinus*, *Schoenoplectus*), rice pan-genome plastid spillover elimination, and container/conda packaging.
 - **[1.2.0](docs/release-1.2.0.md)** — Automatic platform & lineage dispatch (`ovasm run auto`), single-pass modBAM decode, cross-kingdom bacterial guard (`seeddb/full-eukaryota.ovseed`, `--ovseed-compete-kingdoms`), pooled haplotype phasing (`--phasing`), `organelle.unresolved.gfa`, bryophyte leftover-recruitment purity fix, length-class gap polishing, and 3-platform CI builds (Windows, Linux, macOS).
 - **[1.1.0](docs/release-1.1.0.md)** — Plant organelle `5mC`/`6mA` methylation & epigenetic NUMT/NUPT separation (`check methylation`, `run hifi`/`run ont` modBAMs), native ONT R10 Simplex phased overlap error correction, canonical `LSC-IRb-SSC-IRa` plastid layout and cohort/low-depth fixes.
 - **[1.0.0](docs/release-1.0.0.md)** — Species pan-graph reconstruction v4 (`pan reconstruct` two-layer output) and thousand-sample `pan cohort` engine.
