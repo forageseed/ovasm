@@ -1084,6 +1084,9 @@ impl Attempts for GraphAttempts<'_> {
         if self.rescued_repeat_copies {
             linearize = linearize.arg("--rescued-repeat-copies");
         }
+        if self.read_type == ReadType::Hifi && self.filter.is_some_and(|f| f.organelle == "plastid") {
+            linearize = linearize.arg("--plastid-ir-flow");
+        }
         linearize.run()?;
         let linearize_seconds = t_lin.elapsed().as_secs_f64();
         let linearization = read_json(&d.join("linearization.json"))?;

@@ -2420,6 +2420,9 @@ struct LinearizeArgs {
     /// Internal policy for a graph-end add-back retry.
     #[arg(long, hide = true)]
     rescued_repeat_copies: bool,
+    /// Resolve reciprocal plastid IR flow from HiFi graph evidence.
+    #[arg(long, hide = true)]
+    plastid_ir_flow: bool,
 }
 
 fn linearize(args: LinearizeArgs) -> Result<()> {
@@ -2441,6 +2444,7 @@ fn linearize(args: LinearizeArgs) -> Result<()> {
         args.phases.as_deref(),
         args.out_candidate_fasta.as_deref(),
         args.rescued_repeat_copies,
+        args.plastid_ir_flow,
     )?;
     eprintln!(
         "[ovasm] {} anchors, {} bridges, {} components, {} candidates; {} molecules{}",

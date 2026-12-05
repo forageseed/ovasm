@@ -38,6 +38,8 @@ use serde_json::Value;
 use crate::evidence::{flip, parse_gfa, Graph, Oriented};
 use crate::kmer::CanonicalKmers;
 
+mod plastid_ir;
+
 #[cfg(test)]
 #[path = "multichrom_diagnostics.rs"]
 mod multichrom_diagnostics;
@@ -3402,7 +3404,7 @@ pub fn run(
     out_partial: Option<&Path>,
     out_json: &Path,
 ) -> Result<LinearizeReport> {
-    run_inner(gfa, evidence, p, out_fasta, out_partial, out_json, None, None, None, false)
+    run_inner(gfa, evidence, p, out_fasta, out_partial, out_json, None, None, None, false, false)
 }
 
 pub fn run_phased(
@@ -3415,8 +3417,9 @@ pub fn run_phased(
     phase_report: Option<&Path>,
     out_candidate: Option<&Path>,
     rescued_repeats: bool,
+    plastid_ir_flow: bool,
 ) -> Result<LinearizeReport> {
-    run_inner(gfa, evidence, p, out_fasta, out_partial, out_json, phase_report, out_candidate, None, rescued_repeats)
+    run_inner(gfa, evidence, p, out_fasta, out_partial, out_json, phase_report, out_candidate, None, rescued_repeats, plastid_ir_flow)
 }
 
 /// `run`, and per component the closed cover `prior` takes among those the reads rank alike
@@ -3431,7 +3434,7 @@ pub(crate) fn run_with_prior(
     out_json: &Path,
     prior: &BridgePrior,
 ) -> Result<LinearizeReport> {
-    run_inner(gfa, evidence, p, out_fasta, out_partial, out_json, None, None, Some(prior), false)
+    run_inner(gfa, evidence, p, out_fasta, out_partial, out_json, None, None, Some(prior), false, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3446,6 +3449,7 @@ fn run_inner(
     out_candidate: Option<&Path>,
     prior: Option<&BridgePrior>,
     rescued_repeats: bool,
+    plastid_ir_flow: bool,
 ) -> Result<LinearizeReport> {
     let stage_guard = crate::metrics::StageGuard::start("linearize");
     let partial_fasta = out_partial.map_or_else(|| partial_fasta_path(out_fasta), Path::to_path_buf);
@@ -4281,10 +4285,41 @@ fn run_inner(
                         .extend(added.iter().map(|(unit, n)| format!("{} x{n}", label(unit))));
                 }
             }
+            if plastid_ir_flow && phase_report.is_none() && !p.master_circle && walks.len() == 1 {
+                if let Some(walk) = plastid_ir::resolve(
+                    &g, &report, &repeat, p.min_reads, &walks[0], best.molecules[0].circular,
+                ) {
+                    if p.max_alternatives > 0 {
+                        rep.alternatives.push(best.clone());
+                    }
+                    let length = spelled_length(&g, &walk, true, &indexed_overlaps)?;
+                    best.molecules[0] = Linearization {
+                        name: None, path: label(&walk), circular: true, length,
+                        bridge_reads: Vec::new(), exit_fractions: Vec::new(), score: 0.0,
+                    };
+                    walks[0] = walk;
+                    best.score = 0.0;
+                    best.weak_bridges = 0;
+                    // Local reads support the edges, but no whole-IR phase is claimed.
+                    best.topological_bridges = 1;
+                    let mut copies = vec![0usize; repeat.len()];
+                    for &(seg, _) in &walks[0] {
+                        copies[seg] += 1;
+                    }
+                    best.copy_deviation = expected.iter().zip(copies)
+                        .filter_map(|(&copy, n)| copy.map(|copy| copy.abs_diff(n))).sum();
+                    best.read_support = component_model.as_ref().and_then(|m| {
+                        let mut budget = scoring_work_budget(comp.len(), 1);
+                        m.score(&walks, &[true], &mut budget)
+                    });
+                    rep.decisive = false;
+                    rep.read_copies_added.push("plastid inverted-repeat flow: two reciprocal arms with read-supported edges".into());
+                }
+            }
             chosen.extend(walks.into_iter().zip(best.molecules.iter().cloned()));
             rep.best = Some(best);
         }
-        rep.alternatives = it.take(p.max_alternatives).map(|(_, c, _)| c).collect();
+        rep.alternatives.extend(it.take(p.max_alternatives.saturating_sub(rep.alternatives.len())).map(|(_, c, _)| c));
         if let Some(prior) = prior {
             if let Some((cover, mut taken)) = prior_cover(&comp, &optional, &br, &frac, &expected, prior, component_model.as_ref()) {
                 let (mut walks, mut report) = cover_report(&cover)?;
