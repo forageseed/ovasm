@@ -1,0 +1,82 @@
+name: Container
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (default: v<Cargo.toml version>)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  container:
+    if: github.repository == 'forageseed/ovasm'
+    runs-on: ubuntu-24.04
+    env:
+      GHCR_IMAGE: ghcr.io/forageseed/ovasm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            tag="${{ inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="v$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          case "$tag" in
+            v*) ;;
+            *) tag="v${tag}" ;;
+          esac
+          version="${tag#v}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and smoke-test Linux image
+        run: |
+          tag="${{ steps.meta.outputs.tag }}"
+          version="${{ steps.meta.outputs.version }}"
+          docker build \
+            --tag "${GHCR_IMAGE}:${tag}" \
+            --tag "${GHCR_IMAGE}:latest" \
+            --label 'org.opencontainers.image.source=https://github.com/forageseed/ovasm' \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${version}" .
+          test "$(docker run --rm "${GHCR_IMAGE}:${tag}" --version)" = "ovasm ${version}"
+          docker run --rm "${GHCR_IMAGE}:${tag}" pan reconstruct --help >/dev/null
+
+      - name: Publish image to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${{ steps.meta.outputs.tag }}"
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "${GHCR_IMAGE}:${tag}"
+          docker push "${GHCR_IMAGE}:latest"
+
+      - name: Publish image to Docker Hub (if configured)
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          tag="${{ steps.meta.outputs.tag }}"
+          if [ -z "${DOCKERHUB_USERNAME:-}" ] || [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "DOCKERHUB_USERNAME/DOCKERHUB_TOKEN secrets are not configured; skipping Docker Hub push."
+            exit 0
+          fi
+          printf '%s\n' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          docker tag "${GHCR_IMAGE}:${tag}" "docker.io/${DOCKERHUB_USERNAME}/ovasm:${tag}"
+          docker tag "${GHCR_IMAGE}:${tag}" "docker.io/${DOCKERHUB_USERNAME}/ovasm:latest"
+          docker push "docker.io/${DOCKERHUB_USERNAME}/ovasm:${tag}"
+          docker push "docker.io/${DOCKERHUB_USERNAME}/ovasm:latest"

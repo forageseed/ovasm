@@ -51,7 +51,7 @@ fn ram_budgets(configured: usize, env_seq_mb: Option<usize>, env_total_mb: Optio
 }
 
 fn trim_heap_after_spill() {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         extern "C" {
             fn malloc_trim(pad: usize) -> std::ffi::c_int;
