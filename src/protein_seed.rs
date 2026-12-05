@@ -1714,7 +1714,7 @@ pub fn run_with_gate_and_replay(
     let mut stream_candidates = if replay.is_none()
         && !retry_at_new_depth
         && p.sample_order == SampleOrder::Legacy
-        && gate.report.nuclear_peak_shape_supported
+        && gate.report.nuclear_peak_shape_supported == Some(true)
         && gate.report.nuclear_depth_warning.is_none()
         && !inputs.iter().any(|p| crate::methylation::is_bam_path(p))
     {

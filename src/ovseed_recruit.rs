@@ -301,7 +301,7 @@ pub(crate) fn bridge_walk_local_mitochondrion(
         let mut all_target_exts: Vec<(usize, (usize, usize))> = Vec::new();
         let mut query_exts: FxHashMap<Vec<u8>, (Vec<u8>, Vec<(usize, usize)>)> = FxHashMap::default();
 
-        let (rx, handle) = recruit::read_batches_bam_sequences(reads);
+        let (rx, handle) = recruit::read_sequence_batches(reads);
         for batch in rx {
             let batch_hits: Vec<_> = batch
                 .into_par_iter()

@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 use crate::evidence::revcomp;
 use crate::kmer::CanonicalKmers;
 use crate::panel::{gene_strands, Panel, PanelParams};
-use crate::recruit::{read_batches_bam_sequences, unit_hash, Rec};
+use crate::recruit::{read_sequence_batches, unit_hash, Rec};
 
 /// k-mer length of the inverted-repeat search.
 const K: usize = 31;
@@ -303,7 +303,7 @@ fn polish_long_ir(
     // Overspanning reads can have too little bait coverage precisely because
     // the draft lost the sequence between their flanks. Sample the original
     // records in balanced file order for a whole-genome run.
-    let (batches, reader) = read_batches_bam_sequences(reads);
+    let (batches, reader) = read_sequence_batches(reads);
     let mut examined = 0;
     'probe: for batch in &batches {
         for read in batch {

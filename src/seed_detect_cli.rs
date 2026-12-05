@@ -543,7 +543,7 @@ fn scan_inputs_until<T: Send>(
                     let (records, reader) = if with_quality {
                         crate::recruit::read_batches(input)
                     } else {
-                        crate::recruit::read_batches_bam_sequences(input)
+                        crate::recruit::read_sequence_batches(input)
                     };
                     let stopped: Result<bool> = (|| {
                         for (ordinal, read) in records.iter().flatten().enumerate() {
