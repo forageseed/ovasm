@@ -153,7 +153,9 @@ fn rotate_to_lsc(seq: &[u8], ir: [(usize, usize); 2]) -> (Vec<u8>, usize, Region
 const MIN_LONG_IR: usize = 30_000;
 const FLANK_BLOCK: usize = 256;
 const FLANK_WORD: usize = 51;
-const MAX_DRAFT_SPAN: usize = 4_500;
+// The nearest read-unique flanks may be separated by several kilobases even
+// after the tandem is collapsed. Only add sequence when a read spans both.
+const MAX_DRAFT_SPAN: usize = 8_192;
 const MIN_INSERTED: usize = 500;
 const MAX_INSERTED: usize = 6_000;
 const MIN_SPANNING_READS: usize = 8;
@@ -696,6 +698,15 @@ mod tests {
 
     #[test]
     fn outer_flanks_restore_a_collapsed_tandem_despite_short_internal_reads() {
+        assert_exterior_flanks_restore_tandem(2_707, 3);
+    }
+
+    #[test]
+    fn exterior_flanks_beyond_the_short_window_still_restore_a_tandem() {
+        assert_exterior_flanks_restore_tandem(5_500, 2);
+    }
+
+    fn assert_exterior_flanks_restore_tandem(unit_bp: usize, copies: usize) {
         let mut lsc = random(41_000, 304);
         let mut ssc = random(2_500, 305);
         lsc[0] = b'A';
@@ -703,12 +714,15 @@ mod tests {
         ssc[0] = b'C';
         *ssc.last_mut().unwrap() = b'C';
         let prefix = random(13_000, 306);
-        let unit = random(2_707, 307);
+        let unit = random(unit_bp, 307);
         let suffix = random(16_000, 308);
         let old_ir = [&prefix[..], &unit, &suffix].concat();
-        let true_ir = [&prefix[..], &unit, &unit, &unit, &suffix].concat();
-        let end = prefix.len() + 3 * unit.len();
-        let fasta = std::env::temp_dir().join(format!("ovasm-ir-tandem-span-{}.fasta", std::process::id()));
+        let true_ir = [&prefix[..], &unit.repeat(copies), &suffix].concat();
+        let end = prefix.len() + copies * unit.len();
+        let fasta = std::env::temp_dir().join(format!(
+            "ovasm-ir-tandem-span-{}-{unit_bp}.fasta",
+            std::process::id()
+        ));
         let mut reads = String::new();
         for i in 0..12 {
             let span = &true_ir[prefix.len() - 950 + i..end + 850 - i];
@@ -727,7 +741,12 @@ mod tests {
         let (sequence, evidence) = repaired.expect("the exterior flanks span the additional tandem copies");
         assert_eq!(sequence, plastome(&lsc, &true_ir, &ssc));
         assert_eq!(evidence.len(), 1);
-        assert_eq!(evidence[0]["inserted_bp_per_copy"], 2 * unit.len());
+        assert_eq!(evidence[0]["inserted_bp_per_copy"], (copies - 1) * unit.len());
+        let span = evidence[0]["draft_ir_end0"].as_u64().unwrap()
+            - evidence[0]["draft_ir_start0"].as_u64().unwrap();
+        if unit_bp > 4_500 {
+            assert!(span > 4_500, "supported exterior window {span} bp");
+        }
         assert!(evidence[0]["repeated_flank_blocks_excluded"].as_u64().unwrap() > 0);
     }
 
