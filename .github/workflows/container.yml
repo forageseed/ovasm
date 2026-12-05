@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 jobs:
@@ -80,3 +80,35 @@ jobs:
           docker tag "${GHCR_IMAGE}:${tag}" "docker.io/${DOCKERHUB_USERNAME}/ovasm:latest"
           docker push "docker.io/${DOCKERHUB_USERNAME}/ovasm:${tag}"
           docker push "docker.io/${DOCKERHUB_USERNAME}/ovasm:latest"
+
+      - name: Build and smoke-test Apptainer .sif
+        run: |
+          tag="${{ steps.meta.outputs.tag }}"
+          version="${{ steps.meta.outputs.version }}"
+          sudo add-apt-repository -y ppa:apptainer/ppa
+          sudo apt-get update
+          sudo apt-get install -y apptainer
+          cid=$(docker create "${GHCR_IMAGE}:${tag}")
+          docker cp "${cid}:/usr/local/bin/ovasm" "$PWD/ovasm-linux-musl"
+          docker rm "$cid"
+          chmod 755 "$PWD/ovasm-linux-musl"
+          sudo apptainer build \
+            --build-arg ovasm_base=alpine:3.21 \
+            --build-arg ovasm_binary="$PWD/ovasm-linux-musl" \
+            "ovasm-${tag}-linux-x86_64.sif" ovasm.def
+          sudo chown "$(id -u):$(id -g)" "ovasm-${tag}-linux-x86_64.sif"
+          test "$(apptainer run "ovasm-${tag}-linux-x86_64.sif" --version)" = "ovasm ${version}"
+          apptainer exec "ovasm-${tag}-linux-x86_64.sif" ovasm pan reconstruct --help >/dev/null
+          LC_ALL=C sha256sum "ovasm-${tag}-linux-x86_64.sif" > "ovasm-${tag}-linux-x86_64.sif.sha256"
+          rm -f "$PWD/ovasm-linux-musl"
+
+      - name: Upload .sif to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${{ steps.meta.outputs.tag }}"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" "ovasm-${tag}-linux-x86_64.sif" "ovasm-${tag}-linux-x86_64.sif.sha256" --clobber
+          else
+            echo "Release ${tag} does not exist yet; skipping .sif upload."
+          fi

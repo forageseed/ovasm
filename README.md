@@ -78,18 +78,22 @@ docker run --rm --user "$(id -u):$(id -g)" \
 
 ### 3. Apptainer / Singularity (`.sif`)
 
-Pull the OCI image from GHCR directly into a `.sif` on HPC clusters (no root needed at runtime):
+Download the prebuilt `.sif` image (~14 MB, self-contained with all built-in seeds) directly from [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.1)—no `docker pull` required on HPC clusters:
+
+```sh
+curl -fsSLO https://github.com/forageseed/ovasm/releases/download/v1.2.1/ovasm-v1.2.1-linux-x86_64.sif
+curl -fsSLO https://github.com/forageseed/ovasm/releases/download/v1.2.1/ovasm-v1.2.1-linux-x86_64.sif.sha256
+sha256sum -c ovasm-v1.2.1-linux-x86_64.sif.sha256
+
+apptainer run --bind "$PWD:/work" ovasm-v1.2.1-linux-x86_64.sif \
+  run auto -i /work/sample.hifi.fq.gz -G all -t 16 -o /work/result
+```
+
+Alternatively pull directly from GHCR or build locally using [ovasm.def](ovasm.def):
 
 ```sh
 apptainer pull ovasm-v1.2.1.sif docker://ghcr.io/forageseed/ovasm:v1.2.1
-
-apptainer exec --bind "$PWD:/work" ovasm-v1.2.1.sif \
-  ovasm run auto -i /work/sample.hifi.fq.gz -G all -t 16 -o /work/result
-```
-
-Or build an offline `.sif` locally from a Linux release executable using [ovasm.def](ovasm.def):
-
-```sh
+# Or build locally from a Linux release binary:
 apptainer build --fakeroot --build-arg ovasm_binary=/absolute/path/to/ovasm \
   ovasm-v1.2.1-linux-x86_64.sif ovasm.def
 ```
@@ -115,6 +119,29 @@ git clone https://github.com/forageseed/ovasm.git
 cd ovasm
 cargo install --path . --locked
 ```
+
+### Mainland China / Restricted-GitHub Installation
+
+When GitHub or Docker Hub (`docker.io`, often timed out in mainland China) is slow or unreachable on compute nodes:
+
+1. **Conda domestic university mirrors (zero GitHub access needed once merged on `conda-forge`):**
+   ```sh
+   conda install -c https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud/conda-forge ovasm
+   # or BFSU mirror:
+   conda install -c https://mirrors.bfsu.edu.cn/anaconda/cloud/conda-forge ovasm
+   ```
+2. **GHCR direct container pull (accessible in mainland networks via edge routing):**
+   ```sh
+   docker pull ghcr.io/forageseed/ovasm:v1.2.1
+   apptainer pull ovasm-v1.2.1.sif docker://ghcr.io/forageseed/ovasm:v1.2.1
+   ```
+3. **Single-file offline transfer (best for isolated HPC nodes):** download `ovasm-v1.2.1-linux-x86_64.tar.gz` (~12 MB) or `ovasm-v1.2.1-linux-x86_64.sif` (~14 MB) together with `SHA256SUMS` / `.sif.sha256` on a connected machine (or verified proxy mirror), `scp` to the cluster, and verify `sha256sum -c` before running—all built-in seeds are compiled inside the binary.
+4. **Source build via Rust China mirror (`rsproxy.cn`):**
+   ```sh
+   export RUSTUP_DIST_SERVER=https://rsproxy.cn
+   export RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+   # Set ~/.cargo/config.toml [source.crates-io] replace-with = "rsproxy-sparse"
+   ```
 
 ---
 

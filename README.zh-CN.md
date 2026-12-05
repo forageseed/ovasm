@@ -78,18 +78,22 @@ docker run --rm --user "$(id -u):$(id -g)" \
 
 ### 3. Apptainer / Singularity（`.sif` 容器）
 
-可在超算/集群节点直接从 GHCR 拉取构建 `.sif`（运行时无需 root 权限）：
+可直接从 [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.1) 下载已构建好的单文件 `.sif`（约 14 MB，已内置全部种子库，集群节点无需再联网 `pull`）：
+
+```sh
+curl -fsSLO https://github.com/forageseed/ovasm/releases/download/v1.2.1/ovasm-v1.2.1-linux-x86_64.sif
+curl -fsSLO https://github.com/forageseed/ovasm/releases/download/v1.2.1/ovasm-v1.2.1-linux-x86_64.sif.sha256
+sha256sum -c ovasm-v1.2.1-linux-x86_64.sif.sha256
+
+apptainer run --bind "$PWD:/work" ovasm-v1.2.1-linux-x86_64.sif \
+  run auto -i /work/sample.hifi.fq.gz -G all -t 16 -o /work/result
+```
+
+也可直接从 GHCR 拉取转换，或基于 [ovasm.def](ovasm.def) 本地构建：
 
 ```sh
 apptainer pull ovasm-v1.2.1.sif docker://ghcr.io/forageseed/ovasm:v1.2.1
-
-apptainer exec --bind "$PWD:/work" ovasm-v1.2.1.sif \
-  ovasm run auto -i /work/sample.hifi.fq.gz -G all -t 16 -o /work/result
-```
-
-若计算节点无外网，可在有网络的机器基于仓库根目录的 [ovasm.def](ovasm.def) 与 Linux 发布二进制本地打包 `.sif` 后拷入集群：
-
-```sh
+# 或用本地 Linux 二进制打包：
 apptainer build --fakeroot --build-arg ovasm_binary=/absolute/path/to/ovasm \
   ovasm-v1.2.1-linux-x86_64.sif ovasm.def
 ```
@@ -115,6 +119,30 @@ git clone https://github.com/forageseed/ovasm.git
 cd ovasm
 cargo install --path . --locked
 ```
+
+### 国内网络安装指南（GitHub / Docker Hub 访问不顺畅时）
+
+国内校园网或超算节点若直连 GitHub 不稳、且通常无法直连 Docker Hub（`registry-1.docker.io` 超时），建议按以下经国内实测可用的方式安装：
+
+1. **Conda 国内高校镜像源（`conda-forge` 配方合入后，全程无需访问 GitHub）：**
+   ```sh
+   # 清华 TUNA 镜像：
+   conda install -c https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud/conda-forge ovasm
+   # 或北外 BFSU 镜像：
+   conda install -c https://mirrors.bfsu.edu.cn/anaconda/cloud/conda-forge ovasm
+   ```
+2. **GHCR 直连拉取镜像（国内多网实测比 Docker Hub 更通畅）：**
+   ```sh
+   docker pull ghcr.io/forageseed/ovasm:v1.2.1
+   apptainer pull ovasm-v1.2.1.sif docker://ghcr.io/forageseed/ovasm:v1.2.1
+   ```
+3. **单文件离线拷入集群（最稳，适合无外网超算）：** 在可访问的本机下载单一压缩包 `ovasm-v1.2.1-linux-x86_64.tar.gz`（~12 MB）或单文件容器 `ovasm-v1.2.1-linux-x86_64.sif`（~14 MB）连同 `SHA256SUMS` / `.sif.sha256` 传入集群。所有内置种子均已编入二进制，拷入即用。若通过第三方 GitHub 加速链接下载，**务必先用官方校验文件核对 `sha256sum` 再运行**。
+4. **国内源码编译加速（`rsproxy.cn` Rust 镜像）：**
+   ```sh
+   export RUSTUP_DIST_SERVER=https://rsproxy.cn
+   export RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+   # 并在 ~/.cargo/config.toml 配置 crates-io 替换为 rsproxy-sparse 稀疏索引源
+   ```
 
 ---
 

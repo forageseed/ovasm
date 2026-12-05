@@ -65,18 +65,22 @@ docker run --rm --user "$(id -u):$(id -g)" \
 
 ## 3. Apptainer / Singularity (`.sif`)
 
-Pull the GHCR image directly into a `.sif` on HPC clusters:
+Download the prebuilt single-file `.sif` image (~14 MB, self-contained with all built-in seeds) from [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.1):
+
+```sh
+curl -fsSLO https://github.com/forageseed/ovasm/releases/download/v1.2.1/ovasm-v1.2.1-linux-x86_64.sif
+curl -fsSLO https://github.com/forageseed/ovasm/releases/download/v1.2.1/ovasm-v1.2.1-linux-x86_64.sif.sha256
+sha256sum -c ovasm-v1.2.1-linux-x86_64.sif.sha256
+
+apptainer run --bind "$PWD:/work" ovasm-v1.2.1-linux-x86_64.sif \
+  run auto -i /work/sample.hifi.fq.gz -G all -t 16 -o /work/result
+```
+
+Or pull directly from GHCR or build locally from a Linux release binary (`ovasm.def`):
 
 ```sh
 apptainer pull ovasm-v1.2.1.sif docker://ghcr.io/forageseed/ovasm:v1.2.1
 
-apptainer exec --bind "$PWD:/work" ovasm-v1.2.1.sif \
-  ovasm run auto -i /work/sample.hifi.fq.gz -G all -t 16 -o /work/result
-```
-
-Or build an offline `.sif` locally from a Linux release binary (`ovasm.def`):
-
-```sh
 apptainer build --fakeroot --build-arg ovasm_binary=/absolute/path/to/ovasm \
   ovasm-v1.2.1-linux-x86_64.sif ovasm.def
 apptainer run ovasm-v1.2.1-linux-x86_64.sif --version
@@ -110,6 +114,19 @@ cd ovasm
 cargo install --path . --locked
 ovasm --version
 ```
+
+## 6. Mainland China / Restricted-GitHub Installation
+
+- **Conda mirrors (no GitHub needed once published on `conda-forge`):**
+  ```sh
+  conda install -c https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud/conda-forge ovasm
+  # or
+  conda install -c https://mirrors.bfsu.edu.cn/anaconda/cloud/conda-forge ovasm
+  ```
+- **GHCR direct container pull (reachable in mainland networks where Docker Hub times out):**
+  `docker pull ghcr.io/forageseed/ovasm:v1.2.1` or `apptainer pull ovasm-v1.2.1.sif docker://ghcr.io/forageseed/ovasm:v1.2.1`
+- **Offline single-file transfer:** copy `ovasm-v1.2.1-linux-x86_64.tar.gz` or `ovasm-v1.2.1-linux-x86_64.sif` together with `SHA256SUMS` / `.sif.sha256` onto the cluster and run `sha256sum -c` before use (all seed databases are compiled inside).
+- **Source build via `rsproxy.cn` Rust mirror:** set `RUSTUP_DIST_SERVER=https://rsproxy.cn`, `RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup`, and replace `crates-io` with `rsproxy-sparse` in `~/.cargo/config.toml`.
 
 ## Platform scope
 
