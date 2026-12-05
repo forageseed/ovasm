@@ -1,50 +1,61 @@
+<div align="center">
+  <img src="docs/logo.png" alt="OVASM" width="440" />
+
+  <p>
+    <a href="https://github.com/forageseed/ovasm/releases"><img alt="Release" src="https://img.shields.io/github/v/release/forageseed/ovasm?style=flat-square&color=0e7c86&label=Release" /></a>
+    <a href="https://github.com/forageseed/ovasm/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/forageseed/ovasm/total?style=flat-square&color=2ea44f&label=Downloads" /></a>
+    <a href="Cargo.toml"><img alt="Rust" src="https://img.shields.io/badge/Rust-1.80%2B-dea584?style=flat-square&logo=rust&logoColor=white" /></a>
+    <a href="docs/installation.md"><img alt="Platforms" src="https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS%20%7C%20Windows-3776ab?style=flat-square" /></a>
+    <a href="https://github.com/forageseed/ovasm/pkgs/container/ovasm"><img alt="GHCR" src="https://img.shields.io/badge/GHCR-Docker%20%7C%20Apptainer-2496ed?style=flat-square&logo=docker&logoColor=white" /></a>
+    <a href="packaging/conda-forge/recipes/ovasm/meta.yaml"><img alt="conda-forge" src="https://img.shields.io/badge/conda--forge-recipe-44a833?style=flat-square&logo=anaconda&logoColor=white" /></a>
+    <a href="https://github.com/forageseed/ovasm/wiki/zh-Home"><img alt="Wiki" src="https://img.shields.io/badge/Docs-Wiki-5c4ee5?style=flat-square&logo=github&logoColor=white" /></a>
+    <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-MIT-0e7c86?style=flat-square" /></a>
+  </p>
+
+  <p><strong>跨真核生物全谱系的证据分层细胞器基因组组装、碱基甲基化分析与物种泛基因组重建引擎。</strong></p>
+
+  <a href="README.md">English</a> | <b>简体中文</b>
+</div>
+
 <p align="center">
-  <img src="docs/logo.png" alt="ovasm logo" width="440"><br>
-  <a href="README.md">English</a> | <strong>简体中文</strong>
+  <a href="#安装与运行">安装与运行</a> ·
+  <a href="#使用指南">使用指南</a> ·
+  <a href="#核心参数说明">核心参数说明</a> ·
+  <a href="#输出文件说明">输出文件说明</a> ·
+  <a href="#命令模块与-wiki">命令模块与 Wiki</a>
 </p>
 
-# OVASM
+---
 
-**跨真核生物全谱系的证据分层细胞器基因组组装、碱基甲基化分析与物种泛基因组重建引擎。**
+OVASM 直接从未经分选的全基因组测序文库中招募细胞器读段，剥离核内细胞器插入片段（NUMT/NUPT）与跨细胞器转移片段（MTPT），构建有读段证据支撑的组装图，直接从原生 `modBAM` 解析 `5mC`/`6mA` 碱基修饰图谱，并基于物种泛图与二代短读段完成千样本规模的群体细胞器重建。
 
-OVASM 直接从未经分选的全基因组测序文库中招募细胞器读段，剥离核内细胞器插入片段（NUMT/NUPT）与跨细胞器转移片段（MTPT），构建有读段证据支撑的组装图，直接从原生 `modBAM` 解析 `5mC`/`6mA` 甲基化图谱，并基于物种泛图与二代短读段完成千样本规模的群体细胞器重建。
+它是一个**零外部运行时依赖的纯 Rust 单一可执行文件**——无需 Python 包装、第三方组装器或 `htslib`。**所有内置种子序列、蛋白标记面板、`.ovseed` 种子包与核 rDNA 过滤库均在编译阶段直接打入可执行文件内部**，安装或拷贝单文件即可离线开箱运行，无需额外下载任何参考库。
 
-它是一个**零外部运行时依赖的纯 Rust 单一可执行文件**——无需 Conda 环境、Docker 容器、Python 包装脚本、第三方组装器或 `htslib`。常规陆生植物全基因组 HiFi 样本在 8 线程下约 **20 分钟、2 GB 内存**即可完成（动物与真菌线粒体中位耗时仅 **18 秒**）。
+![OVASM 工作框架](docs/figures/fig1_ovasm_architecture.png)
 
-![OVASM 工作原理](docs/figures/fig1_ovasm_architecture.png)
+## 核心能力
+
+- **真核全谱系覆盖（`-x plant | animal | fungi`，或 `-S` 自定义种子）：**
+  - **陆生植物**（`landplants` / `0`，默认）：一次招募竞争性同步组装**线粒体与叶绿体**（`-G all`），自动将环状叶绿体规范为标准 `LSC-IRb-SSC-IRa` 定向，并在 `organelle.gfa` 中保留多环亚基因组与重复介导的替代构象。
+  - **动物与真菌**（`metazoa`/`1`、`fungi`/`2`）：内置动物 32 个 / 真菌 19 个 RefSeq 种子及对应线粒体遗传密码表（表 5 / 表 4），并具备针对真菌 ULI-PCR 嵌合体的共线局部重叠裁剪救援。
+  - **无参考蛋白自播种（`-P`，HiFi WGS 默认开启）与自定义目标（`-S`）：** 直接从样本自身读段提取六框 BLOSUM62 保守蛋白锚点（带反转序列假阳性对照），无近缘参考也可招募；亦可通过 `-S mt=... -S pt=...` 传入藻类/原生生物自定义种子。
+- **全测序平台与自动调度（`ovasm run`）：**
+  - **`run auto`**：采样输入前缀，利用编译内置的 `seeddb/full-eukaryota.ovseed` 自动识别测序平台（`hifi`、`ont`、`hybrid`、`short`）、`modBAM` 标签及宿主谱系后启动对应流程。
+  - **`run hifi`**：支持 FASTQ/FASTA（`.gz`/BGZF）与原生 `.bam`/`.ubam`，具备多倍体感知深度门控、混池单倍型分相（`--resolve-pooled-haplotypes`）、稀疏 syncmer 自动 `k` 阶梯（`1001 → 101`）、BGZF 多核并行解压及有界读段/质量回放缓存。
+  - **`run ont` / `run hybrid`**：内置四阶段 R10 相位重叠自纠错（`--chemistry auto|r10|legacy`、`--r10`）、EM 同聚物抛光、混池分相及 Illumina 混合纠错。
+  - **`run short`**：稠密 de Bruijn 图结合插入片段跨度校准的双端缺口闭合，可选跨界细菌诱饵竞争过滤（`--ovseed-compete-kingdoms`）。
+- **表观遗传学 NUMT/NUPT 剥离与 `5mC`/`6mA` 分析（`--methylation`、`check methylation`）：** 单次扫描并行解码 BAM `MM`/`ML` 标签，结合环状边界回绕与对称保重复 31-mer 共线定位，在叶绿体 IR 与线粒体大重复区完整保留 CpG 位点。
+- **物种泛图与千样本群体队列（`ovasm pan`）：** `k = 63` 无损泛图合并（`pan merge`）、经验贝叶斯 + 泊松跨接证伪短读段个体重建（`pan reconstruct`）及大规模群体汇总（`pan cohort`）。
 
 ---
 
-## 核心功能亮点
+## 安装与运行
 
-- **真核全谱系细胞器组装（`-x plant | animal | fungi`，或自定义 `--seeds`）：**
-  - **陆生植物**（`-x plant` / `0`，默认）：覆盖苔藓、蕨类、裸子植物与被子植物，一次扫描竞争性同步招募并组装**线粒体与叶绿体**（`-G all`），自动将环状叶绿体规范为标准 `LSC-IRb-SSC-IRa` 四分体定向，并在 `organelle.gfa` 中无偏保留多环亚基因组与重复介导的替代重组构象。
-  - **后生动物**（`-x animal` / `1`）：覆盖海绵至脊椎动物线粒体（内置 32 个代表性 RefSeq 线粒体种子 + 551 个核心蛋白面板，采用无脊椎动物线粒体遗传密码表 5，`TGA = Trp`，自动剪除无基因核背景连通分量）。
-  - **真菌**（`-x fungi` / `2`）：覆盖芽枝霉门至担子菌门线粒体（内置 19 个 RefSeq 种子 + 696 个核心蛋白面板，采用霉菌线粒体遗传密码表 4，适配移动内含子扩张的 >200 kb 大型真菌线粒体）。
-  - **无参考核酸依赖的自提取蛋白播种（`-P`，HiFi 全基因组默认启用）与藻类/原生生物扩展（`-S`）：** 直接从样本自身读段开展六框 BLOSUM62 蛋白锚点提取（含反转序列假阳性对照），远缘门类无需近缘核酸参考即可启动招募；同时支持通过 `--seeds` 传入藻类、原生生物或任意自定义细胞器种子。
-- **全测序平台与全自动调度统一覆盖（`ovasm run`）：**
-  - **自动识别路由**（`run auto`）：基于输入文库有界前缀自动判断测序平台（`hifi`、`ont`、`hybrid`、`short`）、原生 `modBAM` 修饰标签及真核谱系，内置唯一全真核 [seeddb/full-eukaryota.ovseed](seeddb/full-eukaryota.ovseed) 种子包直接启动组装。
-  - **PacBio HiFi**（`run hifi`）：支持 FASTQ/FASTA 及原生 `.bam`/`.ubam`，具备多倍体感知的核深度门控、混池单倍型分相（`--phasing`）、稀疏 syncmer 自动 `k` 阶梯（`1001 → 101`）以及可选 NVIDIA PTX 回放加速（`OVASM_GPU=1`）。
-  - **ONT R10 Simplex、R9 与长短混合组装**（`run ont`、`run hybrid`）：内置 `hifiasm (--ont)` 风格四阶段相位重叠自纠错（`--chemistry auto|r10|legacy`、`--r10`：同聚物压缩最小子重叠、未桥接嵌合体裁剪、链偏倚甲基化/同聚物假多态剔除与四配子动态规划重复分相）与 EM 同聚物抛光、混池分相（`--phasing`），并支持结合 Illumina 短读段混合纠错。
-  - **Illumina 双端短读段**（`run short`）：稠密 de Bruijn 构图结合文库插入片段跨度校准的双端缺口闭合，支持跨界防污染竞争（`--ovseed seeddb/full-eukaryota.ovseed --ovseed-compete-kingdoms`）。
-- **植物细胞器甲基化与表观 NUMT/NUPT 分离（`check methylation`、`--methylation`）：**
-  - 单次扫描纯 Rust 并行解码 BGZF/BAM 与 SAMtags §1.7 `MM`/`ML` 标签，招募与甲基化注释共享同一轮 BAM 解码，直接从 PacBio HiFi 与 ONT Dorado `modBAM` 统计逐位点及逐图片段的 **`CG`**、**`CHG`**、**`CHH`** 5mC 与 **`6mA`** 修饰水平。
-  - 环状跨界回绕与对称保重复 31-mer 共线定位在叶绿体反向重复区（IR）与线粒体大重复区**完整保留 100% 基因组 CpG 位点**（避免线性比对 `MAPQ` 过滤导致的大段盲区）；`--max-read-methylation` 可在构图前精准剔除高甲基化核插入读段。
-- **物种泛细胞器图谱与千样本群体队列（`ovasm pan`）：**
-  - 多品系组装图无损合并（`pan merge`，`k = 63` 保留全部样本构象路径与 `uj:Z:` 溯源；`pan import` / `pan build` 兼容 PGGB 与 minigraph）。
-  - 证据分层短读段个体重建（`pan reconstruct`）：多等位基因经验贝叶斯后验 + 精确最大权完美匹配 + 泊松片段跨度连接证伪，严格分流输出仅由读段决定的 `<organelle>.reads.fasta` 与面板辅助的 `<organelle>.fasta`（及诊断性 `genotypes.vcf`）。
-  - 大规模群体整合（`pan cohort`）：秒级汇总数百至上千个样本，切断未获读段跨越的先验边，导出 `cohort.gfa`、`presence.tsv`、`genotypes.vcf`、`junctions.tsv` 与 `nearest.tsv`。
+`1.2.1` 所有发行形态均已内置全部种子库，无需任何额外数据库配置。
 
----
+### 1. 直接二进制安装（推荐）
 
-## 安装
-
-**1.2.1** 三平台预编译包位于 [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.1)。
-
-- **Windows x86_64（静态链接 CRT，免装运行库）：** 下载
-  [ZIP 包](https://github.com/forageseed/ovasm/releases/download/v1.2.1/ovasm-v1.2.1-windows-x86_64.zip)，
-  解压后双击 `install.cmd`，重新打开终端即可使用。
-- **Linux x86_64（glibc 2.34 及以上）与 macOS（Apple Silicon `arm64` / Intel `x86_64`）：**
+- **Linux x86_64（glibc ≥ 2.34）与 macOS（Apple Silicon `arm64` / Intel `x86_64`）：**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/forageseed/ovasm/v1.2.1/scripts/install.sh | sh
@@ -52,144 +63,224 @@ export PATH="$HOME/.local/bin:$PATH"
 ovasm --version
 ```
 
-无外网服务器或源码编译请参见[离线安装指南](docs/installation.md)。
+- **Windows x86_64（静态链接 CRT，免运行库）：** 前往 [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.1) 下载 `ovasm-v1.2.1-windows-x86_64.zip`，解压后双击 `install.cmd`，重开终端即可使用。
+- **无外网服务器 / 免安装直跑：** 从 [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.1) 下载对应系统压缩包解压后，直接执行 `./bin/ovasm` 即可（离线说明见 [docs/installation.md](docs/installation.md)）。
+
+### 2. Docker（GHCR 镜像）
+
+```sh
+docker pull ghcr.io/forageseed/ovasm:v1.2.1
+
+docker run --rm --user "$(id -u):$(id -g)" \
+  -v "$PWD:/work" ghcr.io/forageseed/ovasm:v1.2.1 \
+  run auto -i /work/sample.hifi.fq.gz -G all -t 16 -o /work/result
+```
+
+### 3. Apptainer / Singularity（`.sif` 容器）
+
+可在超算/集群节点直接从 GHCR 拉取构建 `.sif`（运行时无需 root 权限）：
+
+```sh
+apptainer pull ovasm-v1.2.1.sif docker://ghcr.io/forageseed/ovasm:v1.2.1
+
+apptainer exec --bind "$PWD:/work" ovasm-v1.2.1.sif \
+  ovasm run auto -i /work/sample.hifi.fq.gz -G all -t 16 -o /work/result
+```
+
+若计算节点无外网，可在有网络的机器基于仓库根目录的 [ovasm.def](ovasm.def) 与 Linux 发布二进制本地打包 `.sif` 后拷入集群：
+
+```sh
+apptainer build --fakeroot --build-arg ovasm_binary=/absolute/path/to/ovasm \
+  ovasm-v1.2.1-linux-x86_64.sif ovasm.def
+```
+
+### 4. Conda / Mamba
+
+`conda-forge` 配方已就绪并维护于 [packaging/conda-forge/recipes/ovasm/meta.yaml](packaging/conda-forge/recipes/ovasm/meta.yaml)：
+
+```sh
+# 配方并入 conda-forge 主频道后可直接安装：
+conda install -c conda-forge ovasm
+# 或
+mamba install -c conda-forge ovasm
+
+# 当前亦可从本仓库直接本地构建安装：
+conda build packaging/conda-forge/recipes/ovasm
+```
+
+### 5. 源码编译（Rust 1.80+）
+
+```sh
+git clone https://github.com/forageseed/ovasm.git
+cd ovasm
+cargo install --path . --locked
+```
 
 ---
 
-## 快速开始
+## 使用指南
 
-### 0. 全自动平台与谱系识别（推荐默认入口）
+### 全自动识别路由（`run auto`，最简默认入口）
 
 ```sh
-ovasm run auto -i sample.fastq.gz -o result
-ovasm run auto --long sample.ont.fq.gz --short sample_R1.fq.gz sample_R2.fq.gz -o hybrid
+# 自动判断测序平台、BAM 修饰标签与真核谱系，并启动组装
+ovasm run auto -i sample.fastq.gz -G all -t 16 -o result
+
+# 长短读段混合文库自动路由
+ovasm run auto --long sample.ont.fq.gz --short r1.fq.gz r2.fq.gz -G all -t 16 -o hybrid_out
 ```
 
-自动探测测序平台、原生 `modBAM` 修饰标签及基于 `seeddb/full-eukaryota.ovseed` 的宿主谱系，在输出目录写入 `auto-dispatch.json` 后调用对应主流程（可用 `--lineage`、`--organelle`、`--no-methylation` 覆盖）。
+`run auto` 仅读取有限前缀探测平台与谱系，在输出目录生成 `auto-dispatch.json` 并调用对应子命令。若已知物种谱系可加 `-x` 跳过自动判断，或用 `-S` 传入自定义种子。
 
-### 1. 跨界全谱系 HiFi 组装（植物、动物、真菌、藻类/自定义种子）
+### 指定平台组装（`hifi`、`ont`、`hybrid`、`short`）
 
 ```sh
-# 陆生植物：一次招募同步组装线粒体与叶绿体
-ovasm run hifi -i sample.hifi.fastq.gz -G all -t 8 -o result
+# 陆生植物 HiFi：一次扫描同步组装线粒体与叶绿体（输入为 bgzip 格式时自动多核并行解压）
+ovasm run hifi -i sample.hifi.fq.gz -G all -t 16 -o result
 
-# 动物线粒体（默认 -G mt；-x 0|1|2 与 PMAT2 一致，分别对应 plant|animal|fungi）
-ovasm run hifi -i sample.hifi.fastq.gz -x animal -t 8 -o result_animal
+# 动物线粒体（-G 默认为 mitochondrion；-x 0|1|2 兼容 PMAT2，对应 plant|animal|fungi）
+ovasm run hifi -i reads.hifi.fq.gz -x animal -t 16 -o animal_mt
 
 # 真菌线粒体
-ovasm run hifi -i sample.hifi.fastq.gz -x fungi -t 8 -o result_fungi
+ovasm run hifi -i reads.hifi.fq.gz -x fungi -t 16 -o fungi_mt
 
-# 藻类、原生生物或自定义目标（传入自定义种子 FASTA）
-ovasm run hifi -i sample.hifi.fastq.gz -G all -S mt=algae_mt.fa -S pt=algae_pt.fa -t 8 -o result_algae
-```
+# 藻类、原生生物或自定义种子
+ovasm run hifi -i reads.hifi.fq.gz -G all -S mt=algae_mt.fa -S pt=algae_pt.fa -t 16 -o custom_out
 
-### 2. ONT R10 Simplex / R9、长短混合与 Illumina 短读段组装
+# 混池 / 异质性长读段样本单倍型分相组装
+ovasm run hifi -i pooled.hifi.fq.gz -G pt --resolve-pooled-haplotypes -t 16 -o pooled_pt
 
-```sh
-# ONT R10.4 Simplex 或 R9 单独组装（--chemistry auto 对校准 R10 FASTQ 自动启用相位重叠纠错）
-ovasm run ont --reads sample.ont.fastq.gz --organelle both --threads 8 --out result_ont
+# ONT R10 Simplex（--chemistry auto 对 R10 FASTQ 自动启用相位重叠纠错，也可显式加 --r10）
+ovasm run ont --reads sample.ont.fq.gz --organelle both --threads 16 --out ont_out
 
-# ONT 长读段 + 同样本 Illumina 双端短读段混合组装
-ovasm run hybrid --long sample.ont.fastq.gz --short sample_R1.fq.gz --short sample_R2.fq.gz --organelle both --threads 8 --out result_hybrid
+# ONT 长读段 + Illumina 双端短读段混合组装
+ovasm run hybrid --long sample.ont.fq.gz --short r1.fq.gz --short r2.fq.gz \
+  --organelle both --threads 16 --out hybrid_out
 
 # Illumina 双端短读段从头组装
-ovasm run short -i sample_R1.fq.gz sample_R2.fq.gz -G all -t 8 -o result_short
+ovasm run short -i r1.fq.gz r2.fq.gz -G all -t 16 -o short_out
 ```
 
-### 3. 细胞器 `5mC`/`6mA` 甲基化分析与表观剔除 NUMT/NUPT（PacBio / ONT modBAM）
+> **大库提速提示：** 处理 >50 GB 的全基因组 HiFi 文库时，强烈建议输入使用 `bgzip` 压缩以激活多核并行解压；同时保证输出/缓存所在磁盘剩余空间在估算缓存体量基础上至少多留 20 GB，使 `ovasm` 自动将序列与质量分块缓存，避免终末阶段重复扫描原始 `.gz` 文件。
+
+### 原生 `modBAM` 甲基化分析与表观过滤 NUMT/NUPT
 
 ```sh
-# 直接从 HiFi 或 ONT Dorado modBAM 组装并过滤高甲基化核插入读段
-ovasm run hifi -i sample.hifi.mod.bam -G all --methylation --max-read-methylation 0.40 -t 16 -o result_meth
-ovasm run ont --reads sample.ont.mod.bam --organelle both --methylation --max-read-methylation 0.40 --threads 16 --out result_ont_meth
+# 从 HiFi 或 ONT Dorado modBAM 直接组装并剔除高 CpG 甲基化核插入读段
+ovasm run hifi -i sample.hifi.mod.bam -G all --methylation --max-read-methylation 0.40 -t 16 -o meth_out
+ovasm run ont --reads sample.ont.mod.bam --organelle both --methylation --max-read-methylation 0.40 --threads 16 --out ont_meth
 
-# 对已有组装序列和 GFA 单独运行甲基化位点与图片段注释
-ovasm check methylation --target result/mitochondrion/molecules.fasta --gfa result/mitochondrion/organelle.gfa -b sample.mod.bam -t 16 -o meth_out
+# 对已有 FASTA / GFA 单独注释 5mC/6mA 位点与图片段标签
+ovasm check methylation --target result/mitochondrion/molecules.fasta \
+  --gfa result/mitochondrion/organelle.gfa -b sample.mod.bam -t 16 -o meth_profile
 ```
 
-### 4. 物种泛细胞器图谱构建与千样本短读段群体重建
+### 物种泛细胞器图谱构建与群体重建（`pan`）
 
 ```sh
-# 准备两列 TSV 或 TXT（一列样本名，一列组装目录或 organelle.gfa 路径）：
-#   ACC_001	assemblies/ACC_001
-#   ACC_002	assemblies/ACC_002
+# 1. 准备样本列表（panel.tsv：样本名<TAB>组装目录或 organelle.gfa），批量构建泛图
+ovasm pan merge -s panel.tsv -G all -o pan
 
-# 一条命令同时合并线粒体与叶绿体泛图（输出 pan/pan.mitochondrion.gfa 与 pan/pan.plastid.gfa）
-ovasm pan merge -s panel_samples.tsv -G all -o pan
-# 也可按单个细胞器合并（目录加 -G mt / -G pt，或直接给 GFA 文件路径表）：
-ovasm pan merge -s mt_gfas.tsv -o pan/pan.mitochondrion.gfa
-
-# 基于物种泛图从单个样本的 Illumina WGS 短读段重建双细胞器
+# 2. 基于物种泛图，从单个品系的 Illumina WGS 短读段重建双细胞器
 ovasm pan reconstruct --reads wgs_R1.fq.gz --reads wgs_R2.fq.gz \
-  --reference mitochondrion=pan/pan.mitochondrion.gfa --reference plastid=pan/pan.plastid.gfa \
-  --sample ACC_001 --threads 8 --out recon/ACC_001
+  --reference mitochondrion=pan/pan.mitochondrion.gfa \
+  --reference plastid=pan/pan.plastid.gfa \
+  --sample ACC_001 -t 8 --out recon/ACC_001
 
-# 批量汇总成百上千个重建样本（sample<TAB>recon_dir 表），输出群体泛图、PAV 表、VCF 与重组连接频率
-ovasm pan cohort --samples cohort_samples.tsv --out cohort_out
+# 3. 汇总百至千级重建样本（cohort.tsv：样本名<TAB>recon目录），导出群体泛图、PAV、VCF 与连接频率
+ovasm pan cohort --samples cohort.tsv --out cohort_out
 ```
 
-### 输出目录结构
-
-运行状态为 `complete` 或 `partial` 时，默认删除本次运行记录的招募大体积中间文件（`recruit/numt_candidates.fastq`、`recruit/source_candidates/` 下的读段池与各轮招募的临时文件；大文库可达数十 GB），并在 `summary.json` 的 `intermediates_removed` 中列出；保留各细胞器的招募读段 `recruit/<organelle>.fastq`、全部报告和其他小文件。`--keep-intermediates` 保留全部；状态为 `failed` 或 `no_molecule` 时全部保留以便排查；同一 `--out` 下其他运行的目录不受影响。
-
-每次 `ovasm run` 均输出固定结构的 `result/result.json`（`ovasm.result.v1`，加 `--json` 可同步输出到标准输出），记录运行状态（`complete`、`partial`、`no_molecule`、`failed`）、分子长度与环状标记、文件路径、耗时与峰值内存。`-G all` 下每个细胞器子目录包含：
-
-- `molecules.fasta`：组装序列（环状叶绿体自动规范为 `LSC-IRb-SSC-IRa`）；
-- `organelle.gfa`（复杂基因组另附 `organelle.unresolved.gfa` 保留未归位候选区段）：统一 OV-GFA v1 组装图，保留读段支持的替代重组连接（启用 `--methylation` 时附带片段级甲基化标签）；
-- `evidence.json` 与 `assessment.json`：每处连接的跨接读段支持、深度、拷贝数一致性、保守基因检出与图复杂度；
-- `methylation.bed`、`reads.methylation.tsv` 与 `methylation.json`（启用 `--methylation` 时生成）。
-
 ---
 
-## 命令模块总览
+## 核心参数说明
 
-`ovasm run` 一步跑完全流程；各阶段也可通过 `ovasm <模块> <子命令>` 独立调用（`-h` 查看常用参数，`--help` 查看全部参数）：
+> 提示：`run auto`、`run hifi`、`run short` 支持 `-i` / `-G` / `-o` 短参数；`run ont` 与 `run hybrid` 需使用长参数 `--reads`（或 `--long` + `--short`）、`--organelle` 与 `--out`。
 
-| 模块 | 子命令 | 功能说明 |
+### 常用组装参数（`run auto | hifi | short | ont | hybrid`）
+
+| 参数 | 适用子命令 | 含义与默认值 |
 |---|---|---|
-| `run` | `auto`、`hifi`、`ont`、`hybrid`、`short` | 全自动路由或指定平台一步完成招募、组装、校验与评估 |
-| `find` | `recruit`、`discover`、`classify`、`label` | 深度门控竞争性招募与无种子深度簇细胞器识别 |
-| `assemble` | `correct`、`graph`、`filter`、`unify` | R10/R9 长读段自纠错、syncmer/dBG 构图与 GFA 统一 |
-| `check` | `evidence`、`unzip`、`assess`、`methylation` | 连接读段核验、重复解链、自评估与 `5mC`/`6mA` 修饰分析 |
-| `solve` | `linearize`、`primary`、`chromosomes` | 读段穿引路径求解与化学计量感知的多染色体/异构体判定 |
-| `pan` | `merge`、`import`、`build`、`reconstruct`、`cohort`、`identify`、`sharing` | 物种泛图构建、经验贝叶斯短读段重建与大规模群体汇总 |
-| `seedlib` | `detect`、`prepare` | 跨界 `.ovseed` 蛋白/基序检测与竞争性首轮诱饵准备 |
+| `-i, --reads <FILE>...` | `auto`、`hifi`、`short`（`ont` 用 `--reads`） | 输入 FASTQ/FASTA（支持未压缩、`.gz`、`.bgz`）或 BAM/uBAM，可多文件或重复传参 |
+| `--long`、`--short` | `auto`、`hybrid` | 混合模式分别指定长读段与双端短读段文件 |
+| `-o, --out <DIR>` | 全部（`ont`/`hybrid` 用 `--out`） | 输出目录；生成 `result.json` 及各细胞器子目录 |
+| `-G, --organelle <TARGET>` | 全部（`ont`/`hybrid` 用 `--organelle`） | 目标细胞器：`mitochondrion`（`mt`，`hifi`/`short` 默认）、`plastid`（`pt`）或 `both`（`all`） |
+| `-x, --lineage <LINEAGE>` | 全部 | 内置种子与蛋白谱系：`landplants`（`0`）、`metazoa`（`1`）、`fungi`（`2`）、`chlorophyta`、`rhodophyta`、`stramenopiles`、`alveolata`、`amoebozoa_other`（`run auto` 默认 `auto`，其余默认 `landplants`） |
+| `-S, --seeds <SPEC>` | 全部（`ont`/`hybrid` 用 `--seeds`） | 自定义种子 FASTA，格式 `mt=PATH` / `pt=PATH`（单细胞器可直传 `PATH`）；覆盖对应细胞器内置库 |
+| `-t, --threads <N>` | 全部（`hifi`/`short` 亦支持 `-T`） | 并行线程数（默认使用全部可用核） |
+| `-g, --genome-size <SIZE>` | `hifi`、`short` | 核基因组折叠大小（如 `1.26g`），辅助深度门控；不传则自动从读段估算 |
+| `--nuclear-depth <FLOAT>` | `hifi`、`short` | 手动指定核主峰深度（多倍体或高重复复杂基因组可显式给定） |
+| `-P, --protein-seeds` / `--no-protein-seeds` | `hifi` | 是否先从样本自身读段提取保守蛋白种子（HiFi WGS 默认开启，未命中回退 `-x` 种子库） |
+| `--read-set <MODE>` | `auto`、`hifi`、`short`、`ont`、`hybrid` | `whole-genome`（全基因组先招募，默认）或 `target`（已富集纯化的细胞器读段直接组装） |
+| `--mode <MODE>` | 全部 | `fast`（单次完整组装 + 证据图，默认）或 `standard`（额外抽样复现检验各连接稳定度） |
+| `--resolve-pooled-haplotypes` | `hifi`、`short`、`ont`、`hybrid` | 利用原始长读段在混池或异质性相位块内筛选自洽单倍型 |
+| `--chemistry <CHEM>` / `--r10` | `ont`、`hybrid` | ONT 纠错模式：`auto`（R10 FASTQ 走相位重叠纠错，R9/CLR 走 `k=17,25` dBG）、`r10` 或 `legacy` |
+| `--ram-cache-gb <GiB>` | `hifi` | 允许用于内存序列/质量缓存的上限（GiB，默认 `0` 即在空间充足时写磁盘回放缓存） |
+| `--keep-intermediates` | `hifi`、`short` | 保留招募过程大体积中间文件；默认在 `complete`/`partial` 后自动清理 |
+| `--json` | `hifi`、`short` | 结束时将 `result.json` 摘要同步打印至标准输出 |
 
-延伸阅读：[算法与阈值说明](docs/method.md) · [ONT 与混合组装](docs/long-reads.md) · [跨界 `.ovseed` 检测指南](docs/ovseed-protein-detection.md) · [物种泛图个体重建](docs/reference-reconstruction.md) · [完整评测记录](docs/benchmarks.zh-CN.md)。
+### 甲基化与 `.ovseed` 跨界竞争参数
+
+| 参数 | 适用子命令 | 含义 |
+|---|---|---|
+| `--methylation` | `hifi`、`ont`、`hybrid` | 在 BAM 读取阶段同步解码 `MM`/`ML` 标签并产出 `methylation.{bed,json}` 与图注释标签 |
+| `--methylation-bam <BAM>...` | `hifi`、`ont`、`hybrid` | 当主输入 `--reads` 为 FASTQ/FASTA 时，单独挂载对应的 `modBAM` 文件 |
+| `--max-read-methylation <FLOAT>` | `hifi`、`ont`、`hybrid` | 单条读段 CpG `5mC` 比例上限（如 `0.40`），高于阈值则在读取阶段作为 NUMT/NUPT 剔除 |
+| `--no-methylation` | `auto` | 当输入为 `modBAM` 时关闭默认的自动甲基化分析与过滤 |
+| `--ovseed <FILE>` | `auto`、`hifi`、`ont`、`hybrid`、`short` | 指定 `.ovseed` 多界标记包用于首轮诱饵检测（默认内置 `full-eukaryota.ovseed`） |
+| `--ovseed-compete-kingdoms` | `hifi`、`ont`、`hybrid`、`short` | 在原读段与细菌/跨界诱饵面板间执行竞争筛选，阻止非目标细菌与跨界污染 |
+
+### 泛基因组参数（`pan merge | reconstruct | cohort`）
+
+| 子命令 | 核心参数 | 含义 |
+|---|---|---|
+| `pan merge` | `-s <TSV>`、`--gfa <SPEC>`、`-G <TARGET>`、`--k <INT>`、`-o <OUT>` | 基于共享 `k`-mer（默认且最大 `k=63`）无损合并多个 `organelle.gfa` 或 `run` 目录 |
+| `pan reconstruct` | `--reads <R1 R2>`、`--reference mt=GFA pt=GFA`、`--sample <ID>`、`--target-depth <F>`、`--no-frontier` | 基于双细胞器泛图重建个体短读段样本（`--no-frontier` 跳过 WGS 样本特有延伸边探测） |
+| `pan cohort` | `--samples <TSV>`、`--organelle <TARGET>`、`--sample-info <TSV>`、`-o <OUT>` | 汇总批量重建目录，产出群体图 `cohort.gfa`、区段存在表、VCF 基因型及重组连接频率 |
 
 ---
 
-## 跨界与多尺度基准表现
+## 输出文件说明
 
-### 1. 陆生植物细胞器组装（101 份 PacBio HiFi 文库）
+每次 `ovasm run` 都会在 `<out>/result.json` 写入标准化的运行回执（`ovasm.result.v1`），记录 `status`（`complete`、`partial`、`no_molecule`、`failed`）、分子长度、成环情况、文件路径、耗时与峰值内存。启用 `-G all` 时，结果分置于 `<out>/mitochondrion/` 与 `<out>/plastid/`：
 
-OVASM 完成了全部 **101 份陆生植物文库**的组装，峰值内存中位数为 **2.0 GB**。在 **87 份具有线粒体参考序列的文库**中，**79/87** 同时达到参考覆盖度与组装精确度均 ≥95% 的标准，**85/87** 达到参考覆盖度 ≥95%。植物基准还涵盖复杂线粒体基因组、40× 到 1× 的核测序深度梯度，以及 HiFi、ONT、混合组装、CLR 和 Illumina 数据。
+| 文件 | 说明 |
+|---|---|
+| `molecules.fasta` | 代表性组装序列（环状叶绿体自动规范为 `LSC-IRb-SSC-IRa` 定向） |
+| `organelle.gfa` | 统一 OV-GFA v1 组装图，保留有原始读段支撑的替代重组连接与拷贝数信息 |
+| `organelle.unresolved.gfa` | 可选附属图文件，保留复杂样本中未唯一归位的重复或低深度候选区段 |
+| `evidence.json` | 图中每条连接的跨接读段计数与拷贝数一致率审计 |
+| `assessment.json` | 环化/拓扑自评、保守细胞器基因检出清单与图复杂度总结 |
+| `recruit/<organelle>.fastq` | 最终招募到的细胞器读段（运行成功后大体积中间池自动清理，但本文件始终保留） |
+| `methylation.bed`、`reads.methylation.tsv`、`methylation.json` | 逐位点 `CG`/`CHG`/`CHH`/`6mA` 修饰及逐读段甲基化分流统计（启用 `--methylation` 时生成） |
+| `auto-dispatch.json` | 平台探测、`.ovseed` 谱系得分及实际解析参数（仅 `run auto` 输出） |
 
-![陆生植物细胞器组装基准，涵盖基因组复杂度、测序深度和测序平台](docs/figures/fig2_plant_benchmark.png)
+---
 
-图 a 柱顶成对数字依次表示双指标达标数和参考覆盖度达标数，百分比为双指标达标数占 87 份文库的比例。[早期 DToL 比较的逐样本数据](docs/figures/ovasm-vs-oatk-dtol.tsv)仍可查阅。
+## 命令模块与 Wiki
 
-### 2. 动物与真菌线粒体组装（97 份 PacBio HiFi 数据集）
+除一步式 `ovasm run` 外，所有内部阶段均可按模块单独调用（`-h` 看常用选项，`--help` 看全部参数）：
 
-该队列包括 **76 份有参考序列的数据集**和 **21 个无参考类群**。按原始 HiFi 读段验证，OVASM 获得了 **51/53** 份后生动物和 **23/23** 份真菌的完整、准确线粒体组装（合计 **74/76**）。在无参考类群中，**18/21** 个组装的长度与已发表长度相差不超过 10%。在 76 份数据的基准中，中位 CPU 时间为 **1.25 CPU 分钟**，峰值内存中位数为 **0.43 GB**。
+| 模块 | 子命令 | 功能定位 |
+|---|---|---|
+| `run` | `auto`、`hifi`、`ont`、`hybrid`、`short` | 一步完成招募、组装、验证与评估 |
+| `find` | `recruit`、`discover`、`classify`、`label` | 深度门控竞争性招募与无种子深度簇发现 |
+| `assemble` | `correct`、`graph`、`filter`、`unify` | ONT/CLR 自纠错、syncmer/dBG 构图与 GFA 统一 |
+| `check` | `evidence`、`unzip`、`assess`、`methylation` | 连接跨接读段验证、重复解链与 `modBAM` 修饰分析 |
+| `solve` | `linearize`、`primary`、`chromosomes` | 读段穿引路径展开与多染色体/异构体求解 |
+| `pan` | `merge`、`import`、`build`、`reconstruct`、`cohort`、`identify`、`sharing` | 物种泛图合图、短读段个体重建与群体遗传统计 |
+| `seedlib` | `detect`、`prepare` | `.ovseed` 多界标记探测与首轮诱饵检查 |
 
-![后生动物和真菌线粒体组装基准，涵盖原始读段验证、无参考对照和计算资源](docs/figures/fig3_animal_fungal_benchmark.png)
-
-### 3. 适应不同谱系的甲基化过滤
-
-甲基化基准涵盖植物和动物的 **30 份原生 modBAM 数据集**，包括 HiFi 和 ONT。自适应 CpG 阈值以各样本的细胞器甲基化基线为依据。过滤后，阿拉伯苜蓿（*Medicago arabica*）ONT 数据恢复了 **85.7 kb** 的线粒体区段和 9 个基因，高山黄耆（*Astragalus alpinus*）HiFi 数据恢复了 **313.8 kb** 的线粒体环状组装。
-
-### 4. 物种泛图 + Illumina 短读段群体重建（留一法交叉验证）
-
-- **拟南芥（`n = 48` HiFi 面板，Illumina WGS 短读段留一法重建）：** 线粒体严格 `v2` 召回率中位数达 **99.91%**（47/48 ≥ 99%，中位 **3** 条分子，耗时 **11.9 分钟 / 6.42 GB**），显著优于 GetOrganelle 的 **6.59%**（2.4 小时 / 18.45 GB）；锚定端错连率由纯从头短读段组装的 **40.7%** 降至面板层 **1.3%**、读段层 **0.7%**。叶绿体中位召回率 **100.00%**（单分子）。`pan cohort` 在 **9.96 秒 / 128 MB** 内完成 47 个样本的群体图与 VCF 合成。
-- **稻属栽培稻与野生稻（`n = 6` 留一法重建）：** 线粒体严格 `v2` 召回率中位数 **98.26%**（`v1` 覆盖度 **99.65%**，6.33 GB），而 GetOrganelle 在 4/6 份样本上因突破 60 GB 内存或 6 小时超时失败。
+**文档与 Wiki：**
+- **[GitHub Wiki](https://github.com/forageseed/ovasm/wiki/zh-Home)：** [首页](https://github.com/forageseed/ovasm/wiki/zh-Home) · [安装与容器](https://github.com/forageseed/ovasm/wiki/zh-Installation) · [快速上手](https://github.com/forageseed/ovasm/wiki/zh-Quick-start) · [参数手册](https://github.com/forageseed/ovasm/wiki/zh-Parameters) · [输出详解](https://github.com/forageseed/ovasm/wiki/zh-Outputs) · [内置种子库](https://github.com/forageseed/ovasm/wiki/zh-Seed-library) · [甲基化过滤](https://github.com/forageseed/ovasm/wiki/zh-Methylation) · [物种泛图](https://github.com/forageseed/ovasm/wiki/zh-Pangenome) · [常见问题](https://github.com/forageseed/ovasm/wiki/zh-FAQ)
+- **仓库技术文档：** [离线与源码安装](docs/installation.md) · [算法与阈值说明](docs/method.md) · [ONT 与混合组装](docs/long-reads.md) · [`.ovseed` 跨界检测](docs/ovseed-protein-detection.md) · [泛图短读段重建](docs/reference-reconstruction.md)
 
 ---
 
 ## 版本历史
 
 - **[1.2.1](docs/release-1.2.1.md)** — BGZF 并行解压、无损质量分块盘缓存与有界候选读段回放、植物与真菌 ULI-PCR 嵌合裁剪修复（*Phlegmacium*、*Picea*、*Pinus*、*Schoenoplectus*）、水稻泛图叶绿体溢入消除与容器/Conda 打包支持。
-- **[1.2.0](docs/release-1.2.0.md)** — `ovasm run auto` 全自动平台/谱系调度、单次扫描 `modBAM` 解码、跨界细菌防污染竞争（`seeddb/full-eukaryota.ovseed`、`--ovseed-compete-kingdoms`）、混池单倍型分相（`--phasing`）、`organelle.unresolved.gfa` 保留、苔藓全目标深度一致性净度修复、同长度类缺口抛光与三平台 GitHub Actions 自动编译发布。
+- **[1.2.0](docs/release-1.2.0.md)** — `ovasm run auto` 全自动平台/谱系调度、单次扫描 `modBAM` 解码、跨界细菌防污染竞争（`seeddb/full-eukaryota.ovseed`、`--ovseed-compete-kingdoms`）、混池单倍型分相（`--resolve-pooled-haplotypes`）、`organelle.unresolved.gfa` 保留、苔藓全目标深度一致性净度修复、同长度类缺口抛光与多平台自动编译发布。
 - **[1.1.0](docs/release-1.1.0.md)** — 植物细胞器 `5mC`/`6mA` 甲基化分析与表观 NUMT/NUPT 分离（`check methylation` 及 `run hifi`/`run ont` modBAM 支持）、原生 ONT R10 Simplex 相位重叠自纠错、叶绿体标准 `LSC-IRb-SSC-IRa` 定向及群体/浅深度修复。
 - **[1.0.0](docs/release-1.0.0.md)** — 物种泛图重建 v4（`pan reconstruct` 双层证据输出）与千样本群体汇总引擎（`pan cohort`）。
 - **[0.9.0](docs/release-0.9.0.md)** — 双端短读段缺口闭合、EM 同聚物抛光与组装遍历自检。

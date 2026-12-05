@@ -1,4 +1,4 @@
-{% set version = "1.2.0" %}
+{% set version = "1.2.1" %}
 
 package:
   name: ovasm
@@ -6,7 +6,7 @@ package:
 
 source:
   url: https://github.com/forageseed/ovasm/archive/refs/tags/v{{ version }}.tar.gz
-  sha256: 332df6ca396d56711793590e8b46fff9f3c8a18dc7155ae91705b1264aa3d674
+  sha256: fa187ca55637c558417c0f61b066bb2341eeaf82a03cc335be091fae5e132d9f
 
 build:
   number: 0
