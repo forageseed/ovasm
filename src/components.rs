@@ -625,6 +625,58 @@ fn read_unique_component(seq: &[u8], kmer_comp: &FxHashMap<u64, u32>) -> Option<
     found
 }
 
+fn paired_component_links(
+    g: &crate::evidence::Graph,
+    parts: &[Vec<usize>],
+    reads: &[PathBuf],
+) -> Result<Vec<Vec<(usize, usize)>>> {
+    const AMBIGUOUS: u32 = u32::MAX;
+    let mut kmer_comp: FxHashMap<u64, u32> = FxHashMap::default();
+    for (cid, part) in parts.iter().enumerate() {
+        let cid_u32 = cid as u32;
+        for &seg in part {
+            let seq = &g.seqs[seg];
+            for (_, kmer) in crate::kmer::CanonicalKmers::new(seq, 31) {
+                kmer_comp.entry(kmer)
+                    .and_modify(|prev| if *prev != cid_u32 { *prev = AMBIGUOUS; })
+                    .or_insert(cid_u32);
+            }
+        }
+    }
+    kmer_comp.retain(|_, &mut v| v != AMBIGUOUS);
+    let mut adj = vec![Vec::new(); parts.len()];
+    if kmer_comp.is_empty() {
+        return Ok(adj);
+    }
+    let mut pair_first: FxHashMap<u64, u32> = FxHashMap::default();
+    let mut mate_links: FxHashMap<(usize, usize), usize> = FxHashMap::default();
+    let (rx, worker) = crate::recruit::read_batches(reads);
+    for batch in rx {
+        for read in batch {
+            let key = hash_pair_name(crate::recruit::sample_name(&read.id, true));
+            let comp = read_unique_component(&read.seq, &kmer_comp)
+                .map_or(AMBIGUOUS, |c| c as u32);
+            if let Some(first) = pair_first.remove(&key) {
+                if first != AMBIGUOUS && comp != AMBIGUOUS && first != comp {
+                    let (a, b) = (first as usize, comp as usize);
+                    *mate_links.entry((a, b)).or_default() += 1;
+                    *mate_links.entry((b, a)).or_default() += 1;
+                }
+            } else {
+                pair_first.insert(key, comp);
+            }
+        }
+    }
+    worker.join().map_err(|_| anyhow::anyhow!("paired component reader panicked"))??;
+    for ((a, b), count) in mate_links {
+        adj[a].push((b, count));
+    }
+    Ok(adj)
+}
+
+mod pan_plastid;
+pub(crate) use pan_plastid::PanPlastid;
+
 fn apply_short_guard_propagation<'a>(
     components: &mut [ComponentReport],
     removed: &mut FxHashSet<&'a str>,
@@ -689,50 +741,7 @@ fn apply_short_guard_propagation<'a>(
     if !has_gene_free_kept {
         return Ok(());
     }
-    const AMBIGUOUS: u32 = u32::MAX;
-    let mut kmer_comp: FxHashMap<u64, u32> = FxHashMap::default();
-    for (cid, part) in parts.iter().enumerate() {
-        let cid_u32 = cid as u32;
-        for &seg in part {
-            let seq = &g.seqs[seg];
-            if seq.len() < 31 { continue; }
-            for (_, kmer) in crate::kmer::CanonicalKmers::new(seq, 31) {
-                kmer_comp.entry(kmer)
-                    .and_modify(|prev| if *prev != cid_u32 { *prev = AMBIGUOUS; })
-                    .or_insert(cid_u32);
-            }
-        }
-    }
-    kmer_comp.retain(|_, &mut v| v != AMBIGUOUS);
-    if kmer_comp.is_empty() {
-        return Ok(());
-    }
-
-    let mut pair_first: FxHashMap<u64, u32> = FxHashMap::default();
-    let mut mate_links: FxHashMap<(usize, usize), usize> = FxHashMap::default();
-    let (rx, worker) = crate::recruit::read_batches(&existing);
-    for batch in rx {
-        for read in batch {
-            let key = hash_pair_name(crate::recruit::sample_name(&read.id, true));
-            let comp = read_unique_component(&read.seq, &kmer_comp)
-                .map_or(AMBIGUOUS, |c| c as u32);
-            if let Some(first) = pair_first.remove(&key) {
-                if first != AMBIGUOUS && comp != AMBIGUOUS && first != comp {
-                    let (a, b) = (first as usize, comp as usize);
-                    *mate_links.entry((a, b)).or_default() += 1;
-                    *mate_links.entry((b, a)).or_default() += 1;
-                }
-            } else {
-                pair_first.insert(key, comp);
-            }
-        }
-    }
-    worker.join().map_err(|_| anyhow::anyhow!("paired component reader panicked"))??;
-
-    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); components.len()];
-    for ((a, b), count) in mate_links {
-        adj[a].push((b, count));
-    }
+    let adj = paired_component_links(g, parts, &existing)?;
 
     loop {
         let mut changed = false;
@@ -821,14 +830,14 @@ pub fn run_with_other(
     out_json: &Path,
     other_words: Option<&FxHashSet<u64>>,
 ) -> Result<ComponentsReport> {
-    run_with_short_guard(gfa, organelle, panel, p, out_gfa, out_json, other_words, None, None)
+    run_with_short_guard(gfa, organelle, panel, p, out_gfa, out_json, other_words, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_with_short_guard(
     gfa: &Path, organelle: &str, panel: &Panel, p: &ComponentParams,
     out_gfa: &Path, out_json: &Path, other_words: Option<&FxHashSet<u64>>,
-    guard: Option<&ShortGuard>, paired_reads: Option<&[PathBuf]>,
+    guard: Option<&ShortGuard>, pan_plastid: Option<&PanPlastid>, paired_reads: Option<&[PathBuf]>,
 ) -> Result<ComponentsReport> {
     let stage_guard = crate::metrics::StageGuard::start("components");
     let target_is_mito = match organelle {
@@ -851,9 +860,6 @@ pub(crate) fn run_with_short_guard(
             .and_then(|t| crate::unify::depth(t, g.seqs[s].len()))
             .map(|d| d.0)
     };
-    let mut links: Vec<(usize, usize)> = g.links.iter().map(|&(a, b)| (a.0, b.0)).collect();
-    if guard.is_some() { protect_physical_tracks(&text, &g.names, &mut links); }
-    let parts = components_of(g.names.len(), &links);
     // one stretch is a gene on assembled sequence, which holds each gene once
     let ip = PanelParams {
         k: p.k,
@@ -862,11 +868,38 @@ pub(crate) fn run_with_short_guard(
         min_gene_segments: 1,
         ..PanelParams::default()
     };
+    let mut links: Vec<(usize, usize)> = g.links.iter().map(|&(a, b)| (a.0, b.0)).collect();
+    let native_links = links.len();
+    if guard.is_some() || pan_plastid.is_some() {
+        protect_physical_tracks(&text, &g.names, &mut links);
+    }
+    let (plastid_branches, observed_plastid_branches) = if let Some((competition, reads)) =
+        pan_plastid.filter(|_| target_is_mito).zip(paired_reads)
+    {
+        let has_mt_gene = |part: &[usize]| {
+            sequence_genes(part.iter().map(|&s| g.seqs[s].as_slice()), panel, &ip).0.genes > 0
+        };
+        let (observed, protected) = competition.observed_spillover(
+            &g, &links[native_links..], &depth_of, reads, &has_mt_gene,
+        )?;
+        let mut excluded = competition.unanchored_branches(
+            &g, &links[..native_links], &links[native_links..], &depth_of, reads, &has_mt_gene,
+        )?;
+        excluded.extend(observed.iter().copied());
+        excluded.retain(|i| !protected.contains(i));
+        links.retain(|(a, b)| excluded.contains(a) == excluded.contains(b));
+        (excluded, observed)
+    } else {
+        (FxHashSet::default(), FxHashSet::default())
+    };
+    let parts = components_of(g.names.len(), &links);
     // segment ends with a link: (segment, right end?); `L a + b +` joins a's right end to b's left
     let mut linked_ends: FxHashSet<(usize, bool)> = FxHashSet::default();
     for &((a, fa), (b, fb)) in &g.links {
-        linked_ends.insert((a, fa));
-        linked_ends.insert((b, !fb));
+        if plastid_branches.contains(&a) == plastid_branches.contains(&b) {
+            linked_ends.insert((a, fa));
+            linked_ends.insert((b, !fb));
+        }
     }
     let mut stats = Vec::new();
     let mut genes = Vec::new();
@@ -1032,6 +1065,11 @@ pub(crate) fn run_with_short_guard(
             }
             GuardEvidence { status, host_depth_ratio: ratio.filter(|r| r.is_finite()), signal }
         });
+        if part.iter().any(|i| observed_plastid_branches.contains(i)) {
+            (kept, reason) = (false, "pan_observed_plastid_without_host_flank");
+        } else if plastid_branches.contains(&part[0]) {
+            (kept, reason) = (false, "pan_plastid_spillover_branch");
+        }
         if !kept {
             removed.extend(part.iter().map(|&s| g.names[s].as_str()));
         }
@@ -1077,6 +1115,9 @@ pub(crate) fn run_with_short_guard(
             &mut components, &mut removed, &g, parts.as_slice(), paired_reads,
         )?;
     }
+    if let Some(guard) = pan_plastid.filter(|_| target_is_mito) {
+        guard.exclude(&g, &parts, &mut components, &mut removed, depth_of, paired_reads)?;
+    }
     for (path, assignment) in [
         (&p.out_assigned_gfa, "candidate_target"),
         (&p.out_unassigned_gfa, "unassigned"),
@@ -1090,18 +1131,19 @@ pub(crate) fn run_with_short_guard(
             fs::write(path, filter_gfa(&text, &omit).0)?;
         }
     }
-    let (filtered, removed_lines) = filter_gfa_with_walks(&text, &removed, guard.is_some());
+    let physical_tracks = guard.is_some() || pan_plastid.is_some();
+    let (filtered, removed_lines) = filter_gfa_with_walks(&text, &removed, physical_tracks);
     fs::create_dir_all(out_gfa.parent().unwrap_or(Path::new(".")))?;
     fs::write(out_gfa, filtered)?;
     // the safety net's removed components, kept apart for whoever wants to look at them
-    let excluded_gfa = if (p.gene_free_safety_net || guard.is_some()) && !removed.is_empty() {
+    let excluded_gfa = if (p.gene_free_safety_net || guard.is_some() || pan_plastid.is_some()) && !removed.is_empty() {
         let kept_segments: FxHashSet<&str> = components
             .iter()
             .filter(|c| c.kept)
             .flat_map(|c| c.segments.iter().map(String::as_str))
             .collect();
         let path = out_json.with_file_name(EXCLUDED_GFA);
-        fs::write(&path, filter_gfa_with_walks(&text, &kept_segments, guard.is_some()).0)?;
+        fs::write(&path, filter_gfa_with_walks(&text, &kept_segments, physical_tracks).0)?;
         Some(EXCLUDED_GFA.to_string())
     } else {
         None
@@ -1743,6 +1785,101 @@ mod tests {
         )
         .is_err());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pan_plastid_exclusion_keeps_shared_and_physically_linked_mtpt() {
+        let dir = std::env::temp_dir().join(format!("ovasm-pan-plastid-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let sample = |mut seed: u64, n| -> String {
+            (0..n).map(|_| b"ACGT"[(xorshift(&mut seed) & 3) as usize] as char).collect()
+        };
+        let mito = sample(120, 1200);
+        let detached = sample(121, 530);
+        let mate_linked = sample(122, 530);
+        let graph_linked = sample(123, 530);
+        let shared = sample(124, 530);
+        let shallow = sample(125, 530);
+        let spillover_branch = sample(126, 700);
+        let read_linked = sample(127, 730);
+        let pan = PanPlastid::new(
+            [&mito, &shared].into_iter().map(|s| s.as_bytes()),
+            [&detached, &mate_linked, &graph_linked, &shared, &shallow, &spillover_branch, &read_linked]
+                .into_iter().map(|s| s.as_bytes()),
+        );
+        let gfa = dir.join("native.gfa");
+        fs::write(&gfa, format!(
+            "S\tmt\t{mito}\tdp:f:32\nS\tdetached\t{detached}\tdp:f:210\n\
+             S\tmate\t{mate_linked}\tdp:f:210\nS\tgraph\t{graph_linked}\tdp:f:210\n\
+             S\tshared\t{shared}\tdp:f:210\nS\tshallow\t{shallow}\tdp:f:40\n\
+             S\tspill\t{spillover_branch}\tdp:f:210\nS\tjunction\t{read_linked}\tdp:f:210\n\
+             L\tmt\t+\tgraph\t+\t0M\nL\tshared\t+\tspill\t+\t0M\nL\tshared\t+\tjunction\t+\t0M\n"
+        )).unwrap();
+        let reads = dir.join("reads.fastq");
+        let qual = "I".repeat(150);
+        fs::write(&reads, format!(
+            "@bridge/1\n{}\n+\n{qual}\n@bridge/2\n{}\n+\n{qual}\n@junction\n{}{}\n+\n{qual}\n",
+            &mito[..150], &mate_linked[..150], &mito[..75], &read_linked[..75],
+        )).unwrap();
+        let out = dir.join("kept.gfa");
+        let report = run_with_short_guard(
+            &gfa, "mitochondrion", &panel(), &ComponentParams::default(),
+            &out, &dir.join("components.json"), None, None, Some(&pan), Some(&[reads]),
+        ).unwrap();
+        assert_eq!(report.removed_components, 2);
+        assert_eq!(report.removed_length, detached.len() + spillover_branch.len());
+        for (name, why) in [("detached", "pan_plastid_spillover"), ("spill", "pan_plastid_spillover_branch")] {
+            let excluded = report.components.iter().find(|c| c.segments == [name]).unwrap();
+            assert!(!excluded.kept);
+            assert_eq!(excluded.reason, why);
+        }
+        let output = fs::read_to_string(out).unwrap();
+        assert!(output.lines().any(|line| line == "L\tmt\t+\tgraph\t+\t0M"));
+        for name in ["mt", "mate", "graph", "shared", "shallow", "junction"] {
+            assert!(output.lines().any(|line| line.starts_with(&format!("S\t{name}\t"))));
+        }
+    }
+
+    #[test]
+    fn an_observed_plastid_copy_needs_a_local_mitochondrial_flank() {
+        let dir = std::env::temp_dir().join(format!("ovasm-observed-pan-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // Insert lengths are learned from uniquely placing these pairs. The
+        // stop-rich repetitive fixture used by the gene tests cannot do that.
+        let sequence = |n, mut state: u64| -> String {
+            (0..n).map(|_| b"ACGT"[(xorshift(&mut state) & 3) as usize] as char).collect()
+        };
+        let mito = sequence(3_100, 328);
+        let detached = sequence(1_000, 329);
+        let integrated = sequence(800, 330);
+        let pan = PanPlastid::new(
+            [mito.as_bytes(), &detached.as_bytes()[..750], integrated.as_bytes()],
+            [detached.as_bytes(), integrated.as_bytes()],
+        ).with_observed_plastid([detached.as_bytes(), integrated.as_bytes()]);
+        let gfa = dir.join("source.gfa");
+        fs::write(&gfa, format!(
+            "S\tmt\t{mito}\tdp:f:34\nS\tpt\t{detached}\tdp:f:199\nS\tmtpt\t{integrated}\tdp:f:155\nL\tmt\t+\tmtpt\t+\t0M\n"
+        )).unwrap();
+        let reads = dir.join("reads.fasta");
+        let mut library = String::new();
+        for start in (10..2_600).step_by(33) {
+            let mate = crate::evidence::revcomp(&mito.as_bytes()[start + 205..start + 355]);
+            library.push_str(&format!(">control{start}/1\n{}\n>control{start}/2\n{}\n",
+                &mito[start..start + 150], String::from_utf8(mate).unwrap()));
+        }
+        for left in 65..85 {
+            library.push_str(&format!(">junction{left}\n{}{}\n",
+                &mito[mito.len() - left..], &integrated[..150 - left]));
+        }
+        fs::write(&reads, library).unwrap();
+        let out = dir.join("kept.gfa");
+        let report = run_with_short_guard(&gfa, "mitochondrion", &panel(), &ComponentParams::default(),
+            &out, &dir.join("components.json"), None, None, Some(&pan), Some(&[reads])).unwrap();
+        let pt = report.components.iter().find(|c| c.segments == ["pt"]).unwrap();
+        assert!(!pt.kept);
+        assert_eq!(pt.reason, "pan_observed_plastid_without_host_flank");
+        assert!(fs::read_to_string(out).unwrap().contains("L\tmt\t+\tmtpt\t+\t0M"));
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

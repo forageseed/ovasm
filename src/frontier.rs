@@ -364,6 +364,9 @@ pub struct Extension {
     /// outnumbered `present_reference_kmers` and the walk was redone keeping bridges only
     /// (`extend`).
     pub unbridged_walk_kmers: Option<usize>,
+    /// Steps refused because a competing plastid panel explains their sequence and depth.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub plastid_steps_held: usize,
     #[serde(skip)]
     pub sequences: Vec<Vec<u8>>,
 }
@@ -391,6 +394,22 @@ pub fn extend(
     reference: &[Vec<u8>],
     stored_bases: u64,
     p: &Params,
+) -> Extension {
+    extend_with_plastid(counts, reference, stored_bases, p, None)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PlastidCompetitor<'a> {
+    pub words: &'a FxHashSet<u64>,
+    pub depth: f64,
+}
+
+pub(crate) fn extend_with_plastid(
+    counts: &KmerCounts,
+    reference: &[Vec<u8>],
+    stored_bases: u64,
+    p: &Params,
+    plastid: Option<PlastidCompetitor<'_>>,
 ) -> Extension {
     let w = Words::new(counts.k);
     let mut known: FxHashSet<u64> = FxHashSet::default();
@@ -440,6 +459,11 @@ pub fn extend(
     let Some(at_depth) = set_depth(&mut ext, depth, p) else {
         return ext;
     };
+    // Compare abundances from the same WGS count table. The target's own
+    // known words, including shared mitochondrial plastid transfers, stay in the walk.
+    let plastid_guard = plastid
+        .filter(|pt| pt.depth >= 2.5 * depth)
+        .map(|pt| (pt.words, (pt.depth * 0.5).max(2.5 * depth)));
     ext.present_reference_kmers = depths.iter().filter(|&&c| at_depth(c)).count();
     // Ends: a present reference k-mer whose next one along the sequence (either strand) is not,
     // or that ends the sequence. Node sequences end where the graph goes on; their walk rejoins
@@ -466,7 +490,7 @@ pub fn extend(
         .collect();
     let budget = (p.max_fold * stored_bases as f64) as usize;
     let before = ext.clone();
-    walk(counts, &known, ends.clone(), at_depth, budget, p, false, &mut ext);
+    walk(counts, &known, ends.clone(), at_depth, budget, p, false, plastid_guard, &mut ext);
     // What an individual's organelle holds that its reference lacks is a share of what the
     // reference holds of it: rice's six pan reconstructions walked 0-23% of their present
     // reference k-mers (rice_715's mitochondrion 82,125 of 358,692). A walk that takes more than
@@ -486,7 +510,7 @@ pub fn extend(
     if ext.new_kmers > ext.present_reference_kmers || ext.dead_ends > ext.ends {
         let all = ext.new_kmers;
         ext = before;
-        walk(counts, &known, ends, at_depth, budget, p, true, &mut ext);
+        walk(counts, &known, ends, at_depth, budget, p, true, plastid_guard, &mut ext);
         ext.unbridged_walk_kmers = Some(all);
     }
     ext
@@ -570,7 +594,7 @@ pub fn extend_from_kmers(
         ext.ends_held = found - ends.len();
     }
     let ends: Vec<u64> = ends.into_iter().map(|e| e.0).collect();
-    walk(counts, known, ends, at_depth, budget, p, true, &mut ext);
+    walk(counts, known, ends, at_depth, budget, p, true, None, &mut ext);
     ext
 }
 
@@ -741,6 +765,7 @@ fn walk(
     budget: usize,
     p: &Params,
     bridges_only: bool,
+    plastid_guard: Option<(&FxHashSet<u64>, f64)>,
     ext: &mut Extension,
 ) {
     let w = Words::new(counts.k);
@@ -772,9 +797,26 @@ fn walk(
             let next: Vec<(u64, u32)> = w
                 .successors(word)
                 .into_iter()
-                .filter(|&x| known.contains(&w.canonical(x)) || gc_ok(w, x, p.max_gc_frac))
-                .map(|x| (x, counts.get(w.canonical(x))))
-                .filter(|&(_, c)| at_depth(c))
+                .filter_map(|x| {
+                    let key = w.canonical(x);
+                    let shared = known.contains(&key);
+                    if !shared && !gc_ok(w, x, p.max_gc_frac) {
+                        return None;
+                    }
+                    let count = counts.get(key);
+                    if !at_depth(count) {
+                        return None;
+                    }
+                    // Apply competition before dominance: a plastid branch
+                    // can otherwise hide the weaker mitochondrial successor.
+                    if !shared && plastid_guard.is_some_and(|(words, minimum)| {
+                        f64::from(count) >= minimum && words.contains(&key)
+                    }) {
+                        ext.plastid_steps_held += 1;
+                        return None;
+                    }
+                    Some((x, count))
+                })
                 .collect();
             let Some(top) = next.iter().map(|n| n.1).max() else {
                 ext.dead_ends += 1;
@@ -1079,6 +1121,47 @@ mod tests {
             assert_eq!(table.get(x), 8);
         }
         assert_eq!(table.get(canonical(forward_kmers(&random(40, 99))[0].1)), 0);
+    }
+
+    #[test]
+    fn a_deep_plastid_successor_does_not_hide_the_mitochondrial_branch() {
+        let prefix = random(800, 52);
+        let mut extension = random(420, 53);
+        extension[0] = b'A';
+        let mut plastid_tail = random(400, 54);
+        plastid_tail[0] = b'C';
+        let mitochondrion = [prefix.as_slice(), &extension].concat();
+        let plastid = [&prefix[prefix.len() - 80..], &plastid_tail].concat();
+        let table = KmerCounts::new(18);
+        for _ in 0..30 {
+            table.add_seq(&mitochondrion);
+        }
+        for _ in 0..210 {
+            table.add_seq(&plastid);
+        }
+        let words = |s: &[u8]| -> FxHashSet<u64> {
+            CanonicalKmers::new(s, K).map(|(_, key)| key).collect()
+        };
+        let pt_words = words(&plastid);
+        let mt_tail_words = words(&extension);
+        let pt_tail_words = words(&plastid_tail);
+        let params = Params::default();
+        let reference = [prefix];
+        let unguarded = extend(&table, &reference, 800, &params);
+        let guarded = extend_with_plastid(
+            &table, &reference, 800, &params,
+            Some(PlastidCompetitor { words: &pt_words, depth: 210.0 }),
+        );
+        let emitted = |ext: &Extension| -> FxHashSet<u64> {
+            ext.sequences.iter().flat_map(|seq| words(seq)).collect()
+        };
+        let unguarded_words = emitted(&unguarded);
+        let guarded_words = emitted(&guarded);
+        assert!(unguarded_words.intersection(&pt_tail_words).count() > 300);
+        assert_eq!(unguarded_words.intersection(&mt_tail_words).count(), 0);
+        assert!(guarded.plastid_steps_held > 0);
+        assert_eq!(guarded_words.intersection(&pt_tail_words).count(), 0);
+        assert!(guarded_words.intersection(&mt_tail_words).count() > 300);
     }
 
     #[test]

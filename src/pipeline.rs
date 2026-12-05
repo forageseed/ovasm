@@ -318,6 +318,9 @@ pub struct Outcome {
     /// filter, of the components it kept (the molecules are the target organelle's, and the
     /// nuclear repeats beside it are not what they should explain).
     pub total_length: u64,
+    /// Bases owned by the blunt graph. Used for pan mitochondrial short-read
+    /// attempts so the same overlapping sequence does not inflate the denominator.
+    pub blunt_bases: Option<u64>,
     /// Unitigs of the graph and their ends without a link (`assemble::open_ends`; of the
     /// components kept by the filter).
     pub unitigs: usize,
@@ -325,13 +328,18 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    fn graph_bases(&self) -> u64 {
+        self.blunt_bases.unwrap_or(self.total_length)
+    }
+
     /// Molecule bases over graph bases (0 without a molecule or a graph); above 1 when
     /// molecules repeat what the graph holds once.
     pub fn explained(&self) -> f64 {
-        if self.molecules == 0 || self.total_length == 0 {
+        let bases = self.graph_bases();
+        if self.molecules == 0 || bases == 0 {
             0.0
         } else {
-            self.molecule_bases as f64 / self.total_length as f64
+            self.molecule_bases as f64 / bases as f64
         }
     }
 
@@ -528,16 +536,28 @@ fn sr_ladder_with_evidence_floor(a: &mut impl Attempts, floor: Option<u64>, clos
     // in a pan reconstruction: k 127 held 213 kb in 39 pieces, k 99 438 kb in 42; with half the
     // bases as the only bar k 127 was kept and 27% of the held-out mitochondrion came out).
     let floor = floor.unwrap_or(0);
-    let qualifies = |o: &Outcome| o.accepted() && o.total_length >= floor / 2;
+    let qualifies = |o: &Outcome| o.accepted() && o.graph_bases() >= floor / 2;
     // Fewer pieces is the better genome only among attempts whose molecules hold as much of it:
     // an attempt that explains none of its graph has no piece at all. Rice SAMEA115396709's
     // mitochondrion in a pan reconstruction: k 77 gave 9 molecules of 54,837 bp, k 55 one of
     // 1,717 bp (no piece), neither accepted, and k 55 was kept for its fewer pieces, though both
     // graphs held 99% of the mitochondrion.
     let held = |o: &Outcome| if o.accepted() { floor } else { o.molecule_bases.min(floor) };
+    // Different k values spell different lengths at repeats and open ends. In a pan
+    // mitochondrial assembly, give a graph at least 95% of the read-covered reference
+    // span full credit when its accepted molecules reach the full span in total length.
+    // A slightly longer graph should not outrank an assembly that delivers fewer pieces.
+    let covered = |o: &Outcome| {
+        let graph_bases = o.graph_bases();
+        if !closed && o.accepted() && graph_bases >= floor - floor / 20 && o.molecule_bases >= floor {
+            floor
+        } else {
+            graph_bases.min(floor)
+        }
+    };
     let better = |o: &Outcome, b: &Outcome| {
-        (qualifies(o), o.accepted(), o.total_length.min(floor), held(o), std::cmp::Reverse(o.pieces), std::cmp::Reverse(if closed { o.open_ends } else { 0 }), o.molecule_bases, o.k)
-            > (qualifies(b), b.accepted(), b.total_length.min(floor), held(b), std::cmp::Reverse(b.pieces), std::cmp::Reverse(if closed { b.open_ends } else { 0 }), b.molecule_bases, b.k)
+        (qualifies(o), o.accepted(), covered(o), held(o), std::cmp::Reverse(o.pieces), std::cmp::Reverse(if closed { o.open_ends } else { 0 }), o.molecule_bases, o.k)
+            > (qualifies(b), b.accepted(), covered(b), held(b), std::cmp::Reverse(b.pieces), std::cmp::Reverse(if closed { b.open_ends } else { 0 }), b.molecule_bases, b.k)
     };
     let mut tried: Vec<Outcome> = Vec::new();
     let mut best = 0usize;
@@ -597,6 +617,7 @@ struct ComponentFilter {
     panel: Panel,
     params: ComponentParams,
     short_guard: Option<crate::seed_detect_cli::first_round::ShortGuard>,
+    pan_plastid: Option<components::PanPlastid>,
 }
 
 impl ComponentFilter {
@@ -615,6 +636,7 @@ impl ComponentFilter {
             panel,
             params: ComponentParams::default(),
             short_guard: None,
+            pan_plastid: None,
         })
     }
 
@@ -627,6 +649,7 @@ impl ComponentFilter {
             panel: Panel::embedded(k, &[])?,
             params: ComponentParams { judge_depth: false, reject_other_without_reference: true, ..ComponentParams::default() },
             short_guard: None,
+            pan_plastid: None,
         })
     }
 
@@ -644,6 +667,7 @@ impl ComponentFilter {
                 ..ComponentParams::default()
             },
             short_guard: None,
+            pan_plastid: None,
         })
     }
 
@@ -661,6 +685,7 @@ impl ComponentFilter {
                 ..ComponentParams::default()
             },
             short_guard: None,
+            pan_plastid: None,
         })
     }
 
@@ -679,6 +704,7 @@ impl ComponentFilter {
             json,
             other,
             self.short_guard.as_ref(),
+            self.pan_plastid.as_ref(),
             paired_reads,
         )?;
         if report.removed_components > 0 {
@@ -695,7 +721,13 @@ impl ComponentFilter {
     }
 
     fn guard_artifacts(&self) -> &'static [&'static str] {
-        if self.short_guard.is_some() { &[components::EXCLUDED_GFA, components::EXCLUDED_BINS] } else { &[] }
+        if self.short_guard.is_some() {
+            &[components::EXCLUDED_GFA, components::EXCLUDED_BINS]
+        } else if self.pan_plastid.is_some() {
+            &[components::EXCLUDED_GFA]
+        } else {
+            &[]
+        }
     }
 
     fn clear_guard_artifacts(&self, dir: &Path) -> Result<()> {
@@ -945,7 +977,8 @@ impl Attempts for GraphAttempts<'_> {
         let (graph, total_length, unitigs) = match self.filter {
             Some(f) => {
                 let stage = StageGuard::start("filter");
-                let paired = (self.read_type == ReadType::Sr && f.short_guard.is_some()).then_some(self.reads);
+                let paired = (self.read_type == ReadType::Sr
+                    && (f.short_guard.is_some() || f.pan_plastid.is_some())).then_some(self.reads);
                 let kept = f.keep_target(&graph, &filtered, &components_json, self.finished_plastid_words, paired)?;
                 stage.finish_with(json!({
                     "graph": file_name(&filtered),
@@ -988,6 +1021,7 @@ impl Attempts for GraphAttempts<'_> {
                 circular_bases: 0,
                 pieces: 0,
                 total_length,
+                blunt_bases: None,
                 unitigs,
                 open_ends,
             });
@@ -1015,10 +1049,20 @@ impl Attempts for GraphAttempts<'_> {
                 circular_bases: 0,
                 pieces: 0,
                 total_length: 0,
+                blunt_bases: None,
                 unitigs: 0,
                 open_ends: 0,
             });
         }
+        let blunt_bases = if self.read_type == ReadType::Sr
+            && self.filter.is_some_and(|f| f.pan_plastid.is_some())
+        {
+            let parsed = crate::evidence::parse_gfa(&graph)?;
+            let blunt = crate::unify::blunt_with(&parsed, |_, _| Ok(()))?;
+            Some((0..blunt.pieces.len()).map(|p| blunt.piece_len(p) as u64).sum())
+        } else {
+            None
+        };
         log("evaluating read support and repeat pairings");
         let t_ev = Instant::now();
         evidence_argv(&graph, self.reads, &d.join("evidence.json"), self.read_type).run()?;
@@ -1056,6 +1100,7 @@ impl Attempts for GraphAttempts<'_> {
                 .filter(|m| m["length"].as_u64().unwrap_or(0) >= MIN_PIECE)
                 .count(),
             total_length,
+            blunt_bases,
             unitigs,
             open_ends,
         };
@@ -5033,7 +5078,7 @@ fn shallow_gate_retry(
         let mut plastid_bait = crate::graph_end_addback::Words::default();
         let mut recruited = recruit_all(&c, &[organelle], &mut files, &mut gate, &mut plastid_bait)?;
         let r = recruited.remove(organelle).expect("one entry per organelle")?;
-        assemble_organelle(&c, organelle, &r, &c.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, pooled_phase, &[], gate.as_deref(), None, None)
+        assemble_organelle(&c, organelle, &r, &c.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, pooled_phase, &[], gate.as_deref(), None, None, None)
     };
     let mut open = 0;
     let mut skipped = false;
@@ -5366,6 +5411,7 @@ fn assemble_organelle(
     shared_gate: Option<&crate::seedfree::DepthGate>,
     finished_plastid: Option<&FinishedPlastid<'_>>,
     retained_replay_dir: Option<&Path>,
+    pan_plastid: Option<components::PanPlastid>,
 ) -> Result<Value> {
     let overall_guard = StageGuard::start(format!("{organelle}:assembly"));
     let mut stage_profiles: Vec<StageRecord> = Vec::new();
@@ -5397,8 +5443,11 @@ fn assemble_organelle(
             existing.short_guard = Some(guard);
         } else {
             filter = Some(ComponentFilter { organelle: organelle.to_owned(), panel: panel.expect("guard-only panel"),
-                params: ComponentParams::default(), short_guard: Some(guard) });
+                params: ComponentParams::default(), short_guard: Some(guard), pan_plastid: None });
         }
+    }
+    if let Some(filter) = &mut filter {
+        filter.pan_plastid = pan_plastid;
     }
     let start = match cfg.read_type {
         ReadType::Hifi => cfg.assemble_k.or_else(|| start_k(&recruited.recruitment)),
@@ -5799,10 +5848,14 @@ fn assemble_organelle(
     if let Some(floor) = sr_min_graph_bases {
         write_json(&dir.join("pan_retry_floor.json"), &json!({
             "floor_bases": floor, "chosen": ladder.chosen, "accepted": ladder.accepted,
-            "basis": "uniquely placed reference bases covered by complete target reads: an attempt qualifies at half of them and attempts are ranked by how many of them their graph holds; a retry guard, not a genome size, proof of origin or completeness",
-            "attempts": ladder.tried.iter().map(|o| json!({"k": o.k, "graph_bases": o.total_length,
+            "basis": if organelle == "mitochondrion" {
+                "acceptance uses graph length after coalescing overlaps, with a minimum of half the reference span covered by complete target reads; full ranking credit at 95% graph span also requires accepted molecules with total length at least the full span"
+            } else {
+                "uniquely placed reference bases covered by complete target reads: an attempt qualifies at half of them and attempts are ranked by how many of them their graph holds; a retry guard, not a genome size, proof of origin or completeness"
+            },
+            "attempts": ladder.tried.iter().map(|o| json!({"k": o.k, "graph_bases": o.graph_bases(),
                 "molecules": o.molecules, "molecule_bases": o.molecule_bases,
-                "passes_floor": o.total_length >= floor / 2})).collect::<Vec<_>>(),
+                "passes_floor": o.graph_bases() >= floor / 2})).collect::<Vec<_>>(),
         }))?;
     }
     if ladder.result().total_length == 0 {
@@ -6194,6 +6247,9 @@ fn assemble_organelle(
                     "explained": o.explained(),
                     "accepted": o.accepted(),
                 });
+                if let Some(bp) = o.blunt_bases {
+                    item["blunt_graph_bases"] = json!(bp);
+                }
                 if let Some(p) = ap {
                     item["elapsed_seconds"] = json!(p.elapsed_seconds);
                     item["assemble_seconds"] = json!(p.assemble_seconds);
@@ -6610,13 +6666,13 @@ pub fn run(cfg: &RunConfig) -> Result<Value> {
 }
 
 pub(crate) fn run_with_pooled(cfg: &RunConfig, phase: crate::assemble::PooledPhaseInput<'_>) -> Result<Value> {
-    let mut report = run_assembly(cfg, None, None, phase)?;
+    let mut report = run_assembly(cfg, None, None, phase, None)?;
     withhold_failed(&cfg.out, &mut report)?;
     Ok(report)
 }
 
 pub(crate) fn run_with_sr_evidence_floor(cfg: &RunConfig, sr_min_graph_bases: Option<u64>) -> Result<Value> {
-    run_with_experimental_deep_bubble(cfg, sr_min_graph_bases, None)
+    run_with_experimental_deep_bubble(cfg, sr_min_graph_bases, None, None)
 }
 
 struct RetainedReplayCache(Option<PathBuf>);
@@ -6629,8 +6685,13 @@ impl Drop for RetainedReplayCache {
     }
 }
 
-pub(crate) fn run_with_experimental_deep_bubble(cfg: &RunConfig, sr_min_graph_bases: Option<u64>, experimental_deep_bubble_fraction: Option<f64>) -> Result<Value> {
-    run_assembly(cfg, sr_min_graph_bases, experimental_deep_bubble_fraction, crate::assemble::PooledPhaseInput::Off)
+pub(crate) fn run_with_experimental_deep_bubble(
+    cfg: &RunConfig,
+    sr_min_graph_bases: Option<u64>,
+    experimental_deep_bubble_fraction: Option<f64>,
+    pan_plastid: Option<components::PanPlastid>,
+) -> Result<Value> {
+    run_assembly(cfg, sr_min_graph_bases, experimental_deep_bubble_fraction, crate::assemble::PooledPhaseInput::Off, pan_plastid)
 }
 
 fn run_assembly(
@@ -6638,6 +6699,7 @@ fn run_assembly(
     sr_min_graph_bases: Option<u64>,
     experimental_deep_bubble_fraction: Option<f64>,
     pooled_phase: crate::assemble::PooledPhaseInput<'_>,
+    mut pan_plastid: Option<components::PanPlastid>,
 ) -> Result<Value> {
     if let Some(f) = experimental_deep_bubble_fraction {
         if cfg.read_type != ReadType::Sr || !(f > 0.0 && f <= 1.0) { bail!("experimental deep bubble fraction requires short reads and a value in (0, 1]"); }
@@ -6732,7 +6794,7 @@ fn run_assembly(
         let r = recruited
             .remove(organelle)
             .expect("one entry per organelle")?;
-        let report = assemble_organelle(cfg, organelle, &r, &cfg.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, pooled_phase, &[], shared_gate.as_deref(), None, retained_replay_dir.as_deref());
+        let report = assemble_organelle(cfg, organelle, &r, &cfg.out, files, sr_min_graph_bases, experimental_deep_bubble_fraction, pooled_phase, &[], shared_gate.as_deref(), None, retained_replay_dir.as_deref(), pan_plastid);
         if report.is_ok() {
             pipeline_guard.finish();
         }
@@ -6748,6 +6810,7 @@ fn run_assembly(
     let mut finished_plastid = None;
     let ordered = if preserve_pools { &["plastid", "mitochondrion"][..] } else { organelles };
     for &organelle in ordered {
+        let pan_plastid = if organelle == "mitochondrion" { pan_plastid.take() } else { None };
         let other_reads = reads_of
             .get(other_organelle(organelle))
             .cloned()
@@ -6756,7 +6819,7 @@ fn run_assembly(
             .remove(organelle)
             .expect("one entry per organelle")
             .and_then(|r| {
-                assemble_organelle(cfg, organelle, &r, &cfg.out.join(organelle), files.clone(), sr_min_graph_bases, experimental_deep_bubble_fraction, pooled_phase, &other_reads, shared_gate.as_deref(), finished_plastid.as_ref(), retained_replay_dir.as_deref())
+                assemble_organelle(cfg, organelle, &r, &cfg.out.join(organelle), files.clone(), sr_min_graph_bases, experimental_deep_bubble_fraction, pooled_phase, &other_reads, shared_gate.as_deref(), finished_plastid.as_ref(), retained_replay_dir.as_deref(), pan_plastid)
             });
         match result {
             Ok(report) => {
@@ -7597,6 +7660,7 @@ mod tests {
                 circular_bases: 0,
                 pieces: molecules,
                 total_length: GRAPH,
+                blunt_bases: None,
                 unitigs: 1,
                 open_ends: self.open.iter().find(|o| o.0 == used).map_or(0, |o| o.1),
             })
@@ -7679,6 +7743,7 @@ mod tests {
             circular_bases: 0,
             pieces: molecules,
             total_length,
+            blunt_bases: None,
             unitigs: 1,
             open_ends: 0,
         };
@@ -7750,6 +7815,7 @@ mod tests {
             circular_bases: circ_bp,
             pieces: 2,
             total_length: 1000,
+            blunt_bases: None,
             unitigs,
             open_ends,
         };
@@ -7816,6 +7882,7 @@ mod tests {
             circular_bases: circ_bp,
             pieces: 2,
             total_length: 1000,
+            blunt_bases: None,
             unitigs,
             open_ends,
         };
@@ -8011,7 +8078,8 @@ mod tests {
             fn restore(&mut self) -> Result<()> { Ok(()) }
             fn drop_stash(&mut self) -> Result<()> { Ok(()) }
         }
-        let o = |k, graph, molecules, bases| Outcome { k, total_length: graph, molecules, molecule_bases: bases, circular_bases: 0, pieces: molecules, unitigs: 1, open_ends: 0 };
+        let o = |k, graph, molecules, bases| Outcome { k, total_length: graph, blunt_bases: None,
+            molecules, molecule_bases: bases, circular_bases: 0, pieces: molecules, unitigs: 1, open_ends: 0 };
         let candidates = vec![o(127, 8931, 1, 5006), o(99, 220562, 3, 224833), o(77, 224785, 2, 230798), o(55, 226854, 1, 232196)];
         let mut a = Sized { outcomes: candidates.clone(), calls: vec![] };
         let r = sr_ladder_with_evidence_floor(&mut a, Some(244954), false).unwrap();
@@ -8034,6 +8102,27 @@ mod tests {
         let r = sr_ladder_with_evidence_floor(&mut e, Some(357_616), false).unwrap();
         assert!(r.accepted);
         assert_eq!(r.result().k, 99);
+        // A shorter k can inflate the graph while producing less sequence in many
+        // more fragments. The read-covered pan span is 372,097 bp.
+        let hp436 = vec![o(127, 357_399, 21, 355_308), o(99, 357_538, 2, 376_023),
+                         o(77, 359_126, 29, 355_337), o(55, 361_667, 38, 356_105)];
+        let mut f = Sized { outcomes: hp436, calls: vec![] };
+        let r = sr_ladder_with_evidence_floor(&mut f, Some(372_097), false).unwrap();
+        assert_eq!(r.result().k, 99);
+        // GP58's k=99 graph had many overlapping unitigs. After coalescing
+        // those overlaps it holds more of the observed span than k=127.
+        let k99 = o(99, 770_957, 25, 347_204);
+        assert!(!k99.accepted());
+        let overlap_aware = vec![
+            Outcome { blunt_bases: Some(359_424), ..o(127, 465_608, 26, 337_369) },
+            Outcome { blunt_bases: Some(409_210), ..k99 },
+            Outcome { blunt_bases: Some(427_618), ..o(77, 1_049_669, 33, 348_440) },
+            o(55, 1_129_201, 33, 343_925),
+        ];
+        let mut g = Sized { outcomes: overlap_aware, calls: vec![] };
+        let result = sr_ladder_with_evidence_floor(&mut g, Some(364_082), false).unwrap();
+        assert!(result.accepted);
+        assert_eq!(result.result().k, 99);
         // rice SAMEA115396710's plastid: k 127 one linear molecule in a graph with an open end
         // (the junction from the LSC into the inverted repeat lost), k 99 one in a closed graph
         let p710 = vec![Outcome { open_ends: 1, ..o(127, 113_758, 1, 113_758) }, o(99, 113_698, 1, 113_698), o(77, 113_700, 1, 113_700)];
@@ -8705,7 +8794,7 @@ mod tests {
             discovered: true,
             recruitment: Value::Null,
         };
-        let s = assemble_organelle(&cfg, "mitochondrion", &recruited, &cfg.out, BTreeMap::new(), None, None, Default::default(), &[], None, None, None)
+        let s = assemble_organelle(&cfg, "mitochondrion", &recruited, &cfg.out, BTreeMap::new(), None, None, Default::default(), &[], None, None, None, None)
             .unwrap();
         let filter = &s["component_filter"];
         assert_eq!(filter["kept_components"], json!(1), "{filter}");
