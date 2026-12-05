@@ -13,6 +13,7 @@ use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
+use crate::recruit::Rec;
 use crate::seed_detect::{is_unvetoed_seed, Detection, Detector, Hit, Marker, Method, Profile, Role};
 use crate::seeddb::Lineage;
 
@@ -39,7 +40,7 @@ pub(crate) struct DetectArgs {
     /// Prototype .ovseed JSON marker pack.
     #[arg(long)]
     library: PathBuf,
-    /// FASTQ or FASTA from one chemistry, optionally gzipped.
+    /// FASTQ, FASTA, BAM or uBAM from one chemistry. FASTQ and FASTA may be gzipped.
     #[arg(long, required = true, num_args = 1..)]
     reads: Vec<PathBuf>,
     /// Read type for this scan. Scan each input library of a hybrid independently.
@@ -481,15 +482,29 @@ fn next_record(
 ) -> Result<Option<Record>> {
     let Some(record) = reader.next() else { return Ok(None) };
     let record = record.with_context(|| format!("reading {} record {}", path.display(), ordinal + 1))?;
-    let id = record.id().split(|byte| byte.is_ascii_whitespace()).next().unwrap_or_default();
+    let record = Rec {
+        id: record.id().to_vec(),
+        seq: record.seq().into_owned(),
+        qual: if with_quality { record.qual().map(<[u8]>::to_vec) } else { None },
+    };
+    scanned_record(record, path, file_index, ordinal).map(Some)
+}
+
+fn scanned_record(read: Rec, path: &Path, file_index: usize, ordinal: usize) -> Result<Record> {
+    let id = read.id.split(|byte| byte.is_ascii_whitespace()).next().unwrap_or_default();
     if id.is_empty() {
         bail!("empty read ID at {} record {}", path.display(), ordinal + 1);
     }
     let id = std::str::from_utf8(id)
         .with_context(|| format!("non-UTF-8 read ID in {} record {}", path.display(), ordinal + 1))?;
-    let quality = if with_quality { record.qual().map(<[u8]>::to_vec) } else { None };
-    Ok(Some(Record { file_index, ordinal, id: id.to_owned(), raw_id: record.id().to_vec(),
-        bases: record.seq().into_owned(), quality }))
+    Ok(Record {
+        file_index,
+        ordinal,
+        id: id.to_owned(),
+        raw_id: read.id,
+        bases: read.seq,
+        quality: read.qual,
+    })
 }
 
 /// Commit ordered batches. A paired batch never splits a pair at the stopping boundary.
@@ -523,6 +538,29 @@ fn scan_inputs_until<T: Send>(
     match input {
         ScanInputs::Separate(reads) => {
             for (file_index, path) in reads.iter().enumerate() {
+                if crate::methylation::is_bam_path(path) {
+                    let input = std::slice::from_ref(path);
+                    let (records, reader) = if with_quality {
+                        crate::recruit::read_batches(input)
+                    } else {
+                        crate::recruit::read_batches_bam_sequences(input)
+                    };
+                    let stopped: Result<bool> = (|| {
+                        for (ordinal, read) in records.iter().flatten().enumerate() {
+                            if push(scanned_record(read, path, file_index, ordinal)?, None)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    })();
+                    drop(records);
+                    reader.join().expect("BAM marker reader panicked")
+                        .with_context(|| format!("reading BAM {}", path.display()))?;
+                    if stopped? {
+                        return Ok(true);
+                    }
+                    continue;
+                }
                 let mut reader = needletail::parse_fastx_file(path)
                     .with_context(|| format!("opening FASTX {}", path.display()))?;
                 let mut ordinal = 0;
@@ -805,4 +843,44 @@ pub(crate) fn run(args: DetectArgs) -> Result<()> {
     out.flush()?;
     println!("{}", report_path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn marker_scan_reads_unmapped_bam_in_file_order() -> Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "ovasm-marker-scan-{}.bam", std::process::id(),
+        ));
+        let mut writer = flate2::write::GzEncoder::new(
+            File::create(&path)?, flate2::Compression::fast(),
+        );
+        writer.write_all(b"BAM\x01\0\0\0\0\0\0\0\0")?;
+        for (name, bases) in [(b"read1\0", [0x12, 0x48]), (b"read2\0", [0x84, 0x21])] {
+            let mut record = vec![0; 32];
+            record[8] = name.len() as u8;
+            record[14] = 4;
+            record[16..20].copy_from_slice(&4_u32.to_le_bytes());
+            record.extend_from_slice(name);
+            record.extend_from_slice(&bases);
+            record.extend_from_slice(&[30; 4]);
+            writer.write_all(&(record.len() as u32).to_le_bytes())?;
+            writer.write_all(&record)?;
+        }
+        writer.finish()?;
+        let mut seen = Vec::new();
+        let result = scan_with(std::slice::from_ref(&path), <[u8]>::to_vec, |read, bases| {
+            seen.push((read.ordinal, read.id, bases));
+            Ok(())
+        });
+        fs::remove_file(&path)?;
+        result?;
+        assert_eq!(seen, [
+            (0, "read1".to_owned(), b"ACGT".to_vec()),
+            (1, "read2".to_owned(), b"TGCA".to_vec()),
+        ]);
+        Ok(())
+    }
 }

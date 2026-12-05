@@ -471,6 +471,19 @@ pub fn classify(seq: &[u8], bait: &BaitSet, p: &ClassifyParams) -> (Call, ReadSc
     classify_with(seq, bait, p, None)
 }
 
+/// Once recruitment stops, a long match to one target's established bait can
+/// support assembly even when the read's median depth is outside the band
+/// that allowed the target to grow.
+fn matches_established_target(seq: &[u8], bait: &BaitSet, p: &ClassifyParams, target: usize) -> bool {
+    let bit = 1 << target;
+    let (call, score) = classify(seq, bait, p);
+    matches!(call, Call::Organelle(mask) if mask == bit)
+        && score.cover_frac >= p.min_cover
+        && score.hit_frac >= 0.65
+        && score.longest_block as f64 >= 0.6 * seq.len() as f64
+        && (bait.targets.len() == 1 || score.exclusive_flank_mask & bit != 0)
+}
+
 /// `classify`, a tandem read recruited when `tandem` clears it.
 pub(crate) fn classify_with_blocks(
     seq: &[u8],
@@ -4516,6 +4529,22 @@ pub(crate) fn run_with_options_and_gate(
         .iter()
         .map(|t| t.from_reads.then_some("seeded_from_reads"))
         .collect();
+    let plant_mitochondrial_band = cfg.precomputed_gate.as_ref()
+        .and_then(|g| g.report.plant_mitochondrial_band)
+        .filter(|_| cfg.extend_gate);
+    let mito_band = |target: &str| {
+        plant_mitochondrial_band.filter(|_| target == LEFTOVER_TARGET)
+    };
+    if plant_mitochondrial_band.is_some() {
+        for (t, target) in bait.targets.iter_mut().enumerate() {
+            if target.name == LEFTOVER_TARGET {
+                target.min_cover = Some(0.60);
+            } else {
+                saturated[t] = true;
+                stopped[t] = Some("single_pass");
+            }
+        }
+    }
     let mut previous = vec![0u64; n_targets];
     // What each target's bait started with and has grown by (`RecruitConfig::growth_bound`).
     let start_kmers: Vec<usize> = if cfg.growth_bound.is_some() {
@@ -4543,7 +4572,9 @@ pub(crate) fn run_with_options_and_gate(
         && (wants_gate || cfg.bootstrap)
         && (cfg.iterations.max(1) > 1 || cfg.max_read_depth.is_some()))
     .then(crate::seedfree::GateSketch::default);
-    let mut core_depth: Vec<Option<f64>> = vec![None; n_targets];
+    let mut core_depth: Vec<Option<f64>> = bait.targets.iter()
+        .map(|t| mito_band(&t.name).map(|band| band.core))
+        .collect();
     // Ceiling on `core_depth` across established-leftover bootstraps: allows a genuinely
     // shallower subgenome to lower `core_depth`, never upward repeat drift.
     let mut core_cap: Vec<Option<f64>> = vec![None; n_targets];
@@ -5138,12 +5169,14 @@ pub(crate) fn run_with_options_and_gate(
                     cfg.extend_depth,
                 );
                 let extend_gate = gate.as_ref().filter(|_| cfg.extend_gate);
-                let floor = core_depth[t].map(|c| EXTEND_CORE_FLOOR * c);
-                let ceiling = core_depth[t].map(|c| HIGH_COPY_FOLD * c);
+                let band = mito_band(&bait.targets[t].name);
+                let floor = band.map(|d| d.low).or_else(|| core_depth[t].map(|c| EXTEND_CORE_FLOOR * c));
+                let ceiling = band.map(|d| d.high).or_else(|| core_depth[t].map(|c| HIGH_COPY_FOLD * c));
                 let bounds = (floor, ceiling);
                 let strip_others = strippable_others(&bait, t, &core_depth);
-                let anchored = extend_gate.and_then(|g| anchors.as_ref().zip(anchored_extension_deep(g, core_depth[t])));
-                let gate_depth = extend_gate.map(|g| extension_deep(g, core_depth[t]));
+                let anchored = extend_gate.filter(|_| band.is_none())
+                    .and_then(|g| anchors.as_ref().zip(anchored_extension_deep(g, core_depth[t])));
+                let gate_depth = extend_gate.map(|g| band.map_or_else(|| extension_deep(g, core_depth[t]), |d| d.low));
                 let (mut fresh, mut picked) = (Vec::new(), Vec::<Vec<u8>>::new());
                 // Each read's call (`ExtensionCall`) is a pure function of the read and this
                 // pass's bait, gate and k-mer table, so a chunk of reads is called on the thread
@@ -5587,7 +5620,7 @@ pub(crate) fn run_with_options_and_gate(
             }
         }
         let mut bootstrapped = vec![0u64; n_targets];
-        if cfg.bootstrap && !last {
+        if cfg.bootstrap && !last && plant_mitochondrial_band.is_none() {
             for t in 0..n_targets {
                 // complete: saturated, or its bait gained nothing from this pass
                 let others_complete = (0..n_targets)
@@ -5773,9 +5806,8 @@ pub(crate) fn run_with_options_and_gate(
                         }
                         let solid = genomic;
                         let outgrow = leftovers_outgrow_their_depth(solid, picked_bases, longest, own);
-                        let at_depth = outgrow && established_leftovers_at_depth(
-                            &mut new_depths, own, solid, res.recruited[t].bases,
-                        );
+                        let at_depth = outgrow
+                            && established_leftovers_at_depth(&mut new_depths, own, solid, res.recruited[t].bases);
                         if outgrow && at_depth {
                             let (mid, upper) = depth_mid_upper(&new_depths);
                             let w = format!(
@@ -6179,17 +6211,40 @@ pub(crate) fn run_with_options_and_gate(
         let pass = pass_path(&cfg.out_dir, &target.name);
         let mut w = BufWriter::with_capacity(1 << 20, File::create(&path)?);
         let (mut kept_reads, mut kept_bases) = (0u64, 0u64);
-        let eligible = |r: &Rec| fraction >= 1.0
-            || unit_hash(sample_name(&r.id, cfg.mates_together), cfg.salt) < fraction;
+        let mut outside_band = TargetCounts::default();
+        let banded = mito_band(&target.name).zip(gate.as_ref());
+        let sampled = |r: &Rec| {
+            fraction >= 1.0 || unit_hash(sample_name(&r.id, cfg.mates_together), cfg.salt) < fraction
+        };
+        let within_depth = |r: &Rec| {
+            banded.is_none_or(|(d, g)| g.median_depth(&r.seq).is_some_and(|dep| (d.low..=d.high).contains(&dep)))
+        };
+        let eligible = |r: &Rec| sampled(r) && within_depth(r);
         let mut failed = Ok(());
         for_each_rec(&pass, |r| {
-            if failed.is_ok() && eligible(&r) {
-                kept_reads += 1;
-                kept_bases += r.seq.len() as u64;
-                failed = write_rec(&mut w, &r);
+            if failed.is_err() || !sampled(&r) { return; }
+            if let Some((d, g)) = banded {
+                let Some(depth) = g.median_depth(&r.seq) else { return };
+                if !(d.low..=d.high).contains(&depth) {
+                    if !(0.5 * d.low..=2.0 * d.high).contains(&depth)
+                        || !matches_established_target(&r.seq, &bait, &cfg.params, t)
+                    {
+                        return;
+                    }
+                    outside_band.reads += 1;
+                    outside_band.bases += r.seq.len() as u64;
+                }
             }
+            kept_reads += 1;
+            kept_bases += r.seq.len() as u64;
+            failed = write_rec(&mut w, &r);
         })?;
         failed?;
+        if outside_band.reads != 0 {
+            eprintln!("[ovasm] {}: retained {} strongly matching reads ({} bp) outside the extension depth band",
+                target.name, outside_band.reads, outside_band.bases);
+            source_candidates["assembly_reads_outside_extension_depth_band"] = serde_json::json!(outside_band);
+        }
         let available = cfg.max_bases.unwrap_or(u64::MAX).saturating_sub(kept_bases);
         let added = if let Some(plan) = &mut admission {
             plan.append(t, &mut w, eligible, available)?
@@ -6543,6 +6598,23 @@ mod tests {
         assert!(shallow_cover_targets(false, true, 0.8, ratio, &[false, true], &core).is_empty());
         assert!(shallow_cover_targets(false, true, 0.8, ratio, &open, &[Some(250.0), None]).is_empty());
         assert!(shallow_cover_targets(false, true, 0.8, ratio, &open, &[Some(250.0), Some(16.0)]).is_empty());
+    }
+
+    #[test]
+    fn a_depth_exception_requires_a_long_match_to_the_established_bait() {
+        let mt = pseudo_random(4_000, 77);
+        let pt = pseudo_random(4_000, 78);
+        let other = pseudo_random(1_200, 79);
+        let mut bait = bait_from(&mt, 21);
+        let plastid = bait.target("plastid").unwrap();
+        bait.add_sequence(plastid, &pt);
+        bait.targets[0].min_cover = Some(0.60);
+        let strong = [&mt[500..3_500], &other[..500]].concat();
+        assert!(matches_established_target(&strong, &bait, &params(), 0));
+        let partial = [&mt[500..2_700], &other[..1_100]].concat();
+        assert_eq!(classify(&partial, &bait, &params()).0, Call::Organelle(1));
+        assert!(!matches_established_target(&partial, &bait, &params(), 0));
+        assert!(!matches_established_target(&pt, &bait, &params(), 0));
     }
 
     #[test]

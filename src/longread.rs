@@ -130,24 +130,33 @@ fn high_error(long: &[PathBuf]) -> Result<Option<String>> {
     let Some(path) = long.iter().find(|p| p.is_file() && fs::metadata(p).map_or(false, |m| m.len() > 0)) else {
         return Ok(None);
     };
-    let mut reader = needletail::parse_fastx_file(path)
-        .with_context(|| format!("cannot read {}", path.display()))?;
     let (mut n, mut subread_names) = (0usize, 0usize);
     let (mut qual_bases, mut err_sum) = (0u64, 0.0f64);
     let mut q_hist = [0u64; 128];
-    while n < HIGH_ERROR_SAMPLE {
-        let Some(record) = reader.next() else { break };
-        let record = record.with_context(|| format!("malformed record in {}", path.display()))?;
+    let mut observe = |id: &[u8], qual: Option<&[u8]>| {
         n += 1;
-        if is_subread_name(record.id()) {
+        if is_subread_name(id) {
             subread_names += 1;
         }
-        if let Some(q) = record.qual() {
+        if let Some(q) = qual {
             for &b in q {
                 q_hist[(b & 0x7f) as usize] += 1;
                 err_sum += 10f64.powf(-(b.saturating_sub(33) as f64) / 10.0);
             }
             qual_bases += q.len() as u64;
+        }
+        n < HIGH_ERROR_SAMPLE
+    };
+    if crate::methylation::is_bam_path(path) {
+        crate::methylation::visit_unfiltered_bam_recs(path, |r| Ok(observe(&r.id, r.qual.as_deref())))?;
+    } else {
+        let mut reader = needletail::parse_fastx_file(path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        while let Some(record) = reader.next() {
+            let record = record.with_context(|| format!("malformed record in {}", path.display()))?;
+            if !observe(record.id(), record.qual()) {
+                break;
+            }
         }
     }
     if n == 0 {
@@ -319,7 +328,7 @@ impl LongOptions {
 
 #[derive(clap::Args)]
 pub struct OntArgs {
-    /// Long read files (ONT or PacBio CLR; FASTQ/FASTA, optionally .gz); repeat for several.
+    /// Long read files (ONT or PacBio CLR; FASTQ/FASTA, optionally .gz, or BAM); repeat for several.
     #[arg(long = "reads", required = true)]
     reads: Vec<PathBuf>,
     /// ONT error-correction chemistry: `auto` selects hifiasm-style phased overlap correction on
@@ -1929,6 +1938,26 @@ fn run(long: &[PathBuf], short: Option<Short>, o: &LongOptions) -> Result<Value>
             .num_threads(n as usize)
             .build_global()?;
     }
+    let cache = if short.is_none() && o.methylation {
+        let inputs: Vec<_> = long.iter().chain(&o.methylation_bam)
+            .filter(|p| crate::methylation::is_bam_path(p))
+            .cloned().collect();
+        if inputs.is_empty() {
+            None
+        } else {
+            Some(crate::methylation::prepare_modbam_cache(&inputs, &o.out, &o.out)?)
+        }
+    } else {
+        None
+    };
+    let report = run_with_pool(long, short, o, t0);
+    if let Some(cache) = cache {
+        cache.write_receipt()?;
+    }
+    report
+}
+
+fn run_with_pool(long: &[PathBuf], short: Option<Short>, o: &LongOptions, t0: Instant) -> Result<Value> {
     let pipeline_name = if short.is_some() { "hybrid" } else { "ont" };
     crate::run_log::detail(format_args!(
         "[ovasm:run] {pipeline_name} | {:?} | {:?} | {:?} mode | lineage: {} | threads: {} | long-read input files: {} | short-read input files: {}",
@@ -2657,6 +2686,7 @@ fn assemble(
         crate::assemble::PooledPhaseInput::Off
     };
     let mut summary = pipeline::run_with_pooled(&pipeline::RunConfig {
+        recover_small_mitochondrion: false,
         reads: vec![r.corrected.clone()],
         high_error: high_error.is_some(),
         organelle: organelle_choice,

@@ -349,7 +349,7 @@ impl Votes {
     }
 }
 
-fn consensus(spanning: &[Vec<u8>], left: &[Vec<u8>], right: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn consensus(spanning: &[Vec<u8>], left: &[Vec<u8>], right: &[Vec<u8>]) -> Vec<u8> {
     // the median read by length, ties by sequence: the backbone does not depend on read order
     let mut by_len: Vec<&Vec<u8>> = spanning.iter().collect();
     by_len.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));

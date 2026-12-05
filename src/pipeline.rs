@@ -118,6 +118,9 @@ pub enum Mode {
 
 #[derive(Clone)]
 pub struct RunConfig {
+    /// The default HiFi protein workflow can try distant animal/fungal markers
+    /// if ordinary recruitment does not collect enough mitochondrial reads.
+    pub recover_small_mitochondrion: bool,
     pub reads: Vec<PathBuf>,
     /// High-error long reads (PacBio CLR): set only by `ovasm run ont` when it detects them;
     /// passes `--high-error` to `find recruit` and `assemble graph` (`AssembleParams::high_error`,
@@ -672,7 +675,7 @@ impl ComponentFilter {
     }
 
     /// The filter of every other run (`ComponentParams::gene_free_safety_net`): components
-    /// without target genes are judged, those with target genes always stay.
+    /// with target genes are protected except when there is converging evidence for nuclear rDNA.
     fn safety_net(organelle: &str, lineage: &str, judge_depth: bool) -> Result<Self> {
         let k = ComponentParams::default().k;
         Ok(Self {
@@ -1402,11 +1405,12 @@ fn start_k(recruitment: &Value) -> Option<usize> {
 
 /// Nuclear depth over the organelle's core depth in the whole library, from the recruitment
 /// summary (its depth gate and core depth), for `assemble graph --nuclear-share`; none when recruitment
-/// did not gate or set no core depth.
+/// did not estimate separate depths. A nuclear exclusion threshold that reaches the
+/// mitochondrial core would treat ordinary low-copy mitochondrial branches as NUMTs.
 fn nuclear_share(recruitment: &Value) -> Option<f64> {
     let nuclear = recruitment["depth_gate"]["nuclear_peak_depth"].as_f64()?;
     let core = recruitment["core_depth"].as_f64()?;
-    (nuclear > 0.0 && core > 0.0).then(|| nuclear / core)
+    (nuclear > 0.0 && core > crate::assemble::NUMT_BRANCH_FOLD * nuclear).then(|| nuclear / core)
 }
 
 /// What `summary.json` says about the organelle's seed recruitment: its `recruit.json`
@@ -1478,10 +1482,16 @@ const PARTIAL_MIN_RECRUITED_BASES: u64 = 30_000;
 /// reads are assembled and the result can only be partial (`result::organelle`); the note says
 /// so in `summary.json` (`seed_database.below_minimum`). Under both floors, the error as before.
 fn below_minimum(organelle: &str, reads: u64, bases: u64, source: &str, min: u64) -> Result<Option<Value>> {
+    below_minimum_with_floor(organelle, reads, bases, source, min, PARTIAL_MIN_RECRUITED_BASES)
+}
+
+fn below_minimum_with_floor(
+    organelle: &str, reads: u64, bases: u64, source: &str, min: u64, floor: u64,
+) -> Result<Option<Value>> {
     match require_enough(organelle, reads, bases, source, min) {
         Ok(()) => Ok(None),
         // the refusal is for runs under both floors; this one is assembled, and says so
-        Err(_) if bases >= PARTIAL_MIN_RECRUITED_BASES.min(min) => {
+        Err(_) if bases >= floor.min(min) => {
             log(&format!(
                 "{organelle}: {reads} reads ({bases} bp) recruited, under the {min} bp a genome \
                  needs: assembling them anyway, as a partial result"
@@ -1719,6 +1729,85 @@ fn resolve_max_read_methylation(cfg: &RunConfig, log_auto: bool) -> Option<f64> 
     })
 }
 
+const SMALL_MITO_PARTIAL_BASES: u64 = 12_000;
+const SMALL_MITO_RESCUE_MAX_BASES: u64 = 8_000_000;
+
+fn recover_small_mitochondrion(
+    cfg: &RunConfig,
+    recruit_dir: &Path,
+    gate: Option<&crate::seedfree::DepthGate>,
+    max_methylation: Option<f64>,
+) -> Result<Option<(PathBuf, Value)>> {
+    let dir = recruit_dir.join("mitochondrial-rescue");
+    fs::create_dir_all(&dir)?;
+    let pack = dir.join(crate::seed_detect_cli::auto_lineage::V5_NAME);
+    fs::write(&pack, crate::seed_detect_cli::auto_lineage::V5)?;
+    let baits = crate::ovseed_recruit::prepare(
+        &pack, &cfg.reads, &["mitochondrion"], &dir.join("markers"), crate::Preset::Hifi,
+        cfg.seed_lineage, Default::default(),
+    )?;
+    fs::remove_file(pack)?;
+    let target = "mitochondrion";
+    let Some(seeds) = cfg.seeds.get(target) else { return Ok(None) };
+    let cap = cfg.recruit_max_bases.unwrap_or(u64::MAX).min(SMALL_MITO_RESCUE_MAX_BASES);
+    let mut argv = Argv::new("find recruit")
+        .opt("--preset", "hifi")
+        .opt("--salt", cfg.salt.to_string())
+        .opt("--min-cover", "0.45")
+        .opt("--extend-min-count", "2")
+        .opt("--iterations", "3")
+        .opt("--max-bases", cap.to_string())
+        .each("--reads", &cfg.reads);
+    if let Some(methylation) = max_methylation {
+        argv = argv.opt("--max-read-methylation", methylation.to_string());
+    }
+    for p in seeds {
+        let mut spec = OsString::from("mitochondrion=");
+        spec.push(p);
+        argv = argv.opt("--seed", spec);
+    }
+    let run = Argv(argv.0.clone()).opt("--out", &dir);
+    crate::run_recruit_with_gate(&run.0, gate.cloned(), false, None, &baits, true)?;
+    let report = read_json(&dir.join("recruit.json"))?;
+    if report["outputs"][0]["recruited_bases"].as_u64().unwrap_or(u64::MAX) <= SMALL_MITO_RESCUE_MAX_BASES {
+        return Ok(Some((dir, report)));
+    }
+    log("mitochondrion: rejecting excessive rescue recruitment and retrying with local marker sequence");
+    let Some(bait) = baits.first() else { return Ok(None) };
+    let local_dir = dir.join("local-loci");
+    if max_methylation.is_none() {
+        if let Some(report) = crate::ovseed_recruit::bridge_walk_local_mitochondrion(
+            &bait.path,
+            &dir.join("markers/bait-sources.jsonl"),
+            &cfg.reads,
+            &local_dir,
+            cap,
+        )? {
+            let kept = report["outputs"][0]["kept_bases"].as_u64().unwrap_or(0);
+            if kept >= SMALL_MITO_PARTIAL_BASES {
+                log(&format!(
+                    "mitochondrion: local overlap walk recovered {} segments ({} bp)",
+                    report["outputs"][0]["kept_reads"].as_u64().unwrap_or(0),
+                    kept,
+                ));
+                return Ok(Some((local_dir, report)));
+            }
+        }
+    }
+    let clipped = dir.join("markers/local-loci.fasta");
+    if !crate::ovseed_recruit::write_locus_bait(&bait.path, &dir.join("markers/bait-sources.jsonl"), &clipped)? {
+        return Ok(None);
+    }
+    let fallback_dir = dir.join("local-loci-fallback");
+    let mut spec = OsString::from("mitochondrion=");
+    spec.push(&clipped);
+    let run = argv.opt("--out", &fallback_dir).opt("--seed", spec);
+    crate::run_recruit_with_gate(&run.0, gate.cloned(), false, None, &[], true)?;
+    let report = read_json(&fallback_dir.join("recruit.json"))?;
+    Ok((report["outputs"][0]["recruited_bases"].as_u64().unwrap_or(u64::MAX) <= SMALL_MITO_RESCUE_MAX_BASES)
+        .then_some((fallback_dir, report)))
+}
+
 fn recruit_all(
     cfg: &RunConfig,
     organelles: &[&'static str],
@@ -1726,10 +1815,11 @@ fn recruit_all(
     shared_gate: &mut Option<std::sync::Arc<crate::seedfree::DepthGate>>,
     plastid_bait: &mut crate::graph_end_addback::Words,
 ) -> Result<BTreeMap<&'static str, Result<Recruited>>> {
-    let recruit_dir = cfg.out.join("recruit");
+    let mut recruit_dir = cfg.out.join("recruit");
     let by_seeds = cfg.recruit != RecruitBy::Discover;
     let by_depth = cfg.recruit != RecruitBy::Seeds;
     let mut report = None;
+    let mut sparse_mitochondrial_rescue = false;
     if by_seeds {
         let names: Vec<&String> = cfg.seeds.keys().collect();
         log(&format!(
@@ -1880,6 +1970,7 @@ fn recruit_all(
         }
         let evidence = crate::run_recruit_with_gate(
             &argv.0, shared_gate.as_deref().cloned(), post_plastid_addback(cfg), prebuilt_replay, &initial_baits,
+            shared_gate.as_deref().is_some_and(|g| g.report.plant_mitochondrial_band.is_some()),
         )?;
         if shared_gate.is_none() {
             *shared_gate = evidence.gate.map(std::sync::Arc::new);
@@ -1889,7 +1980,29 @@ fn recruit_all(
             "recruitment".into(),
             path_str(&recruit_dir.join("recruit.json")),
         );
-        let recruitment = read_json(&recruit_dir.join("recruit.json"))?;
+        let mut recruitment = read_json(&recruit_dir.join("recruit.json"))?;
+        if cfg.recover_small_mitochondrion
+            && !by_depth
+            && organelles == ["mitochondrion"]
+            && recruitment["outputs"].as_array().is_some_and(|out| out.len() == 1)
+            && recruitment["outputs"][0]["kept_bases"].as_u64().unwrap_or(0)
+                < min_recruited_bases(cfg.seed_lineage)
+        {
+            log("mitochondrion: ordinary recruitment fell short, trying distant markers and a bounded shorter-overlap recruitment");
+            if let Some((dir, rescue)) = recover_small_mitochondrion(
+                cfg, &recruit_dir, shared_gate.as_deref(), effective_max_meth,
+            )? {
+                let original = &recruitment["outputs"][0];
+                let candidate = &rescue["outputs"][0];
+                if candidate["kept_bases"].as_u64() > original["kept_bases"].as_u64() {
+                    files.insert("initial_recruitment".into(), path_str(&recruit_dir.join("recruit.json")));
+                    files.insert("recruitment".into(), path_str(&dir.join("recruit.json")));
+                    recruit_dir = dir;
+                    recruitment = rescue;
+                    sparse_mitochondrial_rescue = true;
+                }
+            }
+        }
         for w in recruitment["warnings"].as_array().into_iter().flatten() {
             log(&format!("recruitment warning: {}", w.as_str().unwrap_or_default()));
         }
@@ -2047,13 +2160,13 @@ fn recruit_all(
                 }
                 (None, None) => unreachable!("recruitment uses seeds, discovery or both"),
             };
-            if let Some(note) = below_minimum(
-                organelle,
-                n_reads,
-                n_bases,
-                &source,
-                min_recruited_bases(cfg.seed_lineage),
-            )? {
+            let min = min_recruited_bases(cfg.seed_lineage);
+            let note = if sparse_mitochondrial_rescue && n_reads >= 2 {
+                below_minimum_with_floor(organelle, n_reads, n_bases, &source, min, SMALL_MITO_PARTIAL_BASES)?
+            } else {
+                below_minimum(organelle, n_reads, n_bases, &source, min)?
+            };
+            if let Some(note) = note {
                 seed_info.insert("below_minimum".into(), note);
             }
             Ok(Recruited {
@@ -3547,8 +3660,10 @@ fn rescue_autonomous_closed_circles(
         }
         reader.join().expect("replay cache reader panicked")?;
     } else {
-        let auto_meth = resolve_max_read_methylation(cfg, false);
-        let _bam_meth_guard = crate::methylation::activate_bam_ingest_filter(auto_meth, 5);
+        let bam_inputs = cfg.reads.iter().any(|p| crate::methylation::is_bam_path(p));
+        let auto_meth = bam_inputs.then(|| resolve_max_read_methylation(cfg, false)).flatten();
+        let _bam_meth_guard = bam_inputs
+            .then(|| crate::methylation::activate_bam_ingest_filter(auto_meth, 5));
         let (rx, reader) = crate::recruit::read_batches(&cfg.reads);
         for batch in rx {
             let classified: Vec<(u8, &crate::recruit::Rec)> = batch
@@ -4275,7 +4390,8 @@ impl Drop for RemoveFastqOnDrop {
 /// The rescues' read files (graph-end add-back's too), deleted when the returned guard drops.
 fn cleanup_rescue_reads(dir: &Path) -> RemoveFastqOnDrop {
     RemoveFastqOnDrop(
-        [AUTONOMOUS_CIRCLE_RESCUE_DIR, LOCAL_OPEN_CLOSE_DIR, GRAPH_END_ADDBACK_DIR].map(|sub| dir.join(sub)).to_vec(),
+        [AUTONOMOUS_CIRCLE_RESCUE_DIR, LOCAL_OPEN_CLOSE_DIR, GRAPH_END_ADDBACK_DIR, CROSS_MOLECULE_ADDBACK_DIR]
+            .map(|sub| dir.join(sub)).to_vec(),
     )
 }
 
@@ -5152,6 +5268,7 @@ fn lower_gate_cache(cache: &Path) -> PathBuf {
 }
 
 const GRAPH_END_ADDBACK_DIR: &str = "graph-end-addback";
+const CROSS_MOLECULE_ADDBACK_DIR: &str = "cross-molecule-addback";
 
 /// The files whose sequence counts as represented when unplaced graph segments are exported:
 /// the representatives and their reported configurations (`linearize` writes both).
@@ -5357,30 +5474,245 @@ fn add_back_graph_end_round(
     }
     write_json(&sub.join("rescue.json"), &audit)?;
     if !kept { return Ok(None); }
+    install_addback_attempt(sub, attempts.dir, graph_name)?;
+    Ok(Some((outcome, with, report.mtpt_supported_ends > 0, report.bases)))
+}
+
+fn install_addback_attempt(sub: &Path, dir: &Path, graph_name: &str) -> Result<()> {
     // Linearization stores absolute FASTA paths; update them before installation.
     let linear_path = sub.join("linearization.json");
     let mut linear = read_json(&linear_path)?;
     let evidence_path = sub.join("evidence.json");
     let mut evidence = read_json(&evidence_path)?;
-    evidence["graph"] = json!(path_str(&attempts.dir.join(graph_name)));
+    evidence["graph"] = json!(path_str(&dir.join(graph_name)));
     write_json(&evidence_path, &evidence)?;
     linear["graph"] = evidence["graph"].clone();
-    linear["evidence"] = json!(path_str(&attempts.dir.join("evidence.json")));
+    linear["evidence"] = json!(path_str(&dir.join("evidence.json")));
     for (key, file) in [
         ("configurations_fasta", "molecules.configurations.fasta"),
         ("partial_fasta", "molecules.partial.fasta"),
     ] {
         if linear[key].is_string() {
-            linear[key] = json!(path_str(&attempts.dir.join(file)));
+            linear[key] = json!(path_str(&dir.join(file)));
         }
     }
     write_json(&linear_path, &linear)?;
     for f in ATTEMPT_FILES {
-        let (from, to) = (sub.join(f), attempts.dir.join(f));
+        let (from, to) = (sub.join(f), dir.join(f));
         if from.exists() { fs::rename(&from, &to)?; }
         else if to.exists() { fs::remove_file(&to)?; }
     }
-    Ok(Some((outcome, with, report.mtpt_supported_ends > 0, report.bases)))
+    Ok(())
+}
+
+fn add_back_cross_molecule_span(
+    attempts: &GraphAttempts<'_>,
+    initial: &Outcome,
+    plastid: &crate::graph_end_addback::Words,
+    pool: &Path,
+    bases: u64,
+) -> Result<Option<(Outcome, Vec<PathBuf>)>> {
+    use crate::cross_molecule_addback::{collect, MAX_POOL_BYTES};
+    if !(2..=6).contains(&initial.molecules)
+        || initial.open_ends != 0
+        || initial.circular_bases != initial.molecule_bases
+        || initial.molecule_bases > 2_000_000
+        || fs::metadata(pool)?.len() > MAX_POOL_BYTES
+    {
+        return Ok(None);
+    }
+    let before_path = attempts.dir.join("molecules.fasta");
+    let before = parse_fasta_records(&before_path)?;
+    let sub = attempts.dir.join(CROSS_MOLECULE_ADDBACK_DIR);
+    fs::create_dir_all(&sub)?;
+    let rescued = sub.join("reads.fastq");
+    let cap = (bases.saturating_mul(16) / 100).min(20_000_000);
+    let Some(selected) = collect(&before, plastid, pool, attempts.reads, &rescued, cap)? else {
+        return Ok(None);
+    };
+    log(&format!(
+        "cross-molecule add-back: {} spanning reads, {} bp interval, {} reads ({} bp) retained",
+        selected.witnesses, selected.span_bp, selected.reads, selected.bases,
+    ));
+    let mut with = attempts.reads.to_vec();
+    with.push(rescued);
+    let mut retry = GraphAttempts {
+        reads: &with, dir: &sub, rescued_repeat_copies: true, ..*attempts
+    };
+    let mut audit = json!({
+        "spanning_reads": selected.witnesses, "span_bp": selected.span_bp,
+        "added_reads": selected.reads, "added_bases": selected.bases,
+        "spanning_read_ids": selected.witness_ids,
+        "novel_words": selected.novel.len(), "kept": false,
+    });
+    let ladder = match k_ladder(&mut retry, true, Some(initial.k)) {
+        Ok(ladder) => ladder,
+        Err(error) => {
+            log(&format!("cross-molecule add-back retry failed: {error:#}"));
+            audit["error"] = json!(format!("{error:#}"));
+            write_json(&sub.join("rescue.json"), &audit)?;
+            return Ok(None);
+        }
+    };
+    let outcome = *ladder.result();
+    let after_path = sub.join("molecules.fasta");
+    let after = if ladder.accepted && after_path.is_file() {
+        parse_fasta_records(&after_path)?
+    } else {
+        Vec::new()
+    };
+    let embedded = selected.novel.intersection(&crate::graph_end_addback::plastid_words(&after)).count();
+    let kept = embedded * 4 >= selected.novel.len() * 3
+        && outcome.molecule_bases <= initial.molecule_bases + 3 * selected.span_bp as u64
+        && crate::graph_end_addback::preserves_mitochondrion(&before, &after, plastid);
+    audit["represented_novel_words"] = json!(embedded);
+    audit["kept"] = json!(kept);
+    log(&format!("cross-molecule add-back retry: {embedded} recovered words, kept={kept}"));
+    if kept {
+        let previous = sub.join("previous_molecules.fasta");
+        fs::copy(&before_path, &previous)?;
+        audit["previous_molecules"] = json!(path_str(&previous));
+        let graph_name = if attempts.filter.is_some() { "assembly.filtered.gfa" } else { "assembly.gfa" };
+        install_addback_attempt(&sub, attempts.dir, graph_name)?;
+    }
+    write_json(&sub.join("rescue.json"), &audit)?;
+    Ok(kept.then_some((outcome, with)))
+}
+
+const SHALLOW_MT_DRAFT_RECRUITMENT: &str = "shallow-mitochondrial-draft-recruitment";
+
+/// A local protein seed can miss long intergenic stretches when the entire
+/// mitochondrial depth cohort lies below the nuclear peak. Give the assembled
+/// draft one bounded chance to find original reads beyond those seed crops.
+fn retry_shallow_mitochondrion_from_draft(
+    cfg: &RunConfig,
+    attempts: &GraphAttempts<'_>,
+    initial: &Outcome,
+    plastid: &FinishedPlastid<'_>,
+    gate: &crate::seedfree::DepthGate,
+    bases: u64,
+) -> Result<Option<(Outcome, Vec<PathBuf>)>> {
+    let Some(band) = gate.report.plant_mitochondrial_band else {
+        return Ok(None);
+    };
+    let nuclear = f64::from(gate.nuclear_peak_depth);
+    if nuclear <= band.high || initial.open_ends == 0 || initial.molecule_bases < 100_000 {
+        return Ok(None);
+    }
+
+    let sub = attempts.dir.join(SHALLOW_MT_DRAFT_RECRUITMENT);
+    let recruit_dir = sub.join("recruit");
+    fs::create_dir_all(&sub)?;
+    let draft = attempts.dir.join("molecules.fasta");
+    let max_bases = cfg
+        .recruit_max_bases
+        .unwrap_or(u64::MAX)
+        .min(bases.saturating_add(bases / 2));
+    let mut mito_seed = OsString::from("mitochondrion=");
+    mito_seed.push(&draft);
+    let mut plastid_seed = OsString::from("plastid=");
+    plastid_seed.push(&plastid.molecules_path);
+
+    let mut retry_gate = gate.clone();
+    retry_gate.report.plant_mitochondrial_band = None;
+    // A majority of each read must match the assembled draft. The lower depth
+    // floor admits unbaited flanks while the finished plastid competes for them.
+    retry_gate.set_depth_fold(0.60_f64.min(band.core / nuclear));
+    let mut argv = Argv::new("find recruit")
+        .opt("--preset", "hifi")
+        .arg("--extend-gate")
+        .opt("--min-cover", "0.55")
+        .opt("--iterations", "6")
+        .opt("--max-bases", max_bases.to_string())
+        .opt("--salt", cfg.salt.to_string())
+        .opt("--seed", mito_seed)
+        .opt("--seed", plastid_seed)
+        .opt("--out", &recruit_dir)
+        .each("--reads", &cfg.reads);
+    if cfg.auto_recruit_cache {
+        if let Some(cache) = default_recruit_cache(&cfg.reads, cfg.read_type, &sub, &recruit_dir)? {
+            argv = argv.opt("--recruit-cache", cache);
+        }
+    }
+    if let Some(max_depth) = cfg.recruit_max_depth {
+        argv = argv.opt("--max-read-depth", max_depth.to_string());
+    }
+    if let Some(depth) = cfg.recruit_depth {
+        argv = argv.opt("--target-depth", depth.to_string());
+    }
+    if cfg.placeholder_recruit_qualities {
+        argv = argv.arg("--no-restore-qualities");
+    }
+    log("mitochondrion: trying the assembled draft as bait for the shallow seed cohort");
+    let audit_path = sub.join("rescue.json");
+    let mut audit = json!({"kept": false, "previous_molecule_bases": initial.molecule_bases});
+    if let Err(error) = crate::run_recruit_with_gate(&argv.0, Some(retry_gate), false, None, &[], true) {
+        log(&format!("mitochondrion: draft recruitment failed: {error:#}"));
+        audit["error"] = json!(format!("{error:#}"));
+        write_json(&audit_path, &audit)?;
+        return Ok(None);
+    }
+    let report_path = recruit_dir.join("recruit.json");
+    let report = read_json(&report_path)?;
+    let mt = report["outputs"].as_array().into_iter().flatten()
+        .find(|row| row["name"] == "mitochondrion");
+    audit["recruitment"] = json!(path_str(&report_path));
+    let Some(row) = mt else {
+        write_json(&audit_path, &audit)?;
+        return Ok(None);
+    };
+    let found = row["recruited_bases"].as_u64().unwrap_or(0);
+    audit["recruited_bases"] = json!(found);
+    if found <= bases || found > max_bases || row["stop_reason"] == "growing" {
+        write_json(&audit_path, &audit)?;
+        return Ok(None);
+    }
+
+    let before = parse_fasta_records(&draft)?;
+    let reads = vec![recruit_dir.join("mitochondrion.fastq")];
+    let mut retry = GraphAttempts {
+        reads: &reads,
+        dir: &sub,
+        depth_reference: Some(&draft),
+        ..*attempts
+    };
+    let ladder = match k_ladder(&mut retry, true, Some(initial.k)) {
+        Ok(ladder) => ladder,
+        Err(error) => {
+            log(&format!("mitochondrion: draft recruitment assembly failed: {error:#}"));
+            audit["error"] = json!(format!("{error:#}"));
+            write_json(&audit_path, &audit)?;
+            return Ok(None);
+        }
+    };
+    let outcome = *ladder.result();
+    let enough_growth = outcome.molecule_bases >= initial.molecule_bases + initial.molecule_bases / 25;
+    let bounded_growth = outcome.molecule_bases <= initial.molecule_bases + initial.molecule_bases / 4;
+    let kept = ladder.accepted
+        && enough_growth
+        && bounded_growth
+        && crate::graph_end_addback::preserves_mitochondrion(
+            &before, &parse_fasta_records(&sub.join("molecules.fasta"))?, &plastid.words,
+        );
+    log(&format!(
+        "mitochondrion: draft recruitment gave {} molecules of {} bp, kept={kept}",
+        outcome.molecules, outcome.molecule_bases,
+    ));
+    audit["kept"] = json!(kept);
+    audit["molecule_bases"] = json!(outcome.molecule_bases);
+    if kept {
+        let previous = sub.join("previous_molecules.fasta");
+        fs::copy(&draft, &previous)?;
+        audit["previous_molecules"] = json!(path_str(&previous));
+        let graph_name = if attempts.filter.is_some() {
+            "assembly.filtered.gfa"
+        } else {
+            "assembly.gfa"
+        };
+        install_addback_attempt(&sub, attempts.dir, graph_name)?;
+    }
+    write_json(&audit_path, &audit)?;
+    Ok(kept.then_some((outcome, reads)))
 }
 
 /// Whether `assemble_organelle` reads the plastid's words from the recruited plastid reads
@@ -5627,6 +5959,58 @@ fn assemble_organelle(
         }
         stage_profiles.push(addback_guard.finish());
         crate::metrics::trim_allocator();
+    }
+    if graph_end_retry_accepted
+        && cfg.read_type == ReadType::Hifi
+        && cfg.seed_lineage == crate::seeddb::Lineage::Landplants
+        && !cfg.gated_recruit && !cfg.methylation && !cfg.recover_mito_paths
+    {
+        if let (Some(pool), Some(plastid), Some((_, bases))) = (&pool, finished_plastid, recruited.kept) {
+            let guard = StageGuard::start("cross_molecule_addback");
+            let current = GraphAttempts { reads: &reads_used, ..attempts };
+            if let Some((outcome, with)) = add_back_cross_molecule_span(
+                &current, ladder.result(), &plastid.words, pool, bases,
+            )? {
+                ladder.chosen = ladder.tried.len();
+                ladder.tried.push(outcome);
+                reads_used = with;
+            }
+            let audit = dir.join(CROSS_MOLECULE_ADDBACK_DIR).join("rescue.json");
+            if audit.is_file() {
+                files.insert("cross_molecule_addback".into(), path_str(&audit));
+            }
+            stage_profiles.push(guard.finish());
+            crate::metrics::trim_allocator();
+        }
+    }
+    if organelle == "mitochondrion"
+        && ladder.accepted
+        && !graph_end_retry_accepted
+        && cfg.seed_lineage == crate::seeddb::Lineage::Landplants
+        && post_plastid_addback(cfg)
+        && cfg.recruit_gate_fold.is_none()
+        && cfg.recruit_nuclear_depth.is_none()
+        && cfg.recruit_genome_size.is_none()
+        && !cfg.recover_mito_paths
+        && !cfg.methylation
+        && cfg.max_read_methylation.is_none()
+    {
+        if let (Some(gate), Some(plastid), Some((_, bases))) = (shared_gate, finished_plastid, recruited.kept) {
+            let retry_guard = StageGuard::start(SHALLOW_MT_DRAFT_RECRUITMENT);
+            let current = GraphAttempts { reads: &reads_used, ..attempts };
+            if let Some((outcome, reads)) = retry_shallow_mitochondrion_from_draft(
+                cfg, &current, ladder.result(), plastid, gate, bases,
+            )? {
+                ladder.chosen = ladder.tried.len();
+                ladder.tried.push(outcome);
+                reads_used = reads;
+            }
+            let audit = dir.join(SHALLOW_MT_DRAFT_RECRUITMENT).join("rescue.json");
+            if audit.is_file() {
+                files.insert("shallow_mitochondrial_draft_recruitment".into(), path_str(&audit));
+                stage_profiles.push(retry_guard.finish());
+            }
+        }
     }
     let is_mt_hifi_landplant = cfg.read_type == ReadType::Hifi
         && organelle == "mitochondrion"
@@ -6020,6 +6404,30 @@ fn assemble_organelle(
     } else {
         None
     };
+    let plastid_repeat_polish = if !has_pooled_phases && cfg.read_type == ReadType::Hifi
+        && organelle == "plastid" && dir.join("molecules.fasta").is_file()
+    {
+        let guard = StageGuard::start("plastid_repeat_polish");
+        let fasta = dir.join("molecules.fasta");
+        let fixed = dir.join("molecules.ir_polished.fasta");
+        let (span_reads, probe_bases) = if cfg.read_set == ReadSet::WholeGenome {
+            (&cfg.reads, Some(crate::plastid_layout::RAW_PLASTID_PROBE_BASES))
+        } else {
+            (&reads_used, None)
+        };
+        let edits = crate::plastid_layout::polish_repeat_fasta(&fasta, span_reads, probe_bases, &fixed)?;
+        if !edits.is_empty() {
+            let before = dir.join("molecules.pre_ir_polish.fasta");
+            fs::rename(&fasta, &before)?;
+            fs::rename(&fixed, &fasta)?;
+            files.insert("pre_ir_polish_molecules".into(), path_str(&before));
+            log(&format!("plastid repeat polish: {} spans corrected in both copies", edits.len()));
+        }
+        stage_profiles.push(guard.finish());
+        edits
+    } else {
+        Vec::new()
+    };
     // the molecules' lengths and topology after the steps above (a gap rebuilt into a circle,
     // runs polished) into the linearization, which chromosomes and the summary read
     if sync_molecules_with_fasta(&mut linear, &dir.join("molecules.fasta"))? {
@@ -6311,6 +6719,9 @@ fn assemble_organelle(
     }
     if let Some(pl) = plastid_layout_summary {
         report["plastid_layout"] = pl;
+    }
+    if !plastid_repeat_polish.is_empty() {
+        report["plastid_repeat_polish"] = json!(plastid_repeat_polish);
     }
     if let Some(f) = span_fill {
         report["span_fill"] = f;
@@ -7925,6 +8336,7 @@ mod tests {
         assert!((nuclear_share(&gated).unwrap() - 84.0 / 623.0).abs() < 1e-12);
         assert_eq!(nuclear_share(&json!({"depth_gate": null, "core_depth": 623.0})), None);
         assert_eq!(nuclear_share(&json!({"depth_gate": {"nuclear_peak_depth": 84}, "core_depth": null})), None);
+        assert_eq!(nuclear_share(&json!({"depth_gate": {"nuclear_peak_depth": 224}, "core_depth": 302})), None);
     }
 
     #[test]
@@ -8393,6 +8805,7 @@ mod tests {
 
     fn config(reads: PathBuf, organelle: OrganelleChoice, out: PathBuf) -> RunConfig {
         RunConfig {
+            recover_small_mitochondrion: false,
             reads: vec![reads],
             high_error: false,
             organelle,

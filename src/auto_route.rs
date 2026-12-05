@@ -18,8 +18,12 @@ use crate::seeddb::Lineage;
 const PLATFORM_READS: usize = 2048;
 const PLATFORM_TOTAL_READS: usize = 4096;
 const PLATFORM_BASES: usize = 48 << 20;
-const LINEAGE_READS: usize = 50_000;
-const LINEAGE_BASES: usize = 100_000_000;
+// Sparse organelle reads in a large HiFi library may supply the second
+// independent lineage observation after the first 512 Mb.
+const LONG_LINEAGE_BASES: usize = 640_000_000;
+const LONG_LINEAGE_READS: usize = 200_000;
+const SHORT_LINEAGE_BASES: usize = 64_000_000;
+const SHORT_LINEAGE_READS: usize = 400_000;
 const LINEAGE_BATCH_BASES: usize = 256 << 10;
 const LINEAGE_BATCH_READS: usize = 2048;
 
@@ -270,6 +274,11 @@ fn pair_id(id: &[u8]) -> (&[u8], Option<u8>) {
 fn infer(samples: &[Sample], route: Route, result: &mut LineageEvidence) -> Result<Lineage> {
     let started = Instant::now();
     let mut probe = Probe::new(route != Route::Short, route == Route::Hifi)?;
+    let (max_reads, max_bases) = if route == Route::Short {
+        (SHORT_LINEAGE_READS, SHORT_LINEAGE_BASES)
+    } else {
+        (LONG_LINEAGE_READS, LONG_LINEAGE_BASES)
+    };
     result.source = "v5_probe";
     result.pack_sha256 = Some(probe.library_sha256.clone());
     let mut sampled = vec![0; samples.len()];
@@ -279,7 +288,7 @@ fn infer(samples: &[Sample], route: Route, result: &mut LineageEvidence) -> Resu
             let mut file_bases = 0;
             let mut file_reads = 0;
             while let Some(rec) = sample.prefix.get(*i) {
-                if result.reads_examined >= LINEAGE_READS || result.bases_examined + rec.seq.len() > LINEAGE_BASES {
+                if result.reads_examined >= max_reads || result.bases_examined + rec.seq.len() > max_bases {
                     break;
                 }
                 batch.push(rec.seq.as_slice());
@@ -304,10 +313,15 @@ fn infer(samples: &[Sample], route: Route, result: &mut LineageEvidence) -> Resu
     }
 
     if !result.early_stop {
-        for (sample, skip) in samples.iter().zip(sampled) {
-            if result.bases_examined >= LINEAGE_BASES || result.reads_examined >= LINEAGE_READS {
+        for (i, (sample, skip)) in samples.iter().zip(sampled).enumerate() {
+            if result.bases_examined >= max_bases || result.reads_examined >= max_reads {
                 break;
             }
+            // Share the additional probe among files. In particular, do not spend
+            // the entire allowance on read 1 of a paired short-read library.
+            let files_left = samples.len() - i;
+            let stop_reads = result.reads_examined + (max_reads - result.reads_examined).div_ceil(files_left);
+            let stop_bases = result.bases_examined + (max_bases - result.bases_examined).div_ceil(files_left);
             let mut seen = 0;
             let mut batch = Vec::<Vec<u8>>::new();
             let mut batch_bases = 0;
@@ -316,7 +330,7 @@ fn infer(samples: &[Sample], route: Route, result: &mut LineageEvidence) -> Resu
                 if seen <= skip {
                     return Ok(true);
                 }
-                if result.reads_examined >= LINEAGE_READS || result.bases_examined + rec.seq.len() > LINEAGE_BASES {
+                if result.reads_examined >= stop_reads || result.bases_examined + rec.seq.len() > stop_bases {
                     return Ok(false);
                 }
                 result.reads_examined += 1;
@@ -327,9 +341,9 @@ fn infer(samples: &[Sample], route: Route, result: &mut LineageEvidence) -> Resu
                     probe.observe(&batch.iter().map(Vec::as_slice).collect::<Vec<_>>());
                     batch.clear();
                     batch_bases = 0;
-                    result.early_stop = probe.select(true).is_some();
+                    result.early_stop = samples.len() == 1 && probe.select(true).is_some();
                 }
-                Ok(!result.early_stop && result.reads_examined < LINEAGE_READS)
+                Ok(!result.early_stop && result.reads_examined < stop_reads)
             })?;
             if !batch.is_empty() {
                 probe.observe(&batch.iter().map(Vec::as_slice).collect::<Vec<_>>());

@@ -612,9 +612,19 @@ pub struct DepthGate {
     pub report: GateReport,
 }
 
+/// Depth of a plant mitochondrial seed cohort below the initial organelle gate.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub(crate) struct MitochondrialDepthBand {
+    pub low: f64,
+    pub core: f64,
+    pub high: f64,
+}
+
 /// How the gate's nuclear peak came about, for `recruit.json`.
 #[derive(Debug, Clone, Serialize)]
 pub struct GateReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) plant_mitochondrial_band: Option<MitochondrialDepthBand>,
     /// "inputs" or "recruitment cache": what the two sketch passes read.
     pub source: &'static str,
     pub sketch_bases: u64,
@@ -1360,6 +1370,7 @@ impl DepthGate {
             .map(|(&depth, &count)| (depth, count)).collect();
         supported_kmer_histogram.sort_unstable();
         let report = GateReport {
+            plant_mitochondrial_band: None,
             source: label,
             sketch_bases: sketch.bases,
             sampled_kmers: sketch.distinct_sampled(),

@@ -249,7 +249,7 @@ impl LineageVerifier {
         Ok(Self(verifiers))
     }
 
-    pub(super) fn verify(&self, read: &[u8]) -> [BTreeSet<String>; Lineage::ALL.len()] {
+    fn qualifying_hits(&self, read: &[u8]) -> Vec<(usize, Hit)> {
         let mut hits = Vec::new();
         for (i, detector) in &self.0 {
             let found = detector.detect(read, 80);
@@ -259,6 +259,11 @@ impl LineageVerifier {
                 }).map(|hit| (*i, hit)));
             }
         }
+        hits
+    }
+
+    pub(super) fn verify(&self, read: &[u8]) -> [BTreeSet<String>; Lineage::ALL.len()] {
+        let hits = self.qualifying_hits(read);
         let mut families: [BTreeSet<String>; Lineage::ALL.len()] = Default::default();
         let identity = |h: &Hit| h.identical_residues as f64 / h.paired_residues as f64;
         for (i, hit) in &hits {
@@ -272,6 +277,23 @@ impl LineageVerifier {
             }
         }
         families
+    }
+
+    /// On a long DNA-supported read with many independent motif loci,
+    /// require the full protein alignment of each counted family to beat
+    /// competing lineages at the same locus.
+    pub(super) fn verify_broad_dna(&self, read: &[u8], lineage: usize, nominated: &BTreeSet<String>) -> usize {
+        let hits = self.qualifying_hits(read);
+        let mut families = BTreeSet::new();
+        for (index, hit) in &hits {
+            if *index == lineage && nominated.contains(&hit.family)
+                && !hits.iter().any(|(other, competitor)| other != index && hit.at_same_locus(competitor)
+                    && competitor.score * 3 >= hit.score * 2)
+            {
+                families.insert(&hit.family);
+            }
+        }
+        families.len()
     }
 }
 

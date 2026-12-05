@@ -1563,7 +1563,7 @@ pub fn run_with_gate(
     out_dir: &Path,
     mode: SeedMode,
 ) -> Result<(ProteinSeedReport, DepthGate)> {
-    run_with_gate_and_replay(inputs, panel, p, want, out_dir, mode, None, None, None)
+    run_with_gate_and_replay(inputs, panel, p, want, out_dir, mode, None, None, None, None)
 }
 
 /// Run protein-seed discovery reading from an already-built `Replay` + `GateSketch` when
@@ -1579,6 +1579,7 @@ pub fn run_with_gate_and_replay(
     replay: Option<&crate::replay::Replay>,
     prebuilt_sketch: Option<crate::seedfree::GateSketch>,
     pre_stage: Option<crate::metrics::StageRecord>,
+    prebuilt_gate: Option<DepthGate>,
 ) -> Result<(ProteinSeedReport, DepthGate)> {
     let t0 = Instant::now();
     let overall_guard = crate::metrics::StageGuard::start("protein_seeds");
@@ -1603,8 +1604,10 @@ pub fn run_with_gate_and_replay(
     let gate_guard = crate::metrics::StageGuard::start("depth_gate");
     // the reads the gate's own pass found organelle-like at some threshold (pass 3)
     let mut gate_candidates = None;
-    let mut gate = match (replay, prebuilt_sketch) {
-        (Some(cache), Some(s)) => {
+    let retry_at_new_depth = prebuilt_gate.is_some();
+    let mut gate = match (prebuilt_gate, replay, prebuilt_sketch) {
+        (Some(gate), _, _) => gate,
+        (None, Some(cache), Some(s)) => {
             let (gate, candidates) = DepthGate::long_reads_from_entries_sketch_with_candidates(
                 s,
                 || cache.batches_lazy(),
@@ -1613,9 +1616,9 @@ pub fn run_with_gate_and_replay(
             gate_candidates = candidates.filter(|_| cache.read_lengths().len() == cache.total_reads());
             gate
         }
-        (Some(cache), None) => DepthGate::long_reads_from(|| cache.sequences(), "shared cache")?,
-        (None, Some(s)) => DepthGate::long_reads_from_sketch(s, || read_batches_bam_sequences(inputs), "inputs and sketch")?,
-        (None, None) => DepthGate::long_reads(inputs)?,
+        (None, Some(cache), None) => DepthGate::long_reads_from(|| cache.sequences(), "shared cache")?,
+        (None, None, Some(s)) => DepthGate::long_reads_from_sketch(s, || read_batches_bam_sequences(inputs), "inputs and sketch")?,
+        (None, None, None) => DepthGate::long_reads(inputs)?,
     };
     match (p.nuclear_depth, p.genome_size) {
         (Some(d), _) => gate.set_nuclear_depth(d, "given"),
@@ -2091,7 +2094,7 @@ pub fn run_with_gate_and_replay(
         .copied()
         .filter(|o| !seeds.contains_key(o))
         .collect();
-    let whole_read_scan = if missing.is_empty() || paired_candidates {
+    let whole_read_scan = if missing.is_empty() || paired_candidates || retry_at_new_depth {
         None
     } else {
         let wr_guard = crate::metrics::StageGuard::start("whole_read_scan");
@@ -2417,6 +2420,84 @@ fn whole_read_seeds(
     scan.seconds = t0.elapsed().as_secs_f64();
     scan.paired_gene_evidence = paired_gene_evidence;
     Ok((scan, seed_bases))
+}
+
+/// Find a depth cohort among protein-supported seeds that fell below the
+/// standard organelle gate. Keep only crops in the supported band as bait.
+pub(crate) fn bounded_plant_mitochondrial_seeds(
+    input: &Path,
+    out: &Path,
+    gate: &DepthGate,
+) -> Result<Option<crate::seedfree::MitochondrialDepthBand>> {
+    use crate::seedfree::MitochondrialDepthBand;
+
+    let nuclear = f64::from(gate.nuclear_peak_depth);
+    if nuclear < 60.0 || gate.report.single_copy_peak_depth.is_some() {
+        return Ok(None);
+    }
+    let mut crops = Vec::new();
+    let mut reader = needletail::parse_fastx_file(input)?;
+    while let Some(record) = reader.next() {
+        let record = record?;
+        let seq = record.seq();
+        if let Some(d) = gate.median_depth(&seq).filter(|&d| d >= 5.0) {
+            crops.push((d, record.id().to_vec(), seq.into_owned()));
+        }
+    }
+    let candidates = crops.len();
+    let supports_band = |low, high| {
+        let (reads, bases) = crops.iter().filter(|(d, _, _)| (low..=high).contains(d))
+            .fold((0, 0), |(reads, bases), (_, _, seq)| (reads + 1, bases + seq.len()));
+        reads >= 30 && reads * 2 >= candidates && bases >= 100_000
+    };
+    let lower_ceiling = if supports_band(5.0, 0.58 * nuclear) { 0.58 * nuclear } else { 0.90 * nuclear };
+    let nuclear_upper = gate.collapsed_band_upper();
+    let (seed_floor, seed_ceiling, above_nucleus) = if supports_band(5.0, lower_ceiling) {
+        (5.0, lower_ceiling, false)
+    } else if supports_band(nuclear_upper, gate.organelle_min_depth) {
+        // A plant mitochondrion may sit between the upper edge of the
+        // nuclear mode and the global organelle gate.
+        (nuclear_upper, gate.organelle_min_depth, true)
+    } else {
+        return Ok(None);
+    };
+    crops.retain(|(d, _, _)| (seed_floor..=seed_ceiling).contains(d));
+    let middle = crops.len() / 2;
+    crops.select_nth_unstable_by(middle, |a, b| a.0.total_cmp(&b.0));
+    let core = crops[middle].0;
+    let band = if above_nucleus {
+        MitochondrialDepthBand {
+            low: nuclear_upper.max(0.60 * core),
+            core,
+            high: (1.50 * core).min(1.15 * seed_ceiling),
+        }
+    } else {
+        MitochondrialDepthBand {
+            low: (0.30 * core).max(3.0),
+            core,
+            // Longer reads can extend the low-depth cohort partway to the nuclear mode.
+            high: (2.5 * core).min((core + nuclear) / 2.0).min(0.90 * nuclear),
+        }
+    };
+    crops.retain(|(d, _, _)| (band.low..=band.high).contains(d));
+    if crops.len() < 30 || crops.len() * 2 < candidates
+        || crops.iter().map(|(_, _, s)| s.len()).sum::<usize>() < 100_000
+    {
+        return Ok(None);
+    }
+    crops.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
+    let mut writer = std::io::BufWriter::new(std::fs::File::create(out)?);
+    for (_, id, seq) in &crops {
+        writer.write_all(b">")?;
+        writer.write_all(id)?;
+        writer.write_all(b"\n")?;
+        writer.write_all(seq)?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()?;
+    eprintln!("[ovasm] plant mitochondrial seed cohort: {} crops at {:.1}–{:.1}x (median {:.1}x, nuclear peak {:.0}x)",
+        crops.len(), band.low, band.high, band.core, nuclear);
+    Ok(Some(band))
 }
 
 const WHOLE_READ_CANDIDATE_FILE: &str = "protein_whole_read_candidates";

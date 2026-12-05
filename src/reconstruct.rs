@@ -2980,6 +2980,7 @@ pub fn run(cfg: &Config) -> Result<Value> {
             None
         };
         let assembly = pipeline::run_with_experimental_deep_bubble(&pipeline::RunConfig {
+            recover_small_mitochondrion: false,
             reads: reads.clone(),
             high_error: false,
             organelle: if o == "mitochondrion" {

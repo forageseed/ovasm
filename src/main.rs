@@ -14,6 +14,7 @@ mod bait;
 mod chromosomes;
 mod close;
 mod components;
+mod cross_molecule_addback;
 mod correct;
 mod evidence;
 mod exact_placements;
@@ -159,7 +160,7 @@ enum RunCommand {
 
 #[derive(Subcommand)]
 enum SeedlibCommand {
-    /// Detect markers in FASTA or FASTQ.
+    /// Detect markers in FASTA, FASTQ or BAM.
     Detect(seed_detect_cli::DetectArgs),
     /// Inspect the exact first-round protein bait without running recruitment or assembly.
     Prepare(seed_detect_cli::first_round::PrepareArgs),
@@ -1349,6 +1350,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
     let mut protein_passes = None;
     let mut protein_seeds_used = false;
     let mut shallow = false;
+    let mut bounded_plant_mitochondrion = false;
     // per organelle: the seeds of its protein-seed cluster with the most genes, whose node depth
     // is the organelle's in assembly (`assemble graph --depth-reference`)
     let mut depth_reference: std::collections::BTreeMap<String, PathBuf> = Default::default();
@@ -1406,28 +1408,65 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
             } else {
                 (None, None, None)
             };
-            let (report, built_gate) = protein_seed::run_with_gate_and_replay(
+            let seed_mode = if args.protein_gene_set_audit {
+                protein_seed::SeedMode::GeneSetAudit
+            } else {
+                protein_seed::SeedMode::Legacy
+            };
+            let seed_dir = args.out.join("protein-seeds");
+            let (mut report, mut built_gate) = protein_seed::run_with_gate_and_replay(
                 &args.reads,
                 &panel,
                 &p,
                 &searched,
-                &args.out.join("protein-seeds"),
-                if args.protein_gene_set_audit {
-                    protein_seed::SeedMode::GeneSetAudit
-                } else {
-                    protein_seed::SeedMode::Legacy
-                },
+                &seed_dir,
+                seed_mode,
                 prebuilt_cache.as_ref(),
                 prebuilt_sketch,
                 cache_stage,
+                None,
             )?;
+            eprintln!("{}", report.summary());
+            let unseeded: Vec<&str> =
+                wanted.iter().copied().filter(|o| !seeds.contains_key(*o)).collect();
+            let mut plant_band = None;
+            if report.allows_ungated_recruitment() && !args.no_extend_gate
+                && args.lineage == seeddb::Lineage::Landplants && unseeded.contains(&"mitochondrion")
+            {
+                if let Some(source) = report.seeds.get("mitochondrion") {
+                    let path = seed_dir.join("protein_seeds.mitochondrion.depth-cohort.fasta");
+                    if let Some(band) = protein_seed::bounded_plant_mitochondrial_seeds(source, &path, &built_gate)? {
+                        plant_band = Some((band, path));
+                        if p.depth_fold.is_none() && band.low > f64::from(built_gate.nuclear_peak_depth) {
+                            // Reclassify at the measured floor to find mitochondrial regions
+                            // that the original, local protein seed crops did not reach.
+                            let mut adjusted = p.clone();
+                            adjusted.depth_fold = Some(band.low / f64::from(built_gate.nuclear_peak_depth));
+                            let retry = protein_seed::run_with_gate_and_replay(
+                                &args.reads, &panel, &adjusted, &searched, &seed_dir.join("adjusted-depth"),
+                                seed_mode, prebuilt_cache.as_ref(), None, None, Some(built_gate.clone()),
+                            );
+                            match retry {
+                                Ok((refined, gate))
+                                    if refined.clusters.iter().any(|c| c.seeded.contains(&"mitochondrion"))
+                                        && report.seeds.keys().all(|o| refined.seeds.contains_key(o)) =>
+                                {
+                                    eprintln!("[ovasm] run: recovered a mitochondrial protein seed cluster at a {:.1}x depth floor", band.low);
+                                    eprintln!("{}", refined.summary());
+                                    report = refined;
+                                    built_gate = gate;
+                                    plant_band = None;
+                                }
+                                Ok(_) => eprintln!("[ovasm] run: retaining the bounded mitochondrial seeds after depth reclassification"),
+                                Err(e) => eprintln!("[ovasm] warning: mitochondrial depth reclassification failed: {e:#}"),
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(built_replay) = prebuilt_cache {
                 shared_replay = Some(std::sync::Arc::new(std::sync::Mutex::new(Some(built_replay))));
             }
-            if args.read_type == pipeline::ReadType::Hifi {
-                shared_depth_gate = Some(std::sync::Arc::new(built_gate));
-            }
-            eprintln!("{}", report.summary());
             for &o in &searched {
                 // the complete organelle holds its whole gene set; a repeat or an insert array
                 // that a cluster of its own stands for, a part of it
@@ -1451,7 +1490,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
                         .map(|r| format!(">{r}"))
                         .collect();
                     if !mine.is_empty() {
-                        let path = args.out.join("protein-seeds").join(format!("protein_seeds.{o}.depth.fasta"));
+                        let path = seeds.with_file_name(format!("protein_seeds.{o}.depth.fasta"));
                         std::fs::write(&path, mine)?;
                         eprintln!(
                             "[ovasm] run: {o}: node depth from the seeds of cluster {c} ({genes} genes, {depth:.0}x)"
@@ -1464,16 +1503,23 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
                 // the organelle is about as deep as the nucleus in these reads: a depth gate on
                 // recruitment would refuse its reads as it refused them in the seed search
                 eprintln!(
-                    "[ovasm] run: protein seeds from the whole-read scan: recruiting without the depth gate"
+                    "[ovasm] run: protein seeds from the whole-read scan below the global depth gate"
                 );
                 shallow = true;
             }
-            let unseeded: Vec<&str> =
-                wanted.iter().copied().filter(|o| !seeds.contains_key(*o)).collect();
             for &o in &unseeded {
                 if let Some(path) = report.seeds.get(o) {
                     seeds.insert(o.to_string(), vec![path.clone()]);
                 }
+            }
+            if let Some((band, path)) = plant_band {
+                built_gate.report.plant_mitochondrial_band = Some(band);
+                seeds.insert("mitochondrion".into(), vec![path.clone()]);
+                depth_reference.insert("mitochondrion".into(), path);
+                bounded_plant_mitochondrion = true;
+            }
+            if args.read_type == pipeline::ReadType::Hifi {
+                shared_depth_gate = Some(std::sync::Arc::new(built_gate));
             }
             if unseeded.iter().all(|o| report.seeds.contains_key(o)) {
                 // without the depth gate (an organelle no deeper than the nucleus) every further pass
@@ -1481,7 +1527,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
                 // 7,237 (660 kb) after three, killed at 30.6 GB. Whole-read seeds that pass the gate
                 // (Acanthosoma haemorrhoidale) are not shallow and get the gate and the usual passes.
                 protein_seeds_used = true;
-                protein_passes = if shallow {
+                protein_passes = if shallow && !bounded_plant_mitochondrion {
                     Some(PROTEIN_SEED_PASSES)
                 } else {
                     protein_seed_passes(args.lineage)
@@ -1527,6 +1573,12 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
         assemble::PooledPhaseInput::Off
     };
     let report = pipeline::run_with_pooled(&pipeline::RunConfig {
+        recover_small_mitochondrion: scan_proteins
+            && matches!(args.lineage, seeddb::Lineage::Metazoa | seeddb::Lineage::Fungi)
+            && args.protein_seed_panel.is_none()
+            && args.recruit_iterations.is_none()
+            && args.read_admission_manifest.is_none()
+            && args.read_source_exclusions.is_none(),
         reads: args.reads,
         high_error: false,
         organelle: args.organelle,
@@ -1548,7 +1600,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
         // HiFi recruitment in `run` is gated (`find recruit --extend-gate --bootstrap`) unless
         // --no-extend-gate: the 0.2.1 ungated mode ran into the nucleus on species far from the
         // seed library (see docs/release-0.3.0.md).
-        gated_recruit: !args.no_extend_gate && !shallow,
+        gated_recruit: !args.no_extend_gate && (!shallow || bounded_plant_mitochondrion),
         recruit_gate_fold: args.extend_gate_fold,
         recruit_nuclear_depth: args.nuclear_depth,
         recruit_genome_size: args.genome_size,
@@ -2065,7 +2117,8 @@ struct ComponentsArgs {
     reject_beside_closed_reference: bool,
     /// The safety net `run` applies where no other filter does: a component without target
     /// genes stays ("gene_free") unless it is a copy of the other organelle, holds nuclear-type
-    /// rRNA or its depth is outside --depth-factor; a component with target genes always stays.
+    /// rRNA or is too deep. Target genes protect a component unless its rDNA, depth and
+    /// redundant genes identify a nuclear fragment.
     #[arg(long)]
     gene_free_safety_net: bool,
     /// Protein panel FASTA (headers `class|gene|species`); default: the built-in panel.
@@ -3173,6 +3226,7 @@ pub(crate) fn run_recruit_with_gate(
     retain_assembly_pools: bool,
     prebuilt_replay: Option<crate::replay::Replay>,
     initial_baits: &[ovseed_recruit::InitialBait],
+    bait_growth_guard: bool,
 ) -> Result<recruit::RecruitmentEvidence> {
     let name = argv[1..3]
         .iter()
@@ -3183,7 +3237,7 @@ pub(crate) fn run_recruit_with_gate(
         .map_err(|e| anyhow::anyhow!("internal: bad arguments for `ovasm {name}`: {e}"))?;
     match cli.command {
         Command::Find(FindCommand::Recruit(args)) => {
-            recruit_with_gate(args, precomputed_gate, retain_assembly_pools, prebuilt_replay, initial_baits)
+            recruit_with_gate(args, precomputed_gate, retain_assembly_pools, prebuilt_replay, initial_baits, bait_growth_guard)
                 .with_context(|| format!("`ovasm {name}` failed"))
         }
         other => dispatch(other)
@@ -3193,7 +3247,7 @@ pub(crate) fn run_recruit_with_gate(
 }
 
 fn recruit(args: RecruitArgs) -> Result<()> {
-    recruit_with_gate(args, None, false, None, &[]).map(|_| ())
+    recruit_with_gate(args, None, false, None, &[], false).map(|_| ())
 }
 
 fn recruit_with_gate(
@@ -3202,11 +3256,14 @@ fn recruit_with_gate(
     retain_assembly_pools: bool,
     prebuilt_replay: Option<crate::replay::Replay>,
     initial_baits: &[ovseed_recruit::InitialBait],
+    bait_growth_guard: bool,
 ) -> Result<recruit::RecruitmentEvidence> {
     if let Some(m) = args.max_read_methylation {
         anyhow::ensure!((0.0..=1.0).contains(&m), "--max-read-methylation must be in [0, 1]");
     }
-    let _bam_meth_guard = methylation::activate_bam_ingest_filter(args.max_read_methylation, 5);
+    let bam_inputs = args.reads.iter().any(|p| methylation::is_bam_path(p));
+    let _bam_meth_guard = bam_inputs
+        .then(|| methylation::activate_bam_ingest_filter(args.max_read_methylation, 5));
     if let Some(n) = args.threads {
         rayon::ThreadPoolBuilder::new()
             .num_threads(n)
@@ -3318,7 +3375,7 @@ fn recruit_with_gate(
     let (report, evidence) = recruit::run_with_options_and_gate(
         bait,
         recruit::RecruitConfig {
-            bait_growth_guard: false,
+            bait_growth_guard,
             replay_dir: args.recruit_cache,
             inputs: args.reads,
             params: recruit::ClassifyParams {
@@ -3382,9 +3439,11 @@ fn recruit_with_gate(
             .peak_rss_mb
             .map_or("n/a".into(), |m| format!("{m:.0} MB"))
     );
-    let (filt_r, filt_b) = methylation::bam_ingest_filtered_counts();
-    if filt_r > 0 {
-        eprintln!("[ovasm] recruit: filtered {filt_r} hypermethylated BAM reads ({filt_b} bp)");
+    if bam_inputs {
+        let (filt_r, filt_b) = methylation::bam_ingest_filtered_counts();
+        if filt_r > 0 {
+            eprintln!("[ovasm] recruit: filtered {filt_r} hypermethylated BAM reads ({filt_b} bp)");
+        }
     }
     Ok(evidence)
 }
