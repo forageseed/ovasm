@@ -930,13 +930,24 @@ pub type EntryBatches = (
     std::thread::JoinHandle<Result<()>>,
 );
 
+fn nuclear_read_chunk_len(records: usize) -> usize {
+    let workers = rayon::current_num_threads();
+    if workers > 16 {
+        // An 8 MiB HiFi batch can have only a few hundred long reads. Give each
+        // worker a chunk while keeping a floor for very small final batches.
+        records.div_ceil(workers).max(4)
+    } else {
+        (records / (workers * 2).max(1)).max(16)
+    }
+}
+
 fn nuclear_pass(batches: Batches, sketch: &Sketch, p: &DiscoverParams, threshold: u64) -> Result<NuclearPass> {
     let (rx, reader) = batches;
     let mut supported: Vec<MixHashSet<u64>> =
         (0..N_SHARDS).map(|_| MixHashSet::default()).collect();
     let mut medians: FxHashMap<u32, (u64, u64)> = FxHashMap::default();
     for batch in rx.iter() {
-        let chunk_sz = (batch.len() / (rayon::current_num_threads() * 2).max(1)).max(16);
+        let chunk_sz = nuclear_read_chunk_len(batch.len());
         let chunks: Vec<(Vec<Vec<u64>>, FxHashMap<u32, (u64, u64)>)> = batch
             .par_chunks(chunk_sz)
             .map(|recs| {
@@ -1004,7 +1015,7 @@ fn nuclear_pass_entries(
                 *all = Vec::new();
             }
         }
-        let chunk_sz = (batch.len() / (rayon::current_num_threads() * 2).max(1)).max(16);
+        let chunk_sz = nuclear_read_chunk_len(batch.len());
         let chunks: Vec<(Vec<Vec<u64>>, FxHashMap<u32, (u64, u64)>, Vec<GateCandidate>)> = batch
             .par_chunks(chunk_sz)
             .enumerate()
