@@ -157,6 +157,7 @@ const MAX_DRAFT_SPAN: usize = 4_500;
 const MIN_INSERTED: usize = 500;
 const MAX_INSERTED: usize = 6_000;
 const MIN_SPANNING_READS: usize = 8;
+const REPEATED_FLANK_READS: usize = 3;
 const MAX_SAMPLE: usize = 48;
 pub(crate) const RAW_PLASTID_PROBE_BASES: usize = 320_000_000;
 
@@ -164,6 +165,23 @@ pub(crate) const RAW_PLASTID_PROBE_BASES: usize = 320_000_000;
 struct SpanReads {
     lengths: Vec<(u64, usize)>,
     insertions: Vec<(u64, Vec<u8>)>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FlankRepeatEvidence([Option<u64>; REPEATED_FLANK_READS]);
+
+impl FlankRepeatEvidence {
+    fn observe(&mut self, read: u64) {
+        if !self.0.contains(&Some(read)) {
+            if let Some(witness) = self.0.iter_mut().find(|n| n.is_none()) {
+                *witness = Some(read);
+            }
+        }
+    }
+
+    fn repeated(self) -> bool {
+        self.0[REPEATED_FLANK_READS - 1].is_some()
+    }
 }
 
 impl SpanReads {
@@ -269,7 +287,8 @@ fn polish_long_ir(
     }
 
     let mut families = FxHashMap::<(usize, usize), SpanReads>::default();
-    let observe = |record: Rec, families: &mut FxHashMap<(usize, usize), SpanReads>| {
+    let mut flank_repeats = vec![FlankRepeatEvidence::default(); blocks.len()];
+    let mut observe = |record: Rec, families: &mut FxHashMap<(usize, usize), SpanReads>| {
         let id = unit_hash(record.id.split(|b| b.is_ascii_whitespace()).next().unwrap_or(&record.id), 0).to_bits();
         let seq = record.seq.to_ascii_uppercase();
         let mut found = [FxHashMap::<usize, Vec<(isize, usize)>>::default(),
@@ -280,7 +299,10 @@ fn polish_long_ir(
                 found[usize::from(reverse)].entry(block).or_default().push((query as isize - pos as isize, pos));
             }
         }
-        let mut placed = [placed_flanks(&mut found[0], &centers), placed_flanks(&mut found[1], &centers)];
+        let mut placed = [
+            placed_flanks(&mut found[0], &centers, id, &mut flank_repeats),
+            placed_flanks(&mut found[1], &centers, id, &mut flank_repeats),
+        ];
         // A read that also places two or more blocks on the opposite
         // strand does not determine which placement spans the repeat.
         if placed[0].len() >= 2 && placed[1].len() >= 2 {
@@ -319,6 +341,15 @@ fn polish_long_ir(
 
     let mut proposals = Vec::new();
     for ((start, end), mut spans) in families {
+        // A marker can look unique because the draft already collapsed its
+        // tandem array. Short reads may place it once even when longer reads
+        // place it several times. Forbid the endpoint across the whole pool
+        // so the short reads cannot decide the length by themselves.
+        if flank_repeats[start / FLANK_BLOCK].repeated()
+            || flank_repeats[(end - FLANK_WORD) / FLANK_BLOCK].repeated()
+        {
+            continue;
+        }
         spans.lengths.sort_unstable();
         spans.lengths.dedup_by_key(|s| s.0);
         let total = spans.lengths.len();
@@ -346,6 +377,7 @@ fn polish_long_ir(
     }
     proposals.sort_unstable_by_key(|&(start, end, _, _, agreeing, _, _)| (end - start, usize::MAX - agreeing, start));
     let mut accepted = Vec::<(usize, usize, Vec<u8>, Value)>::new();
+    let rejected_flanks = flank_repeats.iter().filter(|flank| flank.repeated()).count();
     for (start, end, delta, tolerance, agreeing, total, spans) in proposals {
         if accepted.iter().any(|(a, b, _, _)| start < *b && *a < end) {
             continue;
@@ -358,11 +390,14 @@ fn polish_long_ir(
         {
             continue;
         }
-        let report = json!({"draft_ir_start0": start, "draft_ir_end0": end,
+        let mut report = json!({"draft_ir_start0": start, "draft_ir_end0": end,
             "inserted_bp_per_copy": replacement.len() - (end - start),
             "spanning_reads": total, "supporting_reads": agreeing,
             "consensus_reads": spans.len(), "examined_read_bases": examined,
             "original_library_probe": probe_bases.is_some()});
+        if rejected_flanks > 0 {
+            report["repeated_flank_blocks_excluded"] = json!(rejected_flanks);
+        }
         accepted.push((start, end, replacement, report));
     }
     if accepted.is_empty() {
@@ -387,12 +422,29 @@ fn polish_long_ir(
 fn placed_flanks(
     hits: &mut FxHashMap<usize, Vec<(isize, usize)>>,
     centers: &[usize],
+    read: u64,
+    repeats: &mut [FlankRepeatEvidence],
 ) -> Vec<(usize, usize)> {
     hits.iter_mut().filter_map(|(&block, offsets)| {
+        if repeats[block].repeated() {
+            return None;
+        }
         offsets.sort_unstable();
+        // A second full placement is direct evidence. Even a partial second
+        // placement suffices when it repeats an exact word from the first.
+        if offsets.first().zip(offsets.last()).is_some_and(|(a, b)| a.0.abs_diff(b.0) > 8) {
+            let mut seen = FxHashMap::default();
+            if offsets.iter().any(|&(offset, word)| {
+                seen.insert(word, offset).is_some_and(|old: isize| old.abs_diff(offset) > 8)
+            }) {
+                repeats[block].observe(read);
+                return None;
+            }
+        }
         let mut groups = offsets.chunk_by(|a, b| b.0 - a.0 <= 4).filter(|g| g.len() >= 3);
         let group = groups.next()?;
         if groups.next().is_some() {
+            repeats[block].observe(read);
             return None;
         }
         let center = centers[block];
@@ -611,6 +663,72 @@ mod tests {
         assert_eq!(sequence, plastome(&lsc, &true_ir, &ssc));
         assert_eq!(evidence.len(), 1);
         assert_eq!(evidence[0]["inserted_bp_per_copy"], 650);
+    }
+
+    #[test]
+    fn reads_across_multiple_repeat_copies_disqualify_the_internal_flank() {
+        let centers = [51, FLANK_BLOCK + 51, 2 * FLANK_BLOCK + 51];
+        let mut repeats = [FlankRepeatEvidence::default(); 3];
+        let place = |read, tandem, repeats: &mut [_]| {
+            let mut hits = FxHashMap::default();
+            for (block, center) in centers.into_iter().enumerate() {
+                let mut offsets = vec![(100, center - 20), (100, center), (100, center + 20)];
+                if block == 1 && tandem {
+                    offsets.push((2_807, center));
+                }
+                hits.insert(block, offsets);
+            }
+            placed_flanks(&mut hits, &centers, read, repeats)
+        };
+        assert_eq!(place(0, false, &mut repeats).len(), 3);
+        for molecule in [1, 1, 2] {
+            assert_eq!(place(molecule, true, &mut repeats).len(), 2);
+        }
+        assert!(!repeats[1].repeated(), "duplicate records are one witness");
+        assert_eq!(place(3, true, &mut repeats).len(), 2);
+        assert!(repeats[1].repeated());
+        let mut subsequent = place(4, false, &mut repeats);
+        subsequent.sort_unstable();
+        assert_eq!(subsequent, vec![
+            (centers[0], centers[0] + 100), (centers[2], centers[2] + 100),
+        ]);
+    }
+
+    #[test]
+    fn outer_flanks_restore_a_collapsed_tandem_despite_short_internal_reads() {
+        let mut lsc = random(41_000, 304);
+        let mut ssc = random(2_500, 305);
+        lsc[0] = b'A';
+        *lsc.last_mut().unwrap() = b'A';
+        ssc[0] = b'C';
+        *ssc.last_mut().unwrap() = b'C';
+        let prefix = random(13_000, 306);
+        let unit = random(2_707, 307);
+        let suffix = random(16_000, 308);
+        let old_ir = [&prefix[..], &unit, &suffix].concat();
+        let true_ir = [&prefix[..], &unit, &unit, &unit, &suffix].concat();
+        let end = prefix.len() + 3 * unit.len();
+        let fasta = std::env::temp_dir().join(format!("ovasm-ir-tandem-span-{}.fasta", std::process::id()));
+        let mut reads = String::new();
+        for i in 0..12 {
+            let span = &true_ir[prefix.len() - 950 + i..end + 850 - i];
+            let read = if i % 2 == 0 { span.to_vec() } else { revcomp(span) };
+            reads.push_str(&format!(">outer{i}\n{}\n", std::str::from_utf8(&read).unwrap()));
+        }
+        // These reads start within the last tandem copy. Draft-only anchors
+        // make them appear to span the collapsed array at its shorter length.
+        for i in 0..24 {
+            let read = &true_ir[end - unit.len() + 90 + i..end + 600 - i];
+            reads.push_str(&format!(">internal{i}\n{}\n", std::str::from_utf8(read).unwrap()));
+        }
+        fs::write(&fasta, reads).unwrap();
+        let repaired = polish_long_ir(&plastome(&lsc, &old_ir, &ssc), std::slice::from_ref(&fasta), None).unwrap();
+        fs::remove_file(fasta).unwrap();
+        let (sequence, evidence) = repaired.expect("the exterior flanks span the additional tandem copies");
+        assert_eq!(sequence, plastome(&lsc, &true_ir, &ssc));
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0]["inserted_bp_per_copy"], 2 * unit.len());
+        assert!(evidence[0]["repeated_flank_blocks_excluded"].as_u64().unwrap() > 0);
     }
 
     #[test]
