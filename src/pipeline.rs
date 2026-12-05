@@ -1729,18 +1729,38 @@ fn recover_small_mitochondrion(
     }
     log("mitochondrion: rejecting excessive rescue recruitment and retrying with local marker sequence");
     let Some(bait) = baits.first() else { return Ok(None) };
+    let local_dir = dir.join("local-loci");
+    if max_methylation.is_none() {
+        if let Some(report) = crate::ovseed_recruit::bridge_walk_local_mitochondrion(
+            &bait.path,
+            &dir.join("markers/bait-sources.jsonl"),
+            &cfg.reads,
+            &local_dir,
+            cap,
+        )? {
+            let kept = report["outputs"][0]["kept_bases"].as_u64().unwrap_or(0);
+            if kept >= SMALL_MITO_PARTIAL_BASES {
+                log(&format!(
+                    "mitochondrion: local overlap walk recovered {} segments ({} bp)",
+                    report["outputs"][0]["kept_reads"].as_u64().unwrap_or(0),
+                    kept,
+                ));
+                return Ok(Some((local_dir, report)));
+            }
+        }
+    }
     let clipped = dir.join("markers/local-loci.fasta");
     if !crate::ovseed_recruit::write_locus_bait(&bait.path, &dir.join("markers/bait-sources.jsonl"), &clipped)? {
         return Ok(None);
     }
-    let dir = dir.join("local-loci");
+    let fallback_dir = dir.join("local-loci-fallback");
     let mut spec = OsString::from("mitochondrion=");
     spec.push(&clipped);
-    let run = argv.opt("--out", &dir).opt("--seed", spec);
+    let run = argv.opt("--out", &fallback_dir).opt("--seed", spec);
     crate::run_recruit_with_gate(&run.0, gate.cloned(), false, None, &[], true)?;
-    let report = read_json(&dir.join("recruit.json"))?;
+    let report = read_json(&fallback_dir.join("recruit.json"))?;
     Ok((report["outputs"][0]["recruited_bases"].as_u64().unwrap_or(u64::MAX) <= SMALL_MITO_RESCUE_MAX_BASES)
-        .then_some((dir, report)))
+        .then_some((fallback_dir, report)))
 }
 
 fn recruit_all(
