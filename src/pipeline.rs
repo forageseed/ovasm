@@ -1347,8 +1347,28 @@ pub(crate) fn free_bytes(_: &Path) -> Option<u64> {
 pub(crate) const CACHE_DISK_RESERVE: u64 = 20_000_000_000;
 
 fn cache_fits(need: u64, free: Option<u64>) -> bool {
-    free.and_then(|bytes| bytes.checked_sub(CACHE_DISK_RESERVE))
-        .is_some_and(|available| need <= available)
+    AutomaticReplay::Shared.fits(need, free)
+}
+
+pub(crate) enum AutomaticReplay {
+    Shared,
+    OnDemand,
+}
+
+impl AutomaticReplay {
+    fn reserve(&self, need: u64) -> u64 {
+        match self {
+            // Shared replay checks the reserve as it writes and retries from the inputs.
+            Self::Shared => CACHE_DISK_RESERVE,
+            // On-demand replay is written by recruitment without a disk-space retry.
+            Self::OnDemand => need.max(CACHE_DISK_RESERVE),
+        }
+    }
+
+    fn fits(&self, need: u64, free: Option<u64>) -> bool {
+        free.and_then(|bytes| bytes.checked_sub(self.reserve(need)))
+            .is_some_and(|available| need <= available)
+    }
 }
 
 /// Qualities may use a sidecar when there is room for the sequence replay, the input's
@@ -1374,16 +1394,18 @@ pub(crate) fn default_recruit_cache(
     read_type: ReadType,
     out: &Path,
     recruit_dir: &Path,
+    policy: AutomaticReplay,
 ) -> Result<Option<PathBuf>> {
     let need = cache_estimate(reads, read_type)?;
     let free = free_bytes(out);
     let gb = |b: u64| b as f64 / 1e9;
-    if !cache_fits(need, free) {
+    if !policy.fits(need, free) {
         log(&format!(
-            "not caching the reads for recruitment ({} free, estimated {:.1} GB needed plus 20 GB reserved); \
+            "not caching the reads for recruitment ({} free, estimated {:.1} GB needed plus {:.1} GB reserved); \
              every pass reads the input files",
             free.map_or("unknown space".to_string(), |f| format!("{:.1} GB", gb(f))),
-            gb(need)
+            gb(need),
+            gb(policy.reserve(need)),
         ));
         return Ok(None);
     }
@@ -1915,7 +1937,13 @@ fn recruit_all(
             match &cfg.recruit_cache {
                 Some(dir) => Some(dir.clone()),
                 None if cfg.auto_recruit_cache => {
-                    default_recruit_cache(&cfg.reads, cfg.read_type, &cfg.out, &recruit_dir)?
+                    default_recruit_cache(
+                        &cfg.reads,
+                        cfg.read_type,
+                        &cfg.out,
+                        &recruit_dir,
+                        AutomaticReplay::OnDemand,
+                    )?
                 }
                 None => None,
             }
@@ -5646,7 +5674,13 @@ fn retry_shallow_mitochondrion_from_draft(
         .opt("--out", &recruit_dir)
         .each("--reads", &cfg.reads);
     if cfg.auto_recruit_cache {
-        if let Some(cache) = default_recruit_cache(&cfg.reads, cfg.read_type, &sub, &recruit_dir)? {
+        if let Some(cache) = default_recruit_cache(
+            &cfg.reads,
+            cfg.read_type,
+            &sub,
+            &recruit_dir,
+            AutomaticReplay::OnDemand,
+        )? {
             argv = argv.opt("--recruit-cache", cache);
         }
     }
@@ -8635,6 +8669,8 @@ mod tests {
         assert!(cache_fits(0, Some(20 * GB)));
         assert!(!cache_fits(0, Some(19 * GB)), "a small input still needs 20 GB besides it");
         assert!(cache_fits(57 * GB, Some(79 * GB)));
+        assert!(!AutomaticReplay::OnDemand.fits(57 * GB, Some(79 * GB)));
+        assert!(AutomaticReplay::OnDemand.fits(57 * GB, Some(114 * GB)));
         assert!(cache_fits(57 * GB, Some(77 * GB)));
         assert!(!cache_fits(57 * GB, Some(77 * GB - 1)));
         assert!(!cache_fits(u64::MAX, Some(u64::MAX)));
@@ -8917,7 +8953,10 @@ mod tests {
         // whether this host's temporary disk has room for the default cache (`cache_fits`: 20 GB
         // besides it); forageseed-235's root disk had 16 GB free on 11-15 and the run read the
         // input files, as it should
-        let cached = cache_fits(cache_estimate(&[wgs], cfg.read_type).unwrap(), free_bytes(&dir));
+        let cached = AutomaticReplay::OnDemand.fits(
+            cache_estimate(&[wgs], cfg.read_type).unwrap(),
+            free_bytes(&dir),
+        );
         let report = run(&cfg).unwrap();
         assert_eq!(report["failed"], json!([]));
         for (organelle, genome, n_reads) in

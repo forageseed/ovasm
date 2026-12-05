@@ -1397,6 +1397,7 @@ fn run_inner(mut args: RunArgs) -> Result<()> {
                         args.read_type,
                         &args.out,
                         &args.out.join("recruit"),
+                        pipeline::AutomaticReplay::Shared,
                     )?,
                 };
                 if let Some(dir) = cache_dir {

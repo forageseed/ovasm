@@ -876,7 +876,12 @@ impl Replay {
                 }
             }
         }
-        reader.join().expect("input reader panicked")?;
+        if let Err(error) = reader.join().expect("input reader panicked") {
+            if automatic {
+                replay.discard_incomplete(disk_quals);
+            }
+            return Err(error);
+        }
         if crate::recruit::profiling() {
             eprintln!(
                 "[ovasm] profile shared-cache build: wait_reader={t_wait:.1}s work={t_work:.1}s (wall of encode+sample={t_enc:.1}s quals={t_qual:.1}s); in RAM: sequences {} MB, qualities {} MB",
@@ -972,15 +977,19 @@ impl Replay {
         automatic: bool,
     ) -> anyhow::Error {
         if automatic {
-            if let Some(writer) = qualities {
-                writer.discard();
-            }
-            if let Err(cleanup) = self.discard() {
-                eprintln!("[ovasm] could not remove incomplete automatic read cache: {cleanup:#}");
-            }
+            self.discard_incomplete(qualities);
             AutomaticCacheUnavailable(error).into()
         } else {
             error
+        }
+    }
+
+    fn discard_incomplete(self, qualities: Option<quality_disk::Writer>) {
+        if let Some(writer) = qualities {
+            writer.discard();
+        }
+        if let Err(cleanup) = self.discard() {
+            eprintln!("[ovasm] could not remove incomplete automatic read cache: {cleanup:#}");
         }
     }
 
