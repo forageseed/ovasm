@@ -1374,10 +1374,10 @@ impl AutomaticReplay {
     }
 }
 
-/// Qualities may use a sidecar when there is room for the sequence replay, the input's
-/// compressed size again, and the assembly reserve. Projects with tighter disks use the usual
+/// Qualities may use a sidecar when there is room for the sequence replay, the quality
+/// sidecar budget, and the assembly reserve. Projects with tighter disks use the usual
 /// original-input quality pass.
-pub(crate) fn disk_quality_budget(reads: &[PathBuf], out: &Path) -> Result<Option<u64>> {
+fn disk_quality_budget_for_free(reads: &[PathBuf], free: Option<u64>) -> Result<Option<u64>> {
     let mut input_bytes = 0u64;
     for path in reads {
         if !path.extension().is_some_and(|e| {
@@ -1387,8 +1387,20 @@ pub(crate) fn disk_quality_budget(reads: &[PathBuf], out: &Path) -> Result<Optio
         }
         input_bytes = input_bytes.saturating_add(fs::metadata(path)?.len());
     }
-    let requested = cache_estimate(reads, ReadType::Hifi)?.saturating_add(input_bytes);
-    Ok((input_bytes >= 1_000_000_000 && cache_fits(requested, free_bytes(out))).then_some(input_bytes))
+    if input_bytes == 0 {
+        return Ok(None);
+    }
+    let budget = if input_bytes < 1_000_000_000 {
+        input_bytes.saturating_add(input_bytes / 4).max(16 << 20)
+    } else {
+        input_bytes
+    };
+    let requested = cache_estimate(reads, ReadType::Hifi)?.saturating_add(budget);
+    Ok(cache_fits(requested, free).then_some(budget))
+}
+
+pub(crate) fn disk_quality_budget(reads: &[PathBuf], out: &Path) -> Result<Option<u64>> {
+    disk_quality_budget_for_free(reads, free_bytes(out))
 }
 
 /// Store the lossless recruitment replay beside the run when it fits with space for assembly.
@@ -8687,6 +8699,63 @@ mod tests {
         assert!(!cache_fits(u64::MAX, Some(u64::MAX)));
         assert!(cache_fits(10 * GB, Some(30 * GB)), "and 20 GB besides it");
         assert!(!cache_fits(10 * GB, Some(29 * GB)));
+    }
+
+    #[test]
+    fn disk_quality_budget_allows_sub_1gb_gzipped_inputs_and_respects_disk_limits() {
+        use flate2::{write::GzEncoder, Compression};
+
+        const GB: u64 = 1_000_000_000;
+        let dir = tmpdir("disk-qual-budget");
+        let small_gz = dir.join("small.fastq.gz");
+        let empty_gz = dir.join("empty.fastq.gz");
+        let plain_fq = dir.join("plain.fastq");
+
+        let mut raw = Vec::new();
+        for i in 0..40 {
+            let seq = "ACGTACGTACGTACGTACGTACGTACGTACGT";
+            let qual = "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII";
+            raw.extend_from_slice(format!("@r{i}\n{seq}\n+\n{qual}\n").as_bytes());
+        }
+        {
+            let f = fs::File::create(&small_gz).unwrap();
+            let mut enc = GzEncoder::new(f, Compression::best());
+            std::io::Write::write_all(&mut enc, &raw).unwrap();
+            enc.finish().unwrap();
+        }
+        fs::write(&empty_gz, []).unwrap();
+        fs::write(&plain_fq, &raw).unwrap();
+
+        let small_len = fs::metadata(&small_gz).unwrap().len();
+        assert!(small_len > 0 && small_len < 1_000_000_000);
+        let budget = disk_quality_budget_for_free(std::slice::from_ref(&small_gz), Some(25 * GB))
+            .unwrap()
+            .expect("sub-1GB .fastq.gz should get a disk quality sidecar budget");
+        assert_eq!(budget, 16 << 20);
+        assert!(budget >= small_len);
+
+        // Tight or unknown free disk space still declines the sidecar.
+        assert_eq!(disk_quality_budget_for_free(std::slice::from_ref(&small_gz), Some(19 * GB)).unwrap(), None);
+        assert_eq!(disk_quality_budget_for_free(std::slice::from_ref(&small_gz), None).unwrap(), None);
+        // Empty gzip or uncompressed FASTQ declines the sidecar.
+        assert_eq!(disk_quality_budget_for_free(std::slice::from_ref(&empty_gz), Some(25 * GB)).unwrap(), None);
+        assert_eq!(disk_quality_budget_for_free(std::slice::from_ref(&plain_fq), Some(25 * GB)).unwrap(), None);
+
+        // Build replay with this sub-1GB budget and confirm qualities.bin is populated and avoids re-reads.
+        let cache_dir = dir.join("cache");
+        let (replay, _sketch, _stage) = crate::replay::Replay::build_with_gate_sketch_for(
+            &cache_dir,
+            std::slice::from_ref(&small_gz),
+            true,
+            Some(budget),
+            false,
+        )
+        .unwrap();
+        assert!(replay.has_qual_cache());
+        let stats = replay.stats(1, 0).unwrap();
+        assert!(stats.disk_quality_bytes.is_some_and(|b| b > 0));
+        replay.remove().unwrap();
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
