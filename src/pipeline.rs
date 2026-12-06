@@ -8751,9 +8751,14 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(replay.has_qual_cache());
         let stats = replay.stats(1, 0).unwrap();
-        assert!(stats.disk_quality_bytes.is_some_and(|b| b > 0));
+        if free_bytes(&dir).is_some_and(|free| free >= CACHE_DISK_RESERVE + budget) {
+            assert!(replay.has_qual_cache());
+            assert!(stats.disk_quality_bytes.is_some_and(|b| b > 0));
+        } else {
+            assert!(!replay.has_qual_cache());
+            assert_eq!(stats.disk_quality_bytes, None);
+        }
         replay.remove().unwrap();
         fs::remove_dir_all(&dir).ok();
     }
