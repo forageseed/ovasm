@@ -51,51 +51,51 @@ It ships as **one self-contained Rust executable** with zero external runtime de
 
 ## Install & Run
 
-Precompiled `1.2.1` binaries, containers, and recipe files have **no external database setup** (all seeds are built in).
+Precompiled `1.2.2` binaries, containers, and recipe files have **no external database setup** (all seeds are built in).
 
 ### 1. Direct Binary (Recommended)
 
 - **Linux x86_64 (glibc ≥ 2.34) & macOS (Apple Silicon `arm64` / Intel `x86_64`):**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/forageseed/ovasm/v1.2.1/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/forageseed/ovasm/v1.2.2/scripts/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ovasm --version
 ```
 
-- **Windows x86_64 (statically linked CRT):** download `ovasm-v1.2.1-windows-x86_64.zip` from [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.1), extract it, double-click `install.cmd`, and open a new terminal.
-- **No install / offline server:** download the matching archive from [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.1), extract it, and run `./bin/ovasm` directly (see [offline installation](docs/installation.md)).
+- **Windows x86_64 (statically linked CRT):** download `ovasm-v1.2.2-windows-x86_64.zip` from [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.2), extract it, double-click `install.cmd`, and open a new terminal.
+- **No install / offline server:** download the matching archive from [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.2), extract it, and run `./bin/ovasm` directly (see [offline installation](docs/installation.md)).
 
 ### 2. Docker (GHCR)
 
 ```sh
-docker pull ghcr.io/forageseed/ovasm:v1.2.1
+docker pull ghcr.io/forageseed/ovasm:v1.2.2
 
 docker run --rm --user "$(id -u):$(id -g)" \
-  -v "$PWD:/work" ghcr.io/forageseed/ovasm:v1.2.1 \
+  -v "$PWD:/work" ghcr.io/forageseed/ovasm:v1.2.2 \
   run auto -i /work/sample.hifi.fq.gz -G all -t 16 -o /work/result
 ```
 
 ### 3. Apptainer / Singularity (`.sif`)
 
-Download the prebuilt `.sif` image (~14 MB, self-contained with all built-in seeds) directly from [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.1)—no `docker pull` required on HPC clusters:
+Download the prebuilt `.sif` image (~14 MB, self-contained with all built-in seeds) directly from [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.2)—no `docker pull` required on HPC clusters:
 
 ```sh
-curl -fsSLO https://github.com/forageseed/ovasm/releases/download/v1.2.1/ovasm-v1.2.1-linux-x86_64.sif
-curl -fsSLO https://github.com/forageseed/ovasm/releases/download/v1.2.1/ovasm-v1.2.1-linux-x86_64.sif.sha256
-sha256sum -c ovasm-v1.2.1-linux-x86_64.sif.sha256
+curl -fsSLO https://github.com/forageseed/ovasm/releases/download/v1.2.2/ovasm-v1.2.2-linux-x86_64.sif
+curl -fsSLO https://github.com/forageseed/ovasm/releases/download/v1.2.2/ovasm-v1.2.2-linux-x86_64.sif.sha256
+sha256sum -c ovasm-v1.2.2-linux-x86_64.sif.sha256
 
-apptainer run --bind "$PWD:/work" ovasm-v1.2.1-linux-x86_64.sif \
+apptainer run --bind "$PWD:/work" ovasm-v1.2.2-linux-x86_64.sif \
   run auto -i /work/sample.hifi.fq.gz -G all -t 16 -o /work/result
 ```
 
 Alternatively pull directly from GHCR or build locally using [ovasm.def](ovasm.def):
 
 ```sh
-apptainer pull ovasm-v1.2.1.sif docker://ghcr.io/forageseed/ovasm:v1.2.1
+apptainer pull ovasm-v1.2.2.sif docker://ghcr.io/forageseed/ovasm:v1.2.2
 # Or build locally from a Linux release binary:
 apptainer build --fakeroot --build-arg ovasm_binary=/absolute/path/to/ovasm \
-  ovasm-v1.2.1-linux-x86_64.sif ovasm.def
+  ovasm-v1.2.2-linux-x86_64.sif ovasm.def
 ```
 
 ### 4. Conda / Mamba
@@ -132,10 +132,10 @@ When GitHub or Docker Hub (`docker.io`, often timed out in mainland China) is sl
    ```
 2. **GHCR direct container pull (accessible in mainland networks via edge routing):**
    ```sh
-   docker pull ghcr.io/forageseed/ovasm:v1.2.1
-   apptainer pull ovasm-v1.2.1.sif docker://ghcr.io/forageseed/ovasm:v1.2.1
+   docker pull ghcr.io/forageseed/ovasm:v1.2.2
+   apptainer pull ovasm-v1.2.2.sif docker://ghcr.io/forageseed/ovasm:v1.2.2
    ```
-3. **Single-file offline transfer (best for isolated HPC nodes):** download `ovasm-v1.2.1-linux-x86_64.tar.gz` (~12 MB) or `ovasm-v1.2.1-linux-x86_64.sif` (~14 MB) together with `SHA256SUMS` / `.sif.sha256` on a connected machine (or verified proxy mirror), `scp` to the cluster, and verify `sha256sum -c` before running—all built-in seeds are compiled inside the binary.
+3. **Single-file offline transfer (best for isolated HPC nodes):** download `ovasm-v1.2.2-linux-x86_64.tar.gz` (~12 MB) or `ovasm-v1.2.2-linux-x86_64.sif` (~14 MB) together with `SHA256SUMS` / `.sif.sha256` on a connected machine (or verified proxy mirror), `scp` to the cluster, and verify `sha256sum -c` before running—all built-in seeds are compiled inside the binary.
 4. **Source build via Rust China mirror (`rsproxy.cn`):**
    ```sh
    export RUSTUP_DIST_SERVER=https://rsproxy.cn
@@ -304,6 +304,7 @@ Every `ovasm run` creates `<out>/result.json` (`ovasm.result.v1`) summarizing `s
 
 ## Release History
 
+- **[1.2.2](docs/release-1.2.2.md)** — Sub-1 GB gzipped quality sidecar caching (`1.57×–1.62×` faster 8-thread animal/fungal HiFi runs at `0.28–0.29 GB` median RSS) and super-long-IR / tandem-repeat plastid reconstruction (*Eriophorum angustifolium*, *Eriophorum vaginatum*, *Schoenoplectus tabernaemontani*).
 - **[1.2.1](docs/release-1.2.1.md)** — Parallel BGZF decompression, lossless on-disk quality staging & bounded candidate replay, plant/fungal ULI-PCR chimera rescue fixes (*Phlegmacium*, *Picea*, *Pinus*, *Schoenoplectus*), rice pan-genome plastid spillover elimination, and container/conda packaging.
 - **[1.2.0](docs/release-1.2.0.md)** — Automatic platform & lineage dispatch (`ovasm run auto`), single-pass modBAM decode, cross-kingdom bacterial guard (`seeddb/full-eukaryota.ovseed`, `--ovseed-compete-kingdoms`), pooled haplotype phasing (`--resolve-pooled-haplotypes`), `organelle.unresolved.gfa`, bryophyte leftover-recruitment purity fix, length-class gap polishing, and multi-platform CI builds.
 - **[1.1.0](docs/release-1.1.0.md)** — Plant organelle `5mC`/`6mA` methylation & epigenetic NUMT/NUPT separation (`check methylation`, `run hifi`/`run ont` modBAMs), native ONT R10 Simplex phased overlap error correction, canonical `LSC-IRb-SSC-IRa` plastid layout and cohort/low-depth fixes.

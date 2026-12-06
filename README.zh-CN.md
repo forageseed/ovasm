@@ -51,51 +51,51 @@ OVASM 直接从未经分选的全基因组测序文库中招募细胞器读段�
 
 ## 安装与运行
 
-`1.2.1` 所有发行形态均已内置全部种子库，无需任何额外数据库配置。
+`1.2.2` 所有发行形态均已内置全部种子库，无需任何额外数据库配置。
 
 ### 1. 直接二进制安装（推荐）
 
 - **Linux x86_64（glibc ≥ 2.34）与 macOS（Apple Silicon `arm64` / Intel `x86_64`）：**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/forageseed/ovasm/v1.2.1/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/forageseed/ovasm/v1.2.2/scripts/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ovasm --version
 ```
 
-- **Windows x86_64（静态链接 CRT，免运行库）：** 前往 [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.1) 下载 `ovasm-v1.2.1-windows-x86_64.zip`，解压后双击 `install.cmd`，重开终端即可使用。
-- **无外网服务器 / 免安装直跑：** 从 [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.1) 下载对应系统压缩包解压后，直接执行 `./bin/ovasm` 即可（离线说明见 [docs/installation.md](docs/installation.md)）。
+- **Windows x86_64（静态链接 CRT，免运行库）：** 前往 [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.2) 下载 `ovasm-v1.2.2-windows-x86_64.zip`，解压后双击 `install.cmd`，重开终端即可使用。
+- **无外网服务器 / 免安装直跑：** 从 [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.2) 下载对应系统压缩包解压后，直接执行 `./bin/ovasm` 即可（离线说明见 [docs/installation.md](docs/installation.md)）。
 
 ### 2. Docker（GHCR 镜像）
 
 ```sh
-docker pull ghcr.io/forageseed/ovasm:v1.2.1
+docker pull ghcr.io/forageseed/ovasm:v1.2.2
 
 docker run --rm --user "$(id -u):$(id -g)" \
-  -v "$PWD:/work" ghcr.io/forageseed/ovasm:v1.2.1 \
+  -v "$PWD:/work" ghcr.io/forageseed/ovasm:v1.2.2 \
   run auto -i /work/sample.hifi.fq.gz -G all -t 16 -o /work/result
 ```
 
 ### 3. Apptainer / Singularity（`.sif` 容器）
 
-可直接从 [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.1) 下载已构建好的单文件 `.sif`（约 14 MB，已内置全部种子库，集群节点无需再联网 `pull`）：
+可直接从 [GitHub Releases](https://github.com/forageseed/ovasm/releases/tag/v1.2.2) 下载已构建好的单文件 `.sif`（约 14 MB，已内置全部种子库，集群节点无需再联网 `pull`）：
 
 ```sh
-curl -fsSLO https://github.com/forageseed/ovasm/releases/download/v1.2.1/ovasm-v1.2.1-linux-x86_64.sif
-curl -fsSLO https://github.com/forageseed/ovasm/releases/download/v1.2.1/ovasm-v1.2.1-linux-x86_64.sif.sha256
-sha256sum -c ovasm-v1.2.1-linux-x86_64.sif.sha256
+curl -fsSLO https://github.com/forageseed/ovasm/releases/download/v1.2.2/ovasm-v1.2.2-linux-x86_64.sif
+curl -fsSLO https://github.com/forageseed/ovasm/releases/download/v1.2.2/ovasm-v1.2.2-linux-x86_64.sif.sha256
+sha256sum -c ovasm-v1.2.2-linux-x86_64.sif.sha256
 
-apptainer run --bind "$PWD:/work" ovasm-v1.2.1-linux-x86_64.sif \
+apptainer run --bind "$PWD:/work" ovasm-v1.2.2-linux-x86_64.sif \
   run auto -i /work/sample.hifi.fq.gz -G all -t 16 -o /work/result
 ```
 
 也可直接从 GHCR 拉取转换，或基于 [ovasm.def](ovasm.def) 本地构建：
 
 ```sh
-apptainer pull ovasm-v1.2.1.sif docker://ghcr.io/forageseed/ovasm:v1.2.1
+apptainer pull ovasm-v1.2.2.sif docker://ghcr.io/forageseed/ovasm:v1.2.2
 # 或用本地 Linux 二进制打包：
 apptainer build --fakeroot --build-arg ovasm_binary=/absolute/path/to/ovasm \
-  ovasm-v1.2.1-linux-x86_64.sif ovasm.def
+  ovasm-v1.2.2-linux-x86_64.sif ovasm.def
 ```
 
 ### 4. Conda / Mamba
@@ -133,10 +133,10 @@ cargo install --path . --locked
    ```
 2. **GHCR 直连拉取镜像（国内多网实测比 Docker Hub 更通畅）：**
    ```sh
-   docker pull ghcr.io/forageseed/ovasm:v1.2.1
-   apptainer pull ovasm-v1.2.1.sif docker://ghcr.io/forageseed/ovasm:v1.2.1
+   docker pull ghcr.io/forageseed/ovasm:v1.2.2
+   apptainer pull ovasm-v1.2.2.sif docker://ghcr.io/forageseed/ovasm:v1.2.2
    ```
-3. **单文件离线拷入集群（最稳，适合无外网超算）：** 在可访问的本机下载单一压缩包 `ovasm-v1.2.1-linux-x86_64.tar.gz`（~12 MB）或单文件容器 `ovasm-v1.2.1-linux-x86_64.sif`（~14 MB）连同 `SHA256SUMS` / `.sif.sha256` 传入集群。所有内置种子均已编入二进制，拷入即用。若通过第三方 GitHub 加速链接下载，**务必先用官方校验文件核对 `sha256sum` 再运行**。
+3. **单文件离线拷入集群（最稳，适合无外网超算）：** 在可访问的本机下载单一压缩包 `ovasm-v1.2.2-linux-x86_64.tar.gz`（~12 MB）或单文件容器 `ovasm-v1.2.2-linux-x86_64.sif`（~14 MB）连同 `SHA256SUMS` / `.sif.sha256` 传入集群。所有内置种子均已编入二进制，拷入即用。若通过第三方 GitHub 加速链接下载，**务必先用官方校验文件核对 `sha256sum` 再运行**。
 4. **国内源码编译加速（`rsproxy.cn` Rust 镜像）：**
    ```sh
    export RUSTUP_DIST_SERVER=https://rsproxy.cn
@@ -307,6 +307,7 @@ ovasm pan cohort --samples cohort.tsv --out cohort_out
 
 ## 版本历史
 
+- **[1.2.2](docs/release-1.2.2.md)** — 放开 `< 1 GB` gzip 文库无损质量盘缓存（8 线程动物/真菌提速 `1.57×–1.62×`，峰值 RSS `0.28–0.29 GB`）与莎草科超长 IR / 串联重复叶绿体完整单环重建（*Eriophorum angustifolium*、*Eriophorum vaginatum*、*Schoenoplectus tabernaemontani*）。
 - **[1.2.1](docs/release-1.2.1.md)** — BGZF 并行解压、无损质量分块盘缓存与有界候选读段回放、植物与真菌 ULI-PCR 嵌合裁剪修复（*Phlegmacium*、*Picea*、*Pinus*、*Schoenoplectus*）、水稻泛图叶绿体溢入消除与容器/Conda 打包支持。
 - **[1.2.0](docs/release-1.2.0.md)** — `ovasm run auto` 全自动平台/谱系调度、单次扫描 `modBAM` 解码、跨界细菌防污染竞争（`seeddb/full-eukaryota.ovseed`、`--ovseed-compete-kingdoms`）、混池单倍型分相（`--resolve-pooled-haplotypes`）、`organelle.unresolved.gfa` 保留、苔藓全目标深度一致性净度修复、同长度类缺口抛光与多平台自动编译发布。
 - **[1.1.0](docs/release-1.1.0.md)** — 植物细胞器 `5mC`/`6mA` 甲基化分析与表观 NUMT/NUPT 分离（`check methylation` 及 `run hifi`/`run ont` modBAM 支持）、原生 ONT R10 Simplex 相位重叠自纠错、叶绿体标准 `LSC-IRb-SSC-IRa` 定向及群体/浅深度修复。

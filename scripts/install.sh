@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install an official prebuilt package on Linux or macOS; never invoke a compiler or sudo.
 set -eu
-version=1.2.1
+version=1.2.2
 bin_dir=${OVASM_INSTALL_DIR:-"$HOME/.local/bin"}
 archive=
 checksums=
@@ -18,7 +18,7 @@ while [ "$#" -gt 0 ]; do
             esac
             shift 2 ;;
         --help)
-            echo 'Usage: install.sh [--bin-dir DIR] [--version 1.2.1] [--archive FILE --checksums SHA256SUMS]'
+            echo 'Usage: install.sh [--bin-dir DIR] [--version 1.2.2] [--archive FILE --checksums SHA256SUMS]'
             exit 0 ;;
         *) die "Unknown option: $1" ;;
     esac
