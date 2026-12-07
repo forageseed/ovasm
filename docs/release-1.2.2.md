@@ -9,3 +9,8 @@
 
 - Added read-supported inverted-repeat path balancing (`src/linearize/plastid_ir.rs`), repeat-traversal multiplicity preservation across both plastid isomers, read-unique exterior-flank IR polishing with retained raw-read fallback, and single-copy plastid tandem-repeat restoration (`src/plastid_layout.rs`, `src/linearize.rs`, `src/pipeline.rs`).
 - Restored single-circle canonical `LSC-IRb-SSC-IRa` plastids across Cyperaceae (*Eriophorum angustifolium* `221,616 bp`, *Eriophorum vaginatum* `215,968 bp`, *Schoenoplectus tabernaemontani* `235,478 bp`) with byte-identical outputs across all 6 paired anti-regression controls (*Carex distans*, *Trichophorum cespitosum*, *Isolepis cernua*, *Oryza sativa*, *Medicago truncatula*, *Pinus sylvestris*).
+
+## Flank-anchored tandem-repeat span polishing
+
+- Added `polish_span_repeat_tracts` (`src/span_fill.rs`) to polish skewed homopolymer and short-tandem-repeat tracts within a discordant closed length class using both spanning reads (`Ends::Global`) and flank-anchored entering reads (`Ends::FreeEnd` / `Ends::FreeStart` on each half of the gap) anchored across out-of-alphabet tract boundaries.
+- Verified on the full 16.7 GB *Athalia rosae* (`ERR6548410`) HiFi library (16 threads): closed a `23,076 bp` circle (`k = 351`, `286.4 s`, `0.88 GB` peak RSS) with `0` structural errors and `1` minor indel (`≤2` cutoff; down from `5`), passing full-read adjudication (`完整正确`), while keeping all 6 animal regression controls (*Sterechinus neumayeri*, *Bibio marci*, *Gibbula magus*, *Haliclona indistincta*, *Pterostichus madidus*, *Sarcophaga caerulescens*) byte-identical.

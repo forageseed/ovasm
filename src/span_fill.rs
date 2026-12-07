@@ -608,8 +608,272 @@ fn polish_span_alleles(backbone: &[u8], spanning: &[&[u8]]) -> Vec<u8> {
     result
 }
 
+const TRACT_MIN_HP: usize = 8;
+const TRACT_MIN_STR: usize = 12;
+const TRACT_MAX_PERIOD: usize = 4;
+const TRACT_MAX_FLANK_EXT: usize = 12;
+const MAX_FLANK_READS: usize = 160;
+const FLANK_MARGIN: usize = 20;
+
+fn select_flank_reads(reads: &[Vec<u8>]) -> Vec<&[u8]> {
+    let mut refs: Vec<&[u8]> = reads.iter().map(Vec::as_slice).collect();
+    refs.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| (*a).cmp(*b)));
+    if refs.len() <= MAX_FLANK_READS {
+        return refs;
+    }
+    (0..MAX_FLANK_READS).map(|i| refs[i * refs.len() / MAX_FLANK_READS]).collect()
+}
+
+fn is_primitive_unit(unit: &[u8]) -> bool {
+    let p = unit.len();
+    if p <= 1 {
+        return p == 1;
+    }
+    !(1..p).any(|d| p.is_multiple_of(d) && unit.chunks(d).all(|c| c == &unit[..d]))
+}
+
+fn find_repeat_tracts(seq: &[u8]) -> Vec<(usize, usize, usize)> {
+    let mut tracts: Vec<(usize, usize, usize)> = Vec::new();
+    let limit = seq.len().saturating_sub(K);
+    let mut i = K;
+    while i < limit {
+        if code(seq[i]).is_none() {
+            i += 1;
+            continue;
+        }
+        let mut best: Option<(usize, usize)> = None;
+        for p in 1..=TRACT_MAX_PERIOD {
+            if i + p >= limit {
+                continue;
+            }
+            let unit = &seq[i..i + p];
+            if unit.iter().any(|&b| code(b).is_none()) || !is_primitive_unit(unit) {
+                continue;
+            }
+            let mut e = i + p;
+            while e < limit && seq[e] == seq[i + (e - i) % p] {
+                e += 1;
+            }
+            let min_len = if p == 1 { TRACT_MIN_HP } else { TRACT_MIN_STR.max(3 * p) };
+            if e - i >= min_len && best.is_none_or(|(be, _)| e > be) {
+                best = Some((e, p));
+            }
+        }
+        if let Some((e, p)) = best {
+            let mut mask = 0u8;
+            for &b in &seq[i..i + p] {
+                if let Some(c) = code(b) {
+                    mask |= 1u8 << c;
+                }
+            }
+            let mut ext_s = i;
+            let mut ext_l = 0usize;
+            while ext_s > K && ext_l < TRACT_MAX_FLANK_EXT {
+                if let Some(c) = code(seq[ext_s - 1]) {
+                    if (mask & (1u8 << c)) != 0 {
+                        ext_s -= 1;
+                        ext_l += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            let mut ext_e = e;
+            let mut ext_r = 0usize;
+            while ext_e < limit && ext_r < TRACT_MAX_FLANK_EXT {
+                if let Some(c) = code(seq[ext_e]) {
+                    if (mask & (1u8 << c)) != 0 {
+                        ext_e += 1;
+                        ext_r += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if let Some(prev) = tracts.last_mut() {
+                if ext_s <= prev.1 {
+                    prev.1 = prev.1.max(ext_e);
+                    prev.2 = prev.2.max(p);
+                } else {
+                    tracts.push((ext_s, ext_e, p));
+                }
+            } else {
+                tracts.push((ext_s, ext_e, p));
+            }
+            i = e;
+        } else {
+            i += 1;
+        }
+    }
+    tracts
+}
+
+/// Polish homopolymers and short tandem repeats within a closed length class when
+/// spanning reads disagree across exact repeat counts yet show directional length
+/// agreement (using spanning reads across all tracts, plus flank-anchored entering reads
+/// on each half of the gap).
+fn polish_span_repeat_tracts(backbone: &[u8], spanning: &[&[u8]], left: &[Vec<u8>], right: &[Vec<u8>]) -> Vec<u8> {
+    let tracts = find_repeat_tracts(backbone);
+    if tracts.is_empty() || spanning.len() < crate::tile_polish::MIN_READS as usize {
+        return backbone.to_vec();
+    }
+    let m = backbone.len();
+    let half = m / 2;
+    let band = BAND as usize;
+    let mut obs: Vec<Vec<Vec<u8>>> = vec![Vec::new(); tracts.len()];
+    let mut span_cov: Vec<usize> = vec![0; tracts.len()];
+    for &read in spanning {
+        let Some(ops) = align(read, backbone, Ends::Global) else { continue };
+        let mut matched_q: Vec<Option<usize>> = vec![None; m];
+        for op in ops {
+            if let Op::Pair(i, j) = op {
+                if read[i] == backbone[j] {
+                    matched_q[j] = Some(i);
+                }
+            }
+        }
+        for (idx, &(s, e, _)) in tracts.iter().enumerate() {
+            let (Some(ql), Some(qr)) = (
+                s.checked_sub(1).and_then(|k| matched_q.get(k).copied().flatten()),
+                matched_q.get(e).copied().flatten(),
+            ) else {
+                continue;
+            };
+            if qr <= ql {
+                continue;
+            }
+            let sub = &read[ql + 1..qr];
+            if sub.len().abs_diff(e - s) <= SAME_SPAN_TOL && sub.iter().all(|&b| code(b).is_some()) {
+                obs[idx].push(sub.to_vec());
+                span_cov[idx] += 1;
+            }
+        }
+    }
+    if !left.is_empty() && tracts.iter().any(|&(s, e, _)| s + e <= m) {
+        let left_end = (half + band).min(m);
+        let left_bb = &backbone[..left_end];
+        for &read in &select_flank_reads(left) {
+            let clip = &read[..read.len().min(left_end + band)];
+            let Some(ops) = align(clip, left_bb, Ends::FreeEnd) else { continue };
+            let mut matched_q: Vec<Option<usize>> = vec![None; left_end];
+            let mut max_t = 0usize;
+            for op in ops {
+                if let Op::Pair(i, j) = op {
+                    if clip[i] == left_bb[j] {
+                        matched_q[j] = Some(i);
+                        max_t = max_t.max(j);
+                    }
+                }
+            }
+            for (idx, &(s, e, _)) in tracts.iter().enumerate() {
+                if s + e > m || e >= left_end || e + FLANK_MARGIN > max_t {
+                    continue;
+                }
+                let (Some(ql), Some(qr)) = (
+                    s.checked_sub(1).and_then(|k| matched_q.get(k).copied().flatten()),
+                    matched_q.get(e).copied().flatten(),
+                ) else {
+                    continue;
+                };
+                if qr <= ql {
+                    continue;
+                }
+                let sub = &clip[ql + 1..qr];
+                if sub.len().abs_diff(e - s) <= SAME_SPAN_TOL && sub.iter().all(|&b| code(b).is_some()) {
+                    obs[idx].push(sub.to_vec());
+                }
+            }
+        }
+    }
+    if !right.is_empty() && tracts.iter().any(|&(s, e, _)| s + e > m) {
+        let right_start = half.saturating_sub(band);
+        let right_bb = &backbone[right_start..];
+        let right_len = right_bb.len();
+        for &read in &select_flank_reads(right) {
+            let clip = &read[read.len().saturating_sub(right_len + band)..];
+            let Some(ops) = align(clip, right_bb, Ends::FreeStart) else { continue };
+            let mut matched_q: Vec<Option<usize>> = vec![None; right_len];
+            let mut min_t = usize::MAX;
+            for op in ops {
+                if let Op::Pair(i, j) = op {
+                    if clip[i] == right_bb[j] {
+                        matched_q[j] = Some(i);
+                        min_t = min_t.min(j);
+                    }
+                }
+            }
+            for (idx, &(s, e, _)) in tracts.iter().enumerate() {
+                if s + e <= m || s < right_start + 1 {
+                    continue;
+                }
+                let (ls, le) = (s - right_start, e - right_start);
+                if min_t == usize::MAX || ls < min_t.saturating_add(FLANK_MARGIN) || le >= right_len {
+                    continue;
+                }
+                let (Some(ql), Some(qr)) = (
+                    ls.checked_sub(1).and_then(|k| matched_q.get(k).copied().flatten()),
+                    matched_q.get(le).copied().flatten(),
+                ) else {
+                    continue;
+                };
+                if qr <= ql {
+                    continue;
+                }
+                let sub = &clip[ql + 1..qr];
+                if sub.len().abs_diff(e - s) <= SAME_SPAN_TOL && sub.iter().all(|&b| code(b).is_some()) {
+                    obs[idx].push(sub.to_vec());
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(m);
+    let mut at = 0;
+    for (idx, &(s, e, p)) in tracts.iter().enumerate() {
+        out.extend_from_slice(&backbone[at..s]);
+        let own = &backbone[s..e];
+        let list = &obs[idx];
+        let quorum = span_cov[idx] >= crate::tile_polish::MIN_READS as usize
+            && 2 * span_cov[idx] >= spanning.len()
+            && list.len() >= crate::tile_polish::MIN_READS as usize;
+        let shorter = list.iter().filter(|x| x.len() < own.len()).count();
+        let longer = list.iter().filter(|x| x.len() > own.len()).count();
+        let biased = if list.len() < 30 {
+            4 * shorter >= 3 * list.len() || 4 * longer >= 3 * list.len()
+        } else {
+            20 * shorter >= 11 * list.len() || 20 * longer >= 11 * list.len()
+        };
+        if quorum && biased {
+            let mut lens: Vec<usize> = list.iter().map(Vec::len).collect();
+            lens.sort_unstable();
+            let med_len = lens[lens.len() / 2];
+            let tol = p / 2;
+            let mut counts: FxHashMap<&[u8], usize> = FxHashMap::default();
+            for seq in list {
+                if seq.len().abs_diff(med_len) <= tol {
+                    *counts.entry(seq.as_slice()).or_default() += 1;
+                }
+            }
+            if let Some((chosen, _)) = counts.into_iter().max_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| b.0.len().abs_diff(med_len).cmp(&a.0.len().abs_diff(med_len)))
+                    .then_with(|| b.0.cmp(a.0))
+            }) {
+                out.extend_from_slice(chosen);
+            } else {
+                out.extend_from_slice(own);
+            }
+        } else {
+            out.extend_from_slice(own);
+        }
+        at = e;
+    }
+    out.extend_from_slice(&backbone[at..]);
+    out
+}
+
 fn polish_disagreeing_span(
     hay: &[u8], anchor: &[u8], laid: usize, median: usize, agree: &[Vec<u8>],
+    left: &[Vec<u8>], right: &[Vec<u8>],
 ) -> Option<(Vec<u8>, usize)> {
     // The graph has already selected a circle in the read length class. Polish
     // within that class, never rebuild it to a different repeat-copy length
@@ -624,7 +888,8 @@ fn polish_disagreeing_span(
     }
     let start = hay.windows(anchor.len()).position(|w| w == anchor)? + anchor.len();
     let backbone = hay.get(start..start + laid)?;
-    let gap = polish_span_alleles(backbone, &reads);
+    let polished = polish_span_alleles(backbone, &reads);
+    let gap = polish_span_repeat_tracts(&polished, &reads, left, right);
     (gap != backbone && gap.len().abs_diff(laid) <= SAME_SPAN_TOL).then_some((gap, reads.len()))
 }
 
@@ -822,7 +1087,7 @@ pub fn fill(fasta: &Path, anchors: &[(String, Vec<u8>)], reads: &[PathBuf], out:
     rep.majority_gap = Some(median);
     rep.agreeing = agree.len();
     if (agree.len() as f64) < AGREE_SHARE * rep.spanning_gaps.len() as f64 || agree.len() < MIN_SPANNING {
-        if let Some((gap, n)) = rep.laid_gap.and_then(|laid| polish_disagreeing_span(&hay, &anchor, laid, median, &agree)) {
+        if let Some((gap, n)) = rep.laid_gap.and_then(|laid| polish_disagreeing_span(&hay, &anchor, laid, median, &agree, &left, &right)) {
             return write_filled_gap(rep, out, header, &anchor, &gap, n, "gap polished within the laid length class");
         }
         rep.reason = "the reads across the gap disagree on its length".into();
@@ -1051,6 +1316,116 @@ mod tests {
         }
         let refs: Vec<_> = reads.iter().map(|s| s.as_slice()).collect();
         assert_eq!(polish_span_alleles(&backbone, &refs), expected);
+    }
+
+    #[test]
+    fn a_skewed_tandem_repeat_in_a_length_class_polishes_to_median_length() {
+        let mut seed = 733;
+        let left = b"GTCGATGCCGATTAGCGCTAGTAGCTGACTAGCTGACGTAGCTGACTAGCTGACCATGCA".to_vec();
+        let mid = b"GCTAGCATGCTAGCTGATCGATCGATGCTAGCATCGATGCTAGCTAGCATCGATCGTAGCTA".to_vec();
+        let mid2 = b"CGATCGATCGATCGATGCGCTAGCGATCGATGCGATGCGATCGATGCGATCGATGCTAGCAT".to_vec();
+        let right = b"TGCATGCCGATTAGCGCTAGTAGCTGACTAGCTGACGTAGCTGACTAGCTGACCATGCG".to_vec();
+        let rep = |ta_pairs: usize| -> Vec<u8> { b"TA".repeat(ta_pairs) };
+        let flanks_comp = |a_n: usize, ta_pairs: usize| -> Vec<u8> {
+            [b"ATTC".as_slice(), &vec![b'A'; a_n], &rep(ta_pairs), b"TTAAC".as_slice()].concat()
+        };
+        // tract1: 7/8 (87.5% >= 75%) longer -> polished to median clean sequence (17 pairs).
+        // tract2: homopolymer-flanked ATTC AAAAA (TA)_n TTAAC where 8/8 (100%) are shorter
+        //         and 1 error read sits at exact med_len=36, while clean mode is len=37 (A_3 + TA_15 + TTAA).
+        // tract3: only 5/8 (62.5% < 75%) longer -> left unchanged.
+        let backbone = [
+            left.as_slice(),
+            &rep(12),
+            &mid,
+            &flanks_comp(5, 17),
+            &mid2,
+            &rep(15),
+            &right,
+        ]
+        .concat();
+        let mut reads = Vec::new();
+        let t1_pairs = [12, 16, 17, 17, 17, 18, 18, 19];
+        // Clean sequences for tract2 have lengths [33, 35, 35, 37, 37, 37, 39], plus 1 error seq of len 36:
+        // sorted lengths: [33, 35, 35, 36, 37, 37, 37, 39] -> med_len=37 (wait: idx 4 is 37; make idx 4=36 with 39->35 or error=36 at [33,33,35,35,36,37,37,37] -> med_len=36!)
+        let t2_variants: Vec<Vec<u8>> = vec![
+            flanks_comp(3, 13), // 3+26+5+4 = 38? wait: len(ATTC..TTAAC): A_3 + TA*13(26) + TTAA(4) = 33
+            flanks_comp(3, 13), // 33
+            flanks_comp(3, 14), // 35
+            flanks_comp(3, 14), // 35
+            // 1 error read at len 36 inside tol=1 of clean mode len 37
+            [b"ATTC".as_slice(), b"AAA", b"TATATTATATATATATATATATATATAT", b"TTAAC"].concat(), // 4+3+28+5 -> inside C..C: 3+28+4=35? Wait A_4 + TA*14(28) + TTAA(4)=36!
+            flanks_comp(3, 15), // 37
+            flanks_comp(3, 15), // 37
+            flanks_comp(3, 15), // 37
+        ];
+        //Wait: make t2_variants[4] exact length 36 (`A_4 + (TA)*14 + TTAA`) cleanly: flanks_comp(4, 14) = 4+28+4 = 36 (1 read), while flanks_comp(3, 15) = 37 (3 reads)!
+        let mut t2_variants = t2_variants;
+        t2_variants[4] = flanks_comp(4, 14);
+        let t3_pairs = [14, 15, 15, 16, 16, 16, 16, 16]; // 5/8 = 62.5% < 75% -> unchanged
+        for i in 0..8 {
+            reads.push(
+                [
+                    left.as_slice(),
+                    &rep(t1_pairs[i]),
+                    &mid,
+                    &t2_variants[i],
+                    &mid2,
+                    &rep(t3_pairs[i]),
+                    &right,
+                ]
+                .concat(),
+            );
+        }
+        let expected = [
+            left.as_slice(),
+            &rep(17),
+            &mid,
+            &flanks_comp(3, 15),
+            &mid2,
+            &rep(15),
+            &right,
+        ]
+        .concat();
+        let refs: Vec<_> = reads.iter().map(|s| s.as_slice()).collect();
+        let got = polish_span_repeat_tracts(&backbone, &refs, &[], &[]);
+        assert_eq!(got, expected);
+        let plain = random(500, &mut seed);
+        let plain_reads = vec![plain.clone(); 6];
+        let plain_refs: Vec<_> = plain_reads.iter().map(|s| s.as_slice()).collect();
+        assert_eq!(polish_span_repeat_tracts(&plain, &plain_refs, &[], &[]), plain);
+    }
+
+    #[test]
+    fn flank_entering_reads_polish_skewed_repeat_tracts_on_each_half() {
+        let mut seed = 887;
+        let f1 = random(120, &mut seed);
+        let mid = random(300, &mut seed);
+        let f2 = random(120, &mut seed);
+        let rep = |ta: usize| b"TA".repeat(ta);
+        // Backbone: left-half tract has 12 pairs, right-half tract has 12 pairs.
+        let backbone = [f1.as_slice(), &rep(12), &mid, &rep(12), &f2].concat();
+        // Spanning reads (8) cover both tracts evenly around 14-15 pairs (insufficient <75% on small N),
+        // wait: give 8 spanning reads half 12, half 15 (only 50% biased -> not triggered alone),
+        // while 25 left-entering reads strongly hold 16-18 pairs on left tract (median 17),
+        // and 25 right-entering reads strongly hold 16-18 pairs on right tract (median 17).
+        let span_vals = [12, 12, 12, 12, 17, 17, 17, 17];
+        let spanning: Vec<Vec<u8>> = span_vals
+            .iter()
+            .map(|&n| [f1.as_slice(), &rep(n), &mid, &rep(n), &f2].concat())
+            .collect();
+        let left_vals = [12, 15, 16, 16, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 16, 17, 17, 17, 17, 17, 18, 18, 16, 17, 17];
+        let left: Vec<Vec<u8>> = left_vals
+            .iter()
+            .map(|&n| [f1.as_slice(), &rep(n), &mid[..80]].concat())
+            .collect();
+        let right_vals = left_vals;
+        let right: Vec<Vec<u8>> = right_vals
+            .iter()
+            .map(|&n| [&mid[mid.len() - 80..], &rep(n), &f2].concat())
+            .collect();
+        let refs: Vec<_> = spanning.iter().map(|s| s.as_slice()).collect();
+        let expected = [f1.as_slice(), &rep(17), &mid, &rep(17), &f2].concat();
+        assert_eq!(polish_span_repeat_tracts(&backbone, &refs, &left, &right), expected);
     }
 
     #[test]
