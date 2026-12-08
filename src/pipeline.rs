@@ -643,14 +643,21 @@ impl ComponentFilter {
         })
     }
 
-    /// The filter of `RunConfig::other_organelle_filter`: the land-plant panel; a component goes
-    /// only when its genes are the other organelle's, whatever its depth.
+    /// The filter of `RunConfig::other_organelle_filter`: the land-plant panel; removes
+    /// components whose genes belong to the other organelle (`judge_depth = false`), and for
+    /// plastids also drops disconnected components that carry no new plastid genes beside an
+    /// already-closed plastid reference component.
     fn other_organelle(organelle: &str) -> Result<Self> {
         let k = ComponentParams::default().k;
         Ok(Self {
             organelle: organelle.to_string(),
             panel: Panel::embedded(k, &[])?,
-            params: ComponentParams { judge_depth: false, reject_other_without_reference: true, ..ComponentParams::default() },
+            params: ComponentParams {
+                judge_depth: false,
+                reject_beside_closed_reference: organelle == "plastid",
+                reject_other_without_reference: true,
+                ..ComponentParams::default()
+            },
             short_guard: None,
             pan_plastid: None,
         })
@@ -9747,6 +9754,43 @@ mod tests {
         // the closure judges a graph the attempt gave up on as it judged an evaluated one over 150
         let (unitigs, total, max_bases) = (151usize, 10u64, 1_500_000u64);
         assert!(unitigs > LOCAL_CLOSE_MAX_UNITIGS || total > max_bases);
+    }
+
+    #[test]
+    fn other_organelle_filter_drops_extra_gene_free_components_beside_closed_plastid_only() {
+        let pt_filter = ComponentFilter::other_organelle("plastid").unwrap();
+        let mt_filter = ComponentFilter::other_organelle("mitochondrion").unwrap();
+        assert!(pt_filter.params.reject_beside_closed_reference);
+        assert!(!mt_filter.params.reject_beside_closed_reference);
+
+        let mk_stat = |length, depth, target_genes, closed| components::Stat {
+            length,
+            depth: Some(depth),
+            target_genes,
+            other_genes: 0,
+            closed,
+            target_names: (0..target_genes).map(|i| format!("g{i}")).collect(),
+            nuclear_rdna_bp: 0,
+            other_kmer_share: None,
+        };
+
+        // Closed plastid reference drops disconnected gene-free contaminant (e.g. 45S rDNA).
+        let (pt_ref_closed, pt_calls_closed) =
+            components::decide(&[mk_stat(154_500, 50.0, 61, true), mk_stat(8_000, 90.0, 0, false)], &pt_filter.params);
+        assert_eq!(pt_ref_closed, Some(0));
+        assert_eq!(pt_calls_closed, vec![(true, "reference"), (false, "no_genes_beside_closed_reference")]);
+
+        // Open plastid reference keeps extra components so pan_scaffold can still recover missing IR/SC gaps.
+        let (pt_ref_open, pt_calls_open) =
+            components::decide(&[mk_stat(110_000, 50.0, 45, false), mk_stat(20_000, 50.0, 0, false)], &pt_filter.params);
+        assert_eq!(pt_ref_open, Some(0));
+        assert_eq!(pt_calls_open, vec![(true, "reference"), (true, "depth_not_judged")]);
+
+        // Mitochondria retain gene-free components even beside a closed reference (multipartite circles).
+        let (mt_ref_closed, mt_calls_closed) =
+            components::decide(&[mk_stat(300_000, 50.0, 30, true), mk_stat(40_000, 45.0, 0, true)], &mt_filter.params);
+        assert_eq!(mt_ref_closed, Some(0));
+        assert_eq!(mt_calls_closed, vec![(true, "reference"), (true, "depth_not_judged")]);
     }
 
 }
